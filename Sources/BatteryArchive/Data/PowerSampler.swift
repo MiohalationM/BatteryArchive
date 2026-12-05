@@ -167,6 +167,14 @@ final class PowerSampler {
 
     @ObservationIgnored private var isComponentPowerSampleInFlight = false
     @ObservationIgnored private let helperClient = HelperClient()
+    /// 供休眠控制等共享模块复用同一个 HelperClient（双通道 XPC）。
+    var sharedHelperClient: HelperClient { helperClient }
+    /// 系统即将进入睡眠事件回调（供休眠控制自动终止保持唤醒会话，复用唯一 SleepWatcher）。
+    @ObservationIgnored var onSystemWillSleep: (() -> Void)?
+    /// 屏幕息屏/亮屏事件回调（供休眠控制事件驱动刷新显示器策略）。
+    @ObservationIgnored var onScreensStateChanged: (() -> Void)?
+    /// 供电状态/电量/热压力更新回调（供休眠控制低电量与拔电保护实时裁决）。
+    @ObservationIgnored var onTelemetryUpdated: (() -> Void)?
     @ObservationIgnored private var componentGeneration: UInt64 = 0
     @ObservationIgnored private var componentTask: Task<Void, Never>?
     private(set) var cpuPowerAvailable = false
@@ -624,6 +632,7 @@ final class PowerSampler {
         // 睡眠期间连续量立即截断，不得把睡前功率延伸进睡眠窗口
         aggregator.truncateContinuity(at: now, monotonicTime: monotonic)
         drainCompletedAggregatesIntoRecent()
+        onSystemWillSleep?()
     }
 
     private func handleScreensSleep() {
@@ -635,6 +644,7 @@ final class PowerSampler {
         usageAggregator.changeScreen(on: false, at: now, monotonicTime: ProcessInfo.processInfo.systemUptime)
         publishUsage(at: now, force: true)
         if !isSleeping { sampleUI() }
+        onScreensStateChanged?()
     }
 
     private func handleScreensWake() {
@@ -648,6 +658,7 @@ final class PowerSampler {
         if shouldPollComponentPower {
             restartComponentPowerTimer(sampleImmediately: true)
         }
+        onScreensStateChanged?()
     }
 
     private func handleWake() {
@@ -695,6 +706,7 @@ final class PowerSampler {
         if wasKnown != currentSourceKnown {
             NotificationCenter.default.post(name: .init("PowerSamplerDidUpdate"), object: nil)
         }
+        onTelemetryUpdated?()
     }
 
     /// Publish only: no persistence, notifications, hardware access or integration.
@@ -987,6 +999,7 @@ final class PowerSampler {
             // 兜底重算节奏：最多每 30 秒一次，绝不扫描全量历史
             recalculateEstimates()
         }
+        onTelemetryUpdated?()
     }
 
     private func evaluateLowBatteryNotificationOnly(

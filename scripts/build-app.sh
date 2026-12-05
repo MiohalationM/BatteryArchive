@@ -10,8 +10,8 @@ cd "$SCRIPT_DIR/.."
 
 APP_NAME="BatteryArchive"
 PRODUCT_NAME="BatteryArchive"
-APP_VERSION="1.1.3"
-APP_BUILD="5"
+APP_VERSION="1.2.0"
+APP_BUILD="6"
 ICON_RESOURCE_NAME="BatteryArchiveIcon"
 HELPER_NAME="BatteryArchiveHelper"
 # 分发使用 release 构建，确保空闲 CPU 占用最低
@@ -111,8 +111,8 @@ cat > "$HELPER_STAGING/Contents/Info.plist" << PLIST
 PLIST
 
 echo "=== 代码签名 ==="
-# 签名 helper bundle
-codesign --force --sign - --entitlements /dev/stdin "$HELPER_STAGING" << 'ENTITLEMENTS'
+# 签名 helper bundle（启用 Hardened Runtime 防同 UID 进程注入搭便车）
+codesign --force --options runtime --sign - --entitlements /dev/stdin "$HELPER_STAGING" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -128,7 +128,7 @@ cp "$HELPER_STAGING/Contents/MacOS/$HELPER_NAME" "$APP_BUNDLE/Contents/Resources
 
 # 从 bundle 抽出的 Mach-O 不能沿用依赖 Info.plist 的旧签名；按其最终部署形态
 # 重新签名为独立 helper，否则严格校验与运行时 SecStaticCode 校验都会失败。
-codesign --force --sign - --identifier "$HELPER_BUNDLE_ID" --entitlements /dev/stdin \
+codesign --force --options runtime --sign - --identifier "$HELPER_BUNDLE_ID" --entitlements /dev/stdin \
     "$APP_BUNDLE/Contents/Resources/$HELPER_NAME" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -140,8 +140,8 @@ codesign --force --sign - --identifier "$HELPER_BUNDLE_ID" --entitlements /dev/s
 </plist>
 ENTITLEMENTS
 
-# 签名主应用
-codesign --force --sign - --entitlements /dev/stdin "$APP_BUNDLE" << 'ENTITLEMENTS'
+# 签名主应用（启用 Hardened Runtime）
+codesign --force --options runtime --sign - --entitlements /dev/stdin "$APP_BUNDLE" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

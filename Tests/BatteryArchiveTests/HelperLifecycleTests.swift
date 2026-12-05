@@ -436,4 +436,45 @@ import Testing
         #expect(controller.legacyHelperInstalled == false)
         #expect(controller.state == .disabled)
     }
+
+    @MainActor
+    @Test("合盖不休眠按需安装不干扰高级采样独立开关与启动检查代际")
+    func prepareForClosedLidPreservesSamplingState() async {
+        let stub = StubOps()
+        stub.installedState = .needsUpdate
+        let controller = makeController(stub)
+        _ = await controller.refreshAtStartup(enabled: false)
+        #expect(controller.state == .needsUpdate)
+
+        let ok = await controller.prepareForClosedLid()
+        #expect(ok == true)
+        #expect(controller.installedState == .current)
+        // 从 needsUpdate 恢复为 disabled（不擅自打开高级采样）
+        #expect(controller.state == .disabled)
+        #expect(controller.isPreparingForClosedLid == false)
+    }
+
+    @MainActor
+    @Test("移除辅助服务前先执行 beforeUninstall 钩子再执行卸载")
+    func removeRunsBeforeUninstallHookFirst() async {
+        final class SequenceLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [String] = []
+            func append(_ event: String) { lock.lock(); events.append(event); lock.unlock() }
+        }
+        struct LoggingOps: HelperLifecycleOps {
+            let log: SequenceLog
+            func installOrUpdate() async -> Bool { true }
+            func uninstall() async -> Bool { log.append("uninstall"); return true }
+            func installedHelperState() async -> InstalledHelperState { .current }
+        }
+
+        let log = SequenceLog()
+        let controller = HelperLifecycleController(ops: LoggingOps(log: log))
+        controller.beforeUninstall = {
+            log.append("beforeUninstall")
+        }
+        #expect(await controller.remove() == true)
+        #expect(log.events == ["beforeUninstall", "uninstall"])
+    }
 }

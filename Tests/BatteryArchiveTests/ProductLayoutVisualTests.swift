@@ -2,6 +2,7 @@ import AppKit
 import Charts
 import Foundation
 import SwiftUI
+import TelemetryCore
 import Testing
 
 @testable import BatteryArchive
@@ -211,6 +212,296 @@ import Testing
          let aboutData = NSBitmapImageRep(cgImage: aboutImage).representation(using: .png, properties: [:]) {
         try aboutData.write(to: output.appendingPathComponent("about-light.png"))
       }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["BA_RENDER_PRODUCT_QA"] == "1"))
+    @MainActor func sleepControlOptionBPopoverVisualQA() async throws {
+      final class QAAssertions: WakeAssertionManaging, @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextID: UInt32 = 1
+        func create(kind: WakeAssertionKind, name: String, timeoutSeconds: Int) -> UInt32? {
+          lock.withLock { nextID += 1; return nextID }
+        }
+        func release(_ id: UInt32) {}
+      }
+      final class QAActivity: ProcessActivityManaging, @unchecked Sendable {
+        func beginActivity(reason: String) -> NSObjectProtocol { NSObject() }
+        func endActivity(_ token: NSObjectProtocol) {}
+      }
+      final class QADisplaySleep: DisplaySleepTriggering, @unchecked Sendable {
+        func requestDisplaySleep() async -> Bool { true }
+      }
+      @MainActor final class QALidMonitor: LidDisplayEventMonitoring {
+        var snapshot = ClosedLidDisplaySnapshot(
+          lidClosed: false, internalAvailable: true, externalAvailable: false, onlineDisplayCount: 1, displaysAsleep: false
+        )
+        func readSnapshot() -> ClosedLidDisplaySnapshot { snapshot }
+        func start(onChange: @escaping @MainActor (ClosedLidDisplaySnapshot) -> Void) {}
+        func stop() {}
+      }
+      final class QALeaseSession: SleepOverrideClientSession, @unchecked Sendable {
+        var onDisconnect: (@Sendable () -> Void)?
+        func request(_ action: SleepOverrideAction, token: UUID, seconds: Int, policy: SleepOverridePolicy) async throws -> SleepOverrideReply {
+          switch action {
+          case .start, .renew, .updatePolicy:
+            return SleepOverrideReply(status: .active, activeSessionID: token, sleepDisabled: true, needsRecovery: true)
+          case .stop, .status:
+            return SleepOverrideReply(status: .stopped, activeSessionID: nil, sleepDisabled: false, needsRecovery: false)
+          }
+        }
+        func invalidate() {}
+      }
+      final class QATransport: SleepOverrideTransport, @unchecked Sendable {
+        func makeLeaseSession() -> any SleepOverrideClientSession { QALeaseSession() }
+        func readSleepOverrideStatus(token: UUID) async throws -> SleepOverrideReply {
+          SleepOverrideReply(status: .stopped, sleepDisabled: false, needsRecovery: false)
+        }
+      }
+      final class QAHelperOps: HelperLifecycleOps, @unchecked Sendable {
+        func installOrUpdate() async -> Bool { true }
+        func installForClosedLid() async -> Bool { true }
+        func uninstall() async -> Bool { true }
+        func installedHelperState() async -> InstalledHelperState { .current }
+      }
+
+      let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      let output = root.appendingPathComponent(".build/qa-sleep-control")
+      try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+      let suite = "com.batteryarchive.tests.visual.sleepcontrol.\(UUID().uuidString)"
+      let defaults = UserDefaults(suiteName: suite)!
+      defaults.removePersistentDomain(forName: suite)
+      defer { defaults.removePersistentDomain(forName: suite) }
+      let prefs = SleepControlPreferences(defaults: defaults)
+      let monitor = QALidMonitor()
+      final class QATelemetryBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value = PowerTelemetryInput(
+          sourceKnown: true, batteryPercent: 93, externalConnected: false, isCharging: false, thermal: .nominal
+        )
+        var value: PowerTelemetryInput {
+          get { lock.withLock { _value } }
+          set { lock.withLock { _value = newValue } }
+        }
+      }
+      let telemetry = QATelemetryBox()
+      let controller = SleepControlController(
+        preferences: prefs,
+        capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+        helperLifecycle: HelperLifecycleController(ops: QAHelperOps()),
+        transport: QATransport(),
+        assertions: QAAssertions(),
+        activityManager: QAActivity(),
+        displaySleepTrigger: QADisplaySleep(),
+        lidDisplayMonitor: monitor,
+        telemetryProvider: { telemetry.value },
+        noticeSender: { _, _, _ in }
+      )
+
+      // 1. 电池供电 · 无外接屏：折叠空闲态 & 展开态（浅色 + 深色）
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        try renderOptionBPopover(
+          controller: controller, charging: false, expanded: false, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-collapsed-off-\(suffix).png")
+        )
+        try renderOptionBPopover(
+          controller: controller, charging: false, expanded: true, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-expanded-no-external-\(suffix).png")
+        )
+      }
+
+      // 2. 电池供电 · 零特权「保持屏幕常亮」运行态（折叠，浅色 + 深色）
+      await controller.start(mode: .keepDisplayOn, duration: .indefinite)
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        try renderOptionBPopover(
+          controller: controller, charging: false, expanded: false, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-running-wake-\(suffix).png")
+        )
+      }
+      await controller.stop(reason: .manual)
+
+      // 3. 外接电源 + 外接显示器：展开态（浅色 + 深色，展示原生合盖模式提示）
+      telemetry.value = PowerTelemetryInput(
+        sourceKnown: true, batteryPercent: 78, externalConnected: true, isCharging: true, thermal: .nominal
+      )
+      monitor.snapshot = ClosedLidDisplaySnapshot(
+        lidClosed: false, internalAvailable: true, externalAvailable: true, onlineDisplayCount: 2, displaysAsleep: false
+      )
+      await controller.refresh()
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        try renderOptionBPopover(
+          controller: controller, charging: true, expanded: true, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-expanded-external-\(suffix).png")
+        )
+      }
+
+      // 4. 外接电源 + 外接显示器：「合盖继续运行」激活态（折叠 + 展开含外接屏息屏开关，浅色 + 深色）
+      await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, duration: .fourHours))
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        try renderOptionBPopover(
+          controller: controller, charging: true, expanded: false, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-closed-lid-collapsed-\(suffix).png")
+        )
+        try renderOptionBPopover(
+          controller: controller, charging: true, expanded: true, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-closed-lid-expanded-external-\(suffix).png")
+        )
+        try renderSettingsSleepControlCard(
+          controller: controller, scheme: scheme,
+          to: output.appendingPathComponent("settings-sleep-control-\(suffix).png")
+        )
+      }
+      await controller.stop(reason: .manual)
+    }
+
+    @MainActor
+    private func renderSettingsSleepControlCard(
+      controller: SleepControlController,
+      scheme: ColorScheme,
+      to outputURL: URL
+    ) throws {
+      let appearance = try #require(NSAppearance(named: scheme == .dark ? .darkAqua : .aqua))
+      let width: CGFloat = 680
+      let content = SleepControlSettingsCard(sleepControl: controller)
+        .padding(20)
+        .frame(width: width)
+        .environment(\.colorScheme, scheme)
+
+      let hosting = NSHostingView(rootView: content)
+      hosting.appearance = appearance
+      let height = max(200, ceil(hosting.fittingSize.height))
+      let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+      hosting.frame = bounds
+
+      let window = NSWindow(
+        contentRect: bounds,
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+      )
+      window.isReleasedWhenClosed = false
+      window.isOpaque = true
+      window.backgroundColor = scheme == .dark
+        ? NSColor(calibratedWhite: 0.11, alpha: 1)
+        : NSColor(calibratedWhite: 0.96, alpha: 1)
+      window.appearance = appearance
+      window.contentView = hosting
+      defer { window.close() }
+
+      window.layoutIfNeeded()
+      hosting.layoutSubtreeIfNeeded()
+
+      guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(width * 2),
+        pixelsHigh: Int(height * 2),
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ) else {
+        Issue.record("Failed to allocate bitmap rep for settings QA")
+        return
+      }
+      rep.size = bounds.size
+      hosting.cacheDisplay(in: bounds, to: rep)
+      let pngData = try #require(rep.representation(using: .png, properties: [:]))
+      try pngData.write(to: outputURL, options: .atomic)
+    }
+
+    @MainActor
+    private func renderOptionBPopover(
+      controller: SleepControlController,
+      charging: Bool,
+      expanded: Bool,
+      scheme: ColorScheme,
+      to outputURL: URL
+    ) throws {
+      let appearance = try #require(NSAppearance(named: scheme == .dark ? .darkAqua : .aqua))
+      let content = PopoverPreviewFixture(
+        charging: charging,
+        sleepControl: controller,
+        sleepControlExpanded: expanded
+      )
+      .environment(\.colorScheme, scheme)
+
+      let width: CGFloat = 312
+      let hosting = NSHostingView(rootView: content)
+      hosting.appearance = appearance
+      let initialHeight = max(1, ceil(hosting.fittingSize.height))
+      let initialBounds = NSRect(x: 0, y: 0, width: width, height: initialHeight)
+      hosting.frame = initialBounds
+
+      // Offscreen NSWindow (never ordered front) so native AppKit Toggle(.switch) controls render crisply.
+      let window = NSWindow(
+        contentRect: initialBounds,
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+      )
+      window.isReleasedWhenClosed = false
+      window.isOpaque = true
+      window.backgroundColor = scheme == .dark
+        ? NSColor(calibratedWhite: 0.13, alpha: 1)
+        : NSColor(calibratedWhite: 0.96, alpha: 1)
+      window.appearance = appearance
+      window.contentView = hosting
+      defer { window.close() }
+
+      window.layoutIfNeeded()
+      hosting.layoutSubtreeIfNeeded()
+      let settledHeight = max(initialHeight, ceil(hosting.fittingSize.height))
+      let settledBounds = NSRect(x: 0, y: 0, width: width, height: settledHeight)
+      if settledBounds.height != initialBounds.height {
+        window.setContentSize(settledBounds.size)
+        hosting.frame = settledBounds
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+      }
+
+      var pngData: Data?
+      if let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(width * 2),
+        pixelsHigh: Int(settledHeight * 2),
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ) {
+        rep.size = settledBounds.size
+        appearance.performAsCurrentDrawingAppearance {
+          hosting.cacheDisplay(in: settledBounds, to: rep)
+        }
+        #expect(rep.pixelsWide == 624)
+        pngData = rep.representation(using: .png, properties: [:])
+      }
+
+      if pngData == nil {
+        var cgImage: CGImage?
+        appearance.performAsCurrentDrawingAppearance {
+          let renderer = ImageRenderer(content: content)
+          renderer.scale = 2
+          cgImage = renderer.cgImage
+        }
+        let rendered = try #require(cgImage)
+        #expect(rendered.width == 624)
+        pngData = NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:])
+      }
+
+      let data = try #require(pngData)
+      try data.write(to: outputURL)
     }
   }
 
@@ -597,7 +888,7 @@ import Testing
 
     private var settingsBody: some View {
       VStack(spacing: 0) {
-        ProductPageHeader(title: "设置", subtitle: "应用行为、采样与本机数据", systemImage: "gearshape.fill", tint: .bbBlue)
+        ProductPageHeader(title: "设置", subtitle: "应用行为、休眠控制、采样与本机数据", systemImage: "gearshape.fill", tint: .bbBlue)
         scrollContainer {
           VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
             VStack(alignment: .leading, spacing: 14) {
@@ -619,6 +910,23 @@ import Testing
                 Spacer()
                 Toggle("", isOn: .constant(true)).labelsHidden().toggleStyle(.switch).controlSize(.small)
               }
+            }
+            .productCard(accent: .bbBlue)
+
+            VStack(alignment: .leading, spacing: 12) {
+              SectionHeader(title: "休眠控制", systemImage: "moon.zzz.fill", tint: .bbBlue)
+              HStack(spacing: 10) {
+                BrandSymbol(systemImage: "cup.and.saucer.fill", tint: .bbBlue, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text("防闲置休眠").font(BBType.captionMedium).foregroundStyle(Color.bbInk)
+                  Text("剩 45 分钟").font(BBType.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("停止") {}
+                  .adaptiveGlassButton(tint: .bbBlue)
+                  .controlSize(.small)
+              }
+              .productWell(tint: .bbBlue, padding: 10)
             }
             .productCard(accent: .bbBlue)
 
@@ -694,6 +1002,8 @@ import Testing
 
   private struct PopoverPreviewFixture: View {
     var charging = false
+    var sleepControl: SleepControlController? = nil
+    var sleepControlExpanded = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -704,8 +1014,12 @@ import Testing
             .font(.system(size: 12.5, weight: .semibold, design: .rounded))
             .foregroundStyle(Color.bbInk)
           Spacer()
-          if charging {
+          if let session = sleepControl?.activeSession, session.isClosedLidActive {
+            StatusPillBadge(text: session.compactModeLabel, systemImage: session.mode.symbolName, tint: .bbAmber)
+          } else if charging {
             StatusPillBadge(text: "充电中", tint: .bbAmber, showDot: true)
+          } else if let session = sleepControl?.activeSession {
+            StatusPillBadge(text: session.compactModeLabel, systemImage: session.mode.symbolName, tint: .bbBlue)
           } else {
             StatusPillBadge(text: "健康 94%", systemImage: "battery.100percent", tint: .bbMint)
           }
@@ -774,6 +1088,13 @@ import Testing
           }
           telemetryRow("thermometer.medium", .bbAmber, "电池温度", charging ? "33.4" : "31.2", "°C")
           telemetryRow("clock.fill", .bbMint, "今日离电", charging ? "2h 15m" : "3h 38m", "")
+          if sleepControl == nil {
+            telemetryRow("moon.zzz.fill", .bbBlue, "休眠控制", "已关闭", "")
+          }
+        }
+
+        if let sleepControl {
+          SleepControlPopoverSection(sleepControl: sleepControl, expanded: sleepControlExpanded)
         }
 
         hairlineDivider

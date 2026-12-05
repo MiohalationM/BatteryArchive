@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 开发者手动安装入口。生产 UI 使用 HelperInstaller 内的同等安全流程；这里不再安装
-# debug/未签名二进制，也不生成 RunAtLoad/KeepAlive 常驻 daemon。
+# debug/未签名二进制。Helper 异常退出后由 launchd 重启以恢复休眠设置。
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BUNDLE="$REPO_ROOT/.build/release/BatteryArchive.app"
 HELPER_SOURCE="$APP_BUNDLE/Contents/Resources/BatteryArchiveHelper"
@@ -32,6 +32,10 @@ PLIST_CONTENT=$(cat <<PLIST
     <string>$HELPER_ID</string>
     <key>ProgramArguments</key>
     <array><string>$INSTALL_PATH</string></array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict><key>SuccessfulExit</key><false/></dict>
     <key>MachServices</key>
     <dict><key>$HELPER_ID</key><true/></dict>
     <key>EnvironmentVariables</key>
@@ -64,11 +68,19 @@ test "${actual%% *}" = "$expected"
 /bin/chmod 755 "$stage/helper"
 /bin/chmod 644 "$stage/daemon.plist"
 /bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true
+if test -f "/Library/Application Support/BatteryArchive/sleep-override.json" || test -f /var/run/com.batteryarchive.sleep-override; then
+    if ! "$stage/helper" --restore-sleep; then
+        if test -f "$plistDestination"; then
+            /bin/launchctl bootstrap system "$plistDestination" 2>/dev/null || true
+        fi
+        exit 1
+    fi
+fi
 /bin/launchctl bootout system/com.batterybar.helper 2>/dev/null || true
 /bin/rm -f /Library/PrivilegedHelperTools/com.batterybar.helper /Library/LaunchDaemons/com.batterybar.helper.plist
 /bin/mv -fh "$stage/helper" "$destination"
 /bin/mv -fh "$stage/daemon.plist" "$plistDestination"
-/bin/launchctl bootstrap system/ "$plistDestination"
+/bin/launchctl bootstrap system "$plistDestination"
 SH
 )
 

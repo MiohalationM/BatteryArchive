@@ -48,29 +48,32 @@ struct HelperInstaller: Sendable {
     /// 安装 helper（首次需要管理员密码，app 内自动触发）
     /// 如果已安装但版本旧，或检测到旧版 BatteryBar 后台服务残留，也会触发重新安装；`force == true` 时即便磁盘文件一致也重新 bootstrap launchd。
     @discardableResult
-    func installHelperIfNeeded(force: Bool = false) -> Bool {
+    func installHelperIfNeeded(force: Bool = false, forClosedLid: Bool = false) -> Bool {
         // 已安装且版本匹配且无旧版残留，无需操作
         if !force, installedState() == .current, !hasLegacyHelperInstalled() { return true }
 
         let helperPath: String
-        if let bundledPath = validatedBundledHelperPath() {
+        if let bundledPath = resolvedHelperSourcePath() {
             helperPath = bundledPath
         } else {
-#if DEBUG
-            if let envPath = ProcessInfo.processInfo.environment["BATTERYARCHIVE_HELPER_PATH"],
-               FileManager.default.fileExists(atPath: envPath) {
-                // 仅 Debug 裸二进制开发使用；Release 构建绝不接受环境变量提供的 root payload。
-                helperPath = envPath
-            } else {
-                helperInstallerLogger.error("Helper binary not found in app bundle. Ensure scripts/build-app.sh was used.")
-                return false
-            }
-#else
             helperInstallerLogger.error("Helper binary not found in app bundle. Ensure scripts/build-app.sh was used.")
             return false
-#endif
         }
-        return installHelper(from: helperPath)
+        return installHelper(from: helperPath, forClosedLid: forClosedLid)
+    }
+
+    private func resolvedHelperSourcePath() -> String? {
+        if let bundledPath = validatedBundledHelperPath() {
+            return bundledPath
+        }
+#if DEBUG
+        if let envPath = ProcessInfo.processInfo.environment["BATTERYARCHIVE_HELPER_PATH"],
+           FileManager.default.isExecutableFile(atPath: envPath) {
+            // 仅 Debug 裸二进制开发使用；Release 构建绝不接受环境变量提供的 root payload。
+            return envPath
+        }
+#endif
+        return nil
     }
 
     /// 只接受当前已签名 App Bundle 内、解析符号链接后仍位于 Resources 下的 Helper。
@@ -99,18 +102,19 @@ struct HelperInstaller: Sendable {
         return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), nil) == errSecSuccess
     }
 
-    /// Helper 关闭时比较磁盘代码签名哈希和客户端绑定，不建立 XPC 连接、不触发 launchd。
+    /// Helper 关闭时比较磁盘代码签名哈希、客户端绑定与 RunAtLoad 配置，不建立 XPC 连接、不触发 launchd。
     /// 用于提示遗留版本需要更新，同时保持“默认关闭 = 零 Helper 调用”。
     private func dormantInstalledHelperNeedsUpdate() -> Bool {
         let installedURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.batteryarchive.helper")
-        guard let bundledPath = validatedBundledHelperPath(),
+        guard let bundledPath = resolvedHelperSourcePath(),
               staticCodeIsValid(at: installedURL),
               let installedHash = staticCodeCDHash(at: installedURL),
               let bundledHash = staticCodeCDHash(at: URL(fileURLWithPath: bundledPath)),
               let clientHash = currentExecutableCDHash(),
               let data = try? Data(contentsOf: URL(fileURLWithPath: "/Library/LaunchDaemons/\(Self.helperIdentifier).plist")),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let env = plist["EnvironmentVariables"] as? [String: String]
+              let env = plist["EnvironmentVariables"] as? [String: String],
+              (plist["RunAtLoad"] as? Bool) == true
         else { return true }
         return Self.needsUpdate(installedHash: installedHash, bundledHash: bundledHash,
                                 clientHash: clientHash, authorizedHash: env["BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH"])
@@ -144,11 +148,19 @@ struct HelperInstaller: Sendable {
     /bin/chmod 755 "$stage/helper"
     /bin/chmod 644 "$stage/daemon.plist"
     /bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true
+    if test -f "/Library/Application Support/BatteryArchive/sleep-override.json" || test -f /var/run/com.batteryarchive.sleep-override; then
+        if ! "$stage/helper" --restore-sleep; then
+            if test -f "$plistDestination"; then
+                /bin/launchctl bootstrap system "$plistDestination" 2>/dev/null || true
+            fi
+            exit 1
+        fi
+    fi
     /bin/launchctl bootout system/com.batterybar.helper 2>/dev/null || true
     /bin/rm -f /Library/PrivilegedHelperTools/com.batterybar.helper /Library/LaunchDaemons/com.batterybar.helper.plist
     /bin/mv -fh "$stage/helper" "$destination"
     /bin/mv -fh "$stage/daemon.plist" "$plistDestination"
-    /bin/launchctl bootstrap system/ "$plistDestination"
+    /bin/launchctl bootstrap system "$plistDestination"
     """
 
     static var installAppleScript: String {
@@ -190,7 +202,7 @@ struct HelperInstaller: Sendable {
     }
 
     /// 执行安装
-    private func installHelper(from helperPath: String) -> Bool {
+    private func installHelper(from helperPath: String, forClosedLid: Bool) -> Bool {
         let helperID = "com.batteryarchive.helper"
         let installPath = "/Library/PrivilegedHelperTools/\(helperID)"
         let plistPath = "/Library/LaunchDaemons/\(helperID).plist"
@@ -214,6 +226,10 @@ struct HelperInstaller: Sendable {
             <array>
                 <string>\(installPath)</string>
             </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <dict><key>SuccessfulExit</key><false/></dict>
             <key>MachServices</key>
             <dict>
                 <key>\(helperID)</key>
@@ -238,7 +254,8 @@ struct HelperInstaller: Sendable {
             installPath,
             plistPath,
             plistContent,
-            "\(AppBrand.displayName)需要安装后台服务以读取 CPU/GPU 分项功耗",
+            forClosedLid ? "\(AppBrand.displayName)需要安装后台辅助服务以启用合盖继续运行"
+                : "\(AppBrand.displayName)需要安装后台辅助服务以读取 CPU/GPU 分项功耗",
             expectedSourceSHA256,
             Self.installShellScript,
         ]
@@ -260,7 +277,8 @@ struct HelperInstaller: Sendable {
     static var uninstallAppleScript: String {
         """
         on run argv
-            set shellCommand to "(/bin/launchctl bootout " & quoted form of (item 1 of argv) & " 2>/dev/null || true) && (/bin/launchctl bootout " & quoted form of (item 4 of argv) & " 2>/dev/null || true) && /bin/rm -f " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv)
+            set restoreCmd to "if test -f '/Library/Application Support/BatteryArchive/sleep-override.json' || test -f /var/run/com.batteryarchive.sleep-override; then if test -x " & quoted form of (item 2 of argv) & "; then " & quoted form of (item 2 of argv) & " --restore-sleep || /usr/bin/pmset -a disablesleep 0; else /usr/bin/pmset -a disablesleep 0; fi; fi"
+            set shellCommand to "(/bin/launchctl bootout " & quoted form of (item 1 of argv) & " 2>/dev/null || true) && (/bin/launchctl bootout " & quoted form of (item 4 of argv) & " 2>/dev/null || true) && (" & restoreCmd & ") && /bin/rm -f " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv) & " '/Library/Application Support/BatteryArchive/sleep-override.json' /var/run/com.batteryarchive.sleep-override"
             do shell script shellCommand with administrator privileges with prompt (item 7 of argv)
         end run
         """

@@ -44,6 +44,7 @@
 ## Features
 
 - **Menu Bar & Popover**: Compact battery percentage in the menu bar (turns red on low battery) with a native popover showing power state, system wattage, battery temperature, today's battery usage, and battery health.
+- **Sleep Control**: Three mutually exclusive intent modes — zero-privilege **Prevent Idle Sleep** and **Keep Display On**, plus MacBook **Closed-Lid Mode** (both Apple Silicon and Intel MacBooks; stays awake on AC or battery with the lid closed, with a conditional toggle to sleep external displays when connected). Includes live environment-aware hints (power × external display), unified AC/battery scope and mandatory low-battery & thermal protection, timed or indefinite sessions with live switching, and automatic crash/reboot sleep restoration.
 - **Limit-Aware Time Estimates**: Estimates remaining runtime on battery, and time to full or configured macOS charge limit (`80% / 85% / 90% / 95% / 100%` or no limit) while charging.
 - **Power Analysis**: Live system wattage plus 24-hour power and temperature trends; optional on-demand CPU / GPU / DRAM component breakdown.
 - **Battery Usage & Health Trend**: Tracks daily screen-on/screen-off battery time and major discharge sessions; permanently archives daily maximum capacity, full-charge capacity, and cycle count curves locally.
@@ -73,7 +74,7 @@ Because open-source builds are ad-hoc signed (not Apple notarized), macOS may wa
 ## Permissions
 
 - **Zero privileges by default**: Battery level, wattage, temperature, usage history, and health trends all use standard macOS `IOKit` APIs — no administrator password and no background daemon required.
-- **Optional component power**: Only when you explicitly enable **Advanced Sampling** for CPU / GPU / DRAM power does the app prompt once to install an on-demand helper tool. It exits automatically when idle and can be removed in one click under **Settings → Advanced Sampling**.
+- **Optional shared helper**: Enabling **Sleep Control · Closed-Lid Mode** or **Advanced Sampling** prompts for administrator authorization on demand to install or update one shared background helper. It automatically self-recovers sleep settings on boot/crash, exits when idle, and can be removed at any time under **Settings → Background Helper**.
 
 ## Building from Source
 

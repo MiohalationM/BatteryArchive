@@ -114,6 +114,7 @@ final class NotificationManager {
     private var fullChargeDeliveryInFlight = false
     private var lowBatteryDeliveryTask: Task<Void, Never>?
     private var fullChargeDeliveryTask: Task<Void, Never>?
+    private var sleepControlDeliveryTask: Task<Void, Never>?
 
     private(set) var authorizationState: NotificationAuthorization = .notDetermined
 
@@ -419,10 +420,28 @@ final class NotificationManager {
         }
     }
 
+    /// 投递休眠控制保护/恢复通知（仅在已获得系统通知权限时静默投递，绝不主动弹窗索要权限）。
+    func sendSleepControlNotice(title: String, body: String, identifier: String = "sleep-control") {
+        guard permissionValid else { return }
+        let request = makeRequest(
+            title: title,
+            body: body,
+            identifier: identifier,
+            category: "SLEEP_CONTROL"
+        )
+        let deliverer = deliverer
+        sleepControlDeliveryTask = Task { @MainActor [weak self] in
+            _ = await deliverer(request)
+            guard let self else { return }
+            self.sleepControlDeliveryTask = nil
+        }
+    }
+
     /// 测试钩子：等待在途异步通知投递完成，避免测试依赖 sleep。
     func waitForPendingDeliveries() async {
         await lowBatteryDeliveryTask?.value
         await fullChargeDeliveryTask?.value
+        await sleepControlDeliveryTask?.value
     }
 
     private func makeRequest(

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(PowerSampler.self) private var sampler
+    @Environment(SleepControlController.self) private var sleepControl
     @Environment(LoginItemState.self) private var loginItem
     @Environment(\.isSectionActive) private var isSectionActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -13,13 +14,14 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             ProductPageHeader(
                 title: "设置",
-                subtitle: "应用行为、采样与本机数据",
+                subtitle: "应用行为、休眠控制、采样与本机数据",
                 systemImage: "gearshape.fill",
                 tint: .bbBlue
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
                     generalAndNotificationsCard
+                    sleepControlCard
                     AdvancedSamplingCard(sampler: sampler, showRemovalControl: true)
                     localDataSection
                 }
@@ -212,6 +214,12 @@ struct SettingsView: View {
         NSWorkspace.shared.open(url)
     }
 
+    // MARK: - 2. 休眠控制
+
+    private var sleepControlCard: some View {
+        SleepControlSettingsCard(sleepControl: sleepControl)
+    }
+
     // MARK: - 3. 本机数据
 
     private var localDataSection: some View {
@@ -299,5 +307,253 @@ private struct PollingHeartbeat: View {
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Color.bbInk)
         }
+    }
+}
+
+/// 设置页「休眠控制」独立卡片：独立承载 `@Observable` `SleepControlController` 失效边界，
+/// 统一采用 `ProductSegmentedControl`、`ProductMenuPicker` 与系统开关。
+struct SleepControlSettingsCard: View {
+    let sleepControl: SleepControlController
+
+    var body: some View {
+        let prefs = sleepControl.preferences
+        let tick = sleepControl.displayClockTick
+        let supportsClosedLid = sleepControl.capability.supportsClosedLid
+
+        let defaultModeBinding = Binding<QuickWakeMode>(
+            get: { prefs.defaultQuickMode },
+            set: { prefs.defaultQuickMode = $0 }
+        )
+        let defaultDurationBinding = Binding<WakeDuration>(
+            get: { prefs.defaultDuration },
+            set: { prefs.defaultDuration = $0 }
+        )
+        let powerScopeBinding = Binding<SleepControlPowerScope>(
+            get: { prefs.powerScope },
+            set: { newValue in
+                prefs.powerScope = newValue
+                Task { await sleepControl.syncPreferencesToRunningSession() }
+            }
+        )
+        let lowBatteryBinding = Binding<Int>(
+            get: { prefs.lowBatteryThreshold },
+            set: { newValue in
+                prefs.lowBatteryThreshold = newValue
+                Task { await sleepControl.syncPreferencesToRunningSession() }
+            }
+        )
+        let closedLidSleepExternalBinding = Binding<Bool>(
+            get: { prefs.closedLidSleepExternalDisplay },
+            set: { newValue in
+                prefs.closedLidSleepExternalDisplay = newValue
+                Task { await sleepControl.syncPreferencesToRunningSession() }
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "休眠控制", systemImage: "moon.zzz.fill", tint: .bbBlue)
+
+            statusWell(tick: tick, prefs: prefs)
+
+            if let notice = sleepControl.recoveryNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.bbMint)
+                    Text(notice)
+                        .font(BBType.caption)
+                        .foregroundStyle(Color.bbInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("知道了") { sleepControl.dismissRecoveryNotice() }
+                        .adaptiveGlassButton(tint: .bbMint)
+                        .controlSize(.small)
+                }
+                .productWell(tint: .bbMint, padding: 10)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("默认一键模式")
+                            .font(BBType.bodyMedium)
+                            .foregroundStyle(Color.bbInk)
+                        Text("弹窗顶部开关与状态栏右键菜单快速开启时选用的零特权唤醒模式")
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    ProductSegmentedControl(
+                        title: "默认一键模式",
+                        selection: defaultModeBinding,
+                        options: QuickWakeMode.allCases.map { .init($0, $0.shortLabel) },
+                        tint: .bbBlue
+                    )
+                    .frame(width: 176)
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("默认时长")
+                            .font(BBType.bodyMedium)
+                            .foregroundStyle(Color.bbInk)
+                        Text("一键开启休眠控制时的默认时长（初装默认持续开启，可在弹窗快捷定时）")
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    ProductMenuPicker(
+                        title: "默认时长",
+                        selection: defaultDurationBinding,
+                        options: [WakeDuration.indefinite, .halfHour, .oneHour, .twoHours, .fourHours].map {
+                            .init($0, $0.label)
+                        }
+                    )
+                    .frame(width: 120)
+                }
+
+                Divider().opacity(0.45)
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("供电范围")
+                            .font(BBType.bodyMedium)
+                            .foregroundStyle(Color.bbInk)
+                        Text(prefs.powerScope.detail)
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    ProductSegmentedControl(
+                        title: "供电范围",
+                        selection: powerScopeBinding,
+                        options: SleepControlPowerScope.allCases.map { .init($0, $0.title) },
+                        tint: .bbBlue
+                    )
+                    .frame(width: 196)
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("离电低电量自动停止")
+                            .font(BBType.bodyMedium)
+                            .foregroundStyle(Color.bbInk)
+                        Text("对全部模式统一生效且不可关闭；离电降至该电量时立即恢复系统默认休眠")
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    ProductMenuPicker(
+                        title: "离电低电量自动停止",
+                        selection: lowBatteryBinding,
+                        options: SleepControlPreferences.lowBatteryOptions.map { .init($0, "\($0)%") }
+                    )
+                    .frame(width: 120)
+                }
+
+                Divider().opacity(0.45)
+
+                if supportsClosedLid {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("合盖时自动息屏外接屏")
+                                    .font(BBType.bodyMedium)
+                                    .foregroundStyle(Color.bbInk)
+                                Text("仅在「合盖继续运行」且已连外接显示器时生效：合盖瞬间自动息屏外接屏，手动键鼠唤醒后不打断；未连外接屏时内置屏幕由硬件自动熄灭")
+                                    .font(BBType.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: closedLidSleepExternalBinding)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("场景说明：插电并连接外接显示器时，macOS 本身已支持原生合盖模式，无需开启「合盖继续运行」；该模式适用于无外接屏合盖或离电合盖场景。")
+                            Text("安全提示：开启「合盖继续运行」期间系统级睡眠会被暂禁（包括苹果菜单「睡眠」），如需手动睡眠请先停止。触发低电量、持续过热，或应用崩溃、强杀、系统重启后均会自动恢复默认休眠。")
+                        }
+                        .font(BBType.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .productWell(tint: .bbAmber, padding: 10)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Text(sleepControl.capability.unsupportedClosedLidReason ?? "当前机型不支持合盖继续运行。")
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .productWell(tint: .secondary, padding: 10)
+                }
+            }
+        }
+        .productCard(accent: sleepControl.isClosedLidActive ? .bbAmber : .bbBlue)
+    }
+
+    private func statusWell(tick: TimeInterval, prefs: SleepControlPreferences) -> some View {
+        let session = sleepControl.activeSession
+        let accent: Color = if session?.isClosedLidActive == true {
+            .bbAmber
+        } else if session != nil {
+            .bbBlue
+        } else if sleepControl.state == .restorationUnconfirmed {
+            .orange
+        } else {
+            .secondary
+        }
+        let symbol: String = if let session {
+            session.mode.symbolName
+        } else if sleepControl.state == .restorationUnconfirmed {
+            "exclamationmark.triangle.fill"
+        } else {
+            "moon.zzz.fill"
+        }
+        return HStack(spacing: 10) {
+            BrandSymbol(
+                systemImage: symbol,
+                tint: accent,
+                size: 26
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session?.activeModeTitle ?? (sleepControl.state == .restorationUnconfirmed ? "休眠恢复未确认" : "休眠控制未开启"))
+                    .font(BBType.captionMedium)
+                    .foregroundStyle(Color.bbInk)
+                Text(
+                    session?.remainingTimeLabel(at: tick)
+                        ?? (sleepControl.state == .restorationUnconfirmed
+                            ? WakeTerminationReason.restoreUnconfirmed.uiMessage
+                            : "可在菜单栏弹窗一键开启或切换模式")
+                )
+                .font(BBType.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if session != nil {
+                Button("停止") {
+                    Task { await sleepControl.stop(reason: .manual) }
+                }
+                .adaptiveGlassButton(tint: accent)
+                .controlSize(.small)
+            } else {
+                Button("立即开启") {
+                    let config = prefs.makeQuickSessionConfig()
+                    Task { await sleepControl.start(config) }
+                }
+                .adaptiveGlassButton(tint: .bbBlue)
+                .controlSize(.small)
+                .disabled(sleepControl.state == .starting || sleepControl.state == .stopping)
+            }
+        }
+        .productWell(tint: accent, padding: 10)
     }
 }

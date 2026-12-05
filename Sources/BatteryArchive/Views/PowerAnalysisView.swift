@@ -872,7 +872,7 @@ struct AdvancedSamplingCard: View {
             if case .needsUpdate = state {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
-                    Text("后台服务需要更新；再次开启高级采样时会请求管理员授权。").font(BBType.caption)
+                    Text("后台辅助服务需要更新；再次开启高级采样或合盖继续运行时会请求管理员授权。").font(BBType.caption)
                 }
                 .foregroundStyle(.orange)
                 .productWell(tint: .orange, padding: 10)
@@ -931,7 +931,7 @@ struct AdvancedSamplingCard: View {
                         Text(
                             hasLegacy
                                 ? "检测到旧版 BatteryBar 后台服务残留，点击右侧按钮可一并移除"
-                                : "移除需管理员授权，再次开启高级采样时将重新安装"
+                                : "高级采样与「休眠控制 · 合盖继续运行」共用此后台服务；移除需管理员授权，移除前将自动停止合盖继续运行"
                         )
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
@@ -964,8 +964,8 @@ struct AdvancedSamplingCard: View {
         } message: {
             Text(
                 sampler.hasLegacyHelperInstalled
-                    ? "移除辅助服务需要一次管理员授权，将同时清理旧版 BatteryBar 与当前版本的后台服务。移除后，再次开启高级采样时需要重新安装。"
-                    : "移除辅助服务需要一次管理员授权。移除后，再次开启高级采样时需要重新安装后台服务。"
+                    ? "移除辅助服务需要一次管理员授权，将同时清理旧版 BatteryBar 与当前版本的后台服务，并先停止进行中的合盖继续运行。移除后，再次开启高级采样或合盖继续运行时需要重新安装。"
+                    : "移除辅助服务需要一次管理员授权，移除前会自动停止进行中的合盖继续运行并恢复系统默认休眠。移除后，再次开启高级采样或合盖继续运行时需要重新安装。"
             )
         }
     }

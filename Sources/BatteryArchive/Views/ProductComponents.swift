@@ -126,8 +126,13 @@ struct ProductSegmentedControl<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [ProductSegment<Value>]
     var tint: Color = .bbBlue
+    private final class LayoutGate {
+        var settled = false
+    }
+
     @FocusState private var focusedOption: Value?
     @State private var hoveredOption: Value?
+    @State private var layoutGate = LayoutGate()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
@@ -181,6 +186,19 @@ struct ProductSegmentedControl<Value: Hashable>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selection)
                 .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredOption)
+                .transaction { txn in
+                    // 首次挂载锚点解析阶段彻底屏蔽隐式动画，且通过非 @State 门控避免挂载 1 帧后触发二次重排。
+                    if !layoutGate.settled {
+                        txn.animation = nil
+                    }
+                }
+            }
+        }
+        .onAppear {
+            guard !layoutGate.settled else { return }
+            let gate = layoutGate
+            DispatchQueue.main.async {
+                gate.settled = true
             }
         }
         .padding(3)
@@ -213,6 +231,67 @@ struct ProductSegmentedControl<Value: Hashable>: View {
                 )
             }
             .shadow(color: Color.black.opacity(scheme == .dark ? 0.22 : 0.08), radius: 2, y: 1)
+    }
+}
+
+/// 与 ProductSegmentedControl / ProductSecondaryButtonStyle 风格统一的轻量下拉选择器：
+/// 外观采用柔和中性圆角槽 + 悬停微亮 + 双箭头，点击展开原生 macOS 菜单与原生勾选标记，
+/// 消除裸 `Picker(.menu)` 在非分组表单中呈现老式亮蓝方块的问题。
+struct ProductMenuPicker<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let options: [ProductSegment<Value>]
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var selectedTitle: String {
+        options.first(where: { $0.value == selection })?.title ?? ""
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let fill: Color = scheme == .dark
+            ? Color.white.opacity(isHovered ? 0.125 : 0.08)
+            : Color.black.opacity(isHovered ? 0.078 : 0.05)
+        let border: Color = scheme == .dark
+            ? Color.white.opacity(isHovered ? 0.16 : 0.10)
+            : Color.black.opacity(isHovered ? 0.12 : 0.075)
+
+        Menu {
+            Picker("", selection: $selection) {
+                ForEach(options) { option in
+                    Text(option.title).tag(option.value)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 6) {
+                Text(selectedTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.bbInk)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 30)
+            .background(fill, in: shape)
+            .overlay {
+                shape.strokeBorder(border, lineWidth: 0.75)
+            }
+            .contentShape(shape)
+            .animation(reduceMotion ? nil : ProductMotion.hover, value: isHovered)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(selectedTitle)
     }
 }
 

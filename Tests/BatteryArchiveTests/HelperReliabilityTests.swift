@@ -168,17 +168,19 @@ import TelemetryCore
     }
 
     @Test func componentReplyDistinguishesUnavailableFromZero() throws {
-        let sample = try #require(ComponentPower(reply: ["protocolVersion": "6.0", "cpu": 0,
+        let v = HelperProtocolVersion.current
+        let sample = try #require(ComponentPower(reply: ["protocolVersion": v, "cpu": 0,
                                                         "gpu": -1, "receivedAt": now.timeIntervalSince1970]))
         #expect(sample.cpu == 0)
         #expect(sample.gpu == nil)
         #expect(sample.dram == nil)
+        #expect(ComponentPower(reply: ["protocolVersion": "6.0", "cpu": 1, "receivedAt": now.timeIntervalSince1970]) == nil)
         #expect(ComponentPower(reply: ["cpu": 1, "available": true]) == nil)
-        #expect(ComponentPower(reply: ["protocolVersion": "6.0"])?.receivedAt == .distantPast)
-        #expect(ComponentPower(reply: ["protocolVersion": "6.0", "cpu": 1]) == nil)
-        #expect(ComponentPower(reply: ["protocolVersion": "6.0", "receivedAt": true]) == nil)
-        #expect(ComponentPower(reply: ["protocolVersion": "6.0", "receivedAt": Double.nan]) == nil)
-        #expect(ComponentPower(reply: ["protocolVersion": "6.0", "cpu": true,
+        #expect(ComponentPower(reply: ["protocolVersion": v])?.receivedAt == .distantPast)
+        #expect(ComponentPower(reply: ["protocolVersion": v, "cpu": 1]) == nil)
+        #expect(ComponentPower(reply: ["protocolVersion": v, "receivedAt": true]) == nil)
+        #expect(ComponentPower(reply: ["protocolVersion": v, "receivedAt": Double.nan]) == nil)
+        #expect(ComponentPower(reply: ["protocolVersion": v, "cpu": true,
                                       "receivedAt": now.timeIntervalSince1970])?.cpu == nil)
     }
 
@@ -188,6 +190,8 @@ import TelemetryCore
         let start = try #require(script.range(of: "ROOT_INSTALL_SCRIPT=$(cat <<'SH'\n"))
         let end = try #require(script.range(of: "\nSH\n", range: start.upperBound..<script.endIndex))
         #expect(String(script[start.upperBound..<end.lowerBound]) == HelperInstaller.installShellScript)
+        #expect(script.contains("<key>RunAtLoad</key>"))
+        #expect(script.contains("<true/>"))
     }
 
     @Test func legacyHelperDetectionAndCleanupContract() {
@@ -206,12 +210,17 @@ import TelemetryCore
 
         #expect(HelperInstaller.installShellScript.contains("/bin/launchctl bootout system/com.batterybar.helper 2>/dev/null || true"))
         #expect(HelperInstaller.installShellScript.contains("/bin/rm -f /Library/PrivilegedHelperTools/com.batterybar.helper /Library/LaunchDaemons/com.batterybar.helper.plist"))
+        #expect(HelperInstaller.installShellScript.contains("/Library/Application Support/BatteryArchive/sleep-override.json"))
+        #expect(HelperInstaller.installShellScript.contains("/var/run/com.batteryarchive.sleep-override"))
 
         let uninstallScript = HelperInstaller.uninstallAppleScript
         #expect(uninstallScript.components(separatedBy: "with administrator privileges").count == 2)
         for index in 1...7 {
             #expect(uninstallScript.contains("item \(index) of argv"))
         }
+        #expect(uninstallScript.contains("/Library/Application Support/BatteryArchive/sleep-override.json"))
+        #expect(uninstallScript.contains("/var/run/com.batteryarchive.sleep-override"))
+        #expect(uninstallScript.contains("/usr/bin/pmset -a disablesleep 0"))
     }
 
     @Test func verifiedStagedBytesSurviveSourceReplacement() throws {

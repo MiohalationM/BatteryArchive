@@ -585,15 +585,18 @@ struct StatusPillBadge: View {
                 Circle()
                     .fill(tint)
                     .frame(width: 6, height: 6)
+                    .frame(height: 12)
             } else if let systemImage {
                 Image(systemName: systemImage)
                     .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 12, height: 12)
             }
             Text(text)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.84)
         }
+        .frame(minHeight: 14)
         .foregroundStyle(tint)
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
