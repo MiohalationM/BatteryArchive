@@ -50,7 +50,7 @@
   <tr>
     <td width="50%" valign="top">
       <h4>🔋 Native Menu Bar Readout & Instant Panel</h4>
-      <p>Tabular battery percentage tuned to match macOS's system battery icon (with optional live wattage); <code>⌘</code>-drag next to the system battery and click for a zero-delay floating panel.</p>
+      <p>Tabular battery percentage tuned to match macOS's system battery icon (with optional live wattage); place it right beside the system battery and click for a zero-delay floating panel.</p>
     </td>
     <td width="50%" valign="top">
       <h4>☕ Orthogonal Sleep & Closed-Lid Control</h4>
@@ -114,6 +114,20 @@
   <b>Menu Bar Control Panel</b><br />
   <sub>Power state, wattage, thermal pressure & one-click keep-awake</sub>
 </p>
+
+<p align="center">
+  <a href="docs/screenshots/menubar.png">
+    <img src="docs/screenshots/menubar.png" alt="Menu Bar Live Screenshot" width="132" />
+  </a>
+  <br />
+  <b>Menu Bar in Action</b><br />
+  <sub>Recommended next to macOS's built-in battery icon for a seamless native look</sub>
+</p>
+
+> [!TIP]
+> **Tip: Place the percentage right next to the system battery icon**
+> 1. **Reorder menu bar icons**: Hold **`⌘ Command`**, drag BatteryArchive's percentage next to the system battery icon, and release.
+> 2. **Avoid duplicates**: Turn off macOS's built-in **Show Percentage** in **System Settings** (Control Center / Menu Bar → Battery).
 
 ---
 
