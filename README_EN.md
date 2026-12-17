@@ -1,18 +1,25 @@
 <div align="center">
 
-<img src="Sources/BatteryArchive/Resources/AppIcon.png" width="92" height="92" alt="BatteryArchive" />
+<img src="Sources/BatteryArchive/Resources/AppIcon.png" width="84" height="84" alt="BatteryArchive" />
 
-<h1>BatteryArchive</h1>
+# BatteryArchive
+
+**Native macOS menu-bar battery health, usage & power monitor**
+
+100% Local · Zero Dependencies · Zero Privilege by Default · Crafted to Pair with macOS Battery
 
 <p>
-  <strong>Native macOS menu-bar battery health, usage &amp; power monitor</strong><br />
-  <sub>100% local storage, zero telemetry, zero third-party dependencies.</sub>
-</p>
-
-<p>
+  <a href="https://github.com/MiohalationM/BatteryArchive/actions/workflows/build.yml">
+    <img src="https://github.com/MiohalationM/BatteryArchive/actions/workflows/build.yml/badge.svg" alt="Build" />
+  </a>
+  <a href="https://github.com/MiohalationM/BatteryArchive/releases/latest">
+    <img src="https://img.shields.io/github/v/release/MiohalationM/BatteryArchive?color=0c8f6c&label=release" alt="Latest Release" />
+  </a>
   <img src="https://img.shields.io/badge/macOS-14.0%2B-0071E3?logo=apple&logoColor=white" alt="macOS 14.0+" />
   <img src="https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white" alt="Swift 6.2" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043" alt="MIT License" /></a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-2EA043" alt="MIT License" />
+  </a>
 </p>
 
 <p>
@@ -20,72 +27,136 @@
 </p>
 
 <p>
-  <a href="../../releases/latest"><strong>Download DMG</strong></a> ·
+  <a href="https://github.com/MiohalationM/BatteryArchive/releases/latest"><strong>Download DMG</strong></a> ·
+  <a href="#highlights">Highlights</a> ·
   <a href="#screenshots">Screenshots</a> ·
-  <a href="#features">Features</a> ·
   <a href="#installation">Installation</a> ·
-  <a href="#building-from-source">Build</a>
+  <a href="#build-from-source">Build from Source</a>
 </p>
+
+<br />
+
+<a href="docs/screenshots/overview.png">
+  <img src="docs/screenshots/overview.png" alt="BatteryArchive Overview" width="92%" />
+</a>
 
 </div>
 
 ---
 
+## Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🔋 Native Menu Bar Companion & Instant Panel</h4>
+      <p>Tabular battery percentage tuned to match macOS's system battery icon (with optional live wattage); <code>⌘</code>-drag next to the system battery and click for a zero-delay floating panel.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>☕ Orthogonal Sleep & Closed-Lid Control</h4>
+      <p>Independent Display and Closed-Lid toggles with quick presets, target-time timers, one-click extensions, low-battery/thermal protection, and crash/reboot sleep recovery.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>⚡ Power Analysis, Thermal State & High-Energy Apps</h4>
+      <p>Live system wattage, thermal pressure & throttling risk, 24h trends with sleep shading, zero-privilege on-demand high-energy app attribution, plus optional CPU / GPU / DRAM breakdown.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>📊 Battery Usage & Permanent Health Archive</h4>
+      <p>Daily screen-on/off battery timelines with overnight sleep-drop summaries, plus a permanent local archive of battery capacity and cycle count history.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>⏱️ Limit-Aware Runtime & Charge Estimates</h4>
+      <p>Remaining battery runtime on discharge, and a calibrated CC–CV charge model supporting both 100% and macOS <code>80%–100%</code> charge limits.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🔒 Private, Lightweight & Zero-Telemetry</h4>
+      <p>Zero privilege and zero network traffic by default—everything stays on your Mac. Opt-in GitHub Releases update checks and notifications only when you enable them.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Screenshots
 
-| Overview | Power |
-| :---: | :---: |
-| ![Overview](docs/screenshots/overview.png) | ![Power](docs/screenshots/power.png) |
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/power.png">
+        <img src="docs/screenshots/power.png" alt="Power Analysis" width="100%" />
+      </a>
+      <br />
+      <b>Power & Thermal Analysis</b>
+      <br />
+      <sub>Live wattage, component breakdown, high-energy apps & 24h trends</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/battery.png">
+        <img src="docs/screenshots/battery.png" alt="Battery Usage & Health" width="100%" />
+      </a>
+      <br />
+      <b>Usage Timeline & Health</b>
+      <br />
+      <sub>Daily battery timeline, sleep-drop hover & permanent health archive</sub>
+    </td>
+  </tr>
+</table>
 
-| Battery Health Trend | Menu Bar Popover |
-| :---: | :---: |
-| ![Battery Health Trend](docs/screenshots/battery.png) | ![Menu Bar Popover](docs/screenshots/popover.png) |
+<p align="center">
+  <a href="docs/screenshots/popover.png">
+    <img src="docs/screenshots/popover.png" alt="Menu Bar Panel" width="320" />
+  </a>
+  <br />
+  <b>Menu Bar Control Panel</b><br />
+  <sub>Power state, wattage, thermal pressure & one-click keep-awake</sub>
+</p>
 
-## Features
-
-- **Menu Bar & Floating Panel**: Native-style tabular battery percentage crafted to sit right next to macOS's system battery icon (with an optional live wattage readout), opening an instant zero-animation Control Center–style panel with power state, system wattage, battery temperature & thermal pressure, today's usage, and battery health.
-- **Sleep Control**: Clean, orthogonal **Display** (`Allow Sleep` / `Keep On`) and **Closed-Lid Mode** controls — zero-privilege keep-awake by default, and on MacBooks an independent **Closed-Lid Mode** toggle that keeps the Mac running on AC or battery with the lid closed while faithfully sleeping or keeping awake both built-in and external displays according to your chosen display setting. Supports quick presets, custom durations (1 min–24 h), wall-clock target times, one-click `+15m` / `+30m` quick extend, live ETA display, unified AC/battery scope, mandatory low-battery & thermal protection, and automatic crash/reboot sleep restoration.
-- **Limit-Aware Time Estimates**: Estimates remaining runtime on battery, and uses a calibrated CC–CV charge model adapting to both unlimited (100%) and macOS charge limits (`80% / 85% / 90% / 95% / 100%`) while charging.
-- **Power Analysis & Thermal Pressure**: Live system wattage, system thermal pressure & throttling-risk status, 24-hour power and temperature trends with known sleep shading and awake-period coverage, plus zero-privilege on-demand high-energy app attribution; optional Advanced Sampling in Settings unlocks CPU / GPU / DRAM breakdown.
-- **Battery Usage & Health Trend**: Tracks daily screen-on/screen-off battery time, major discharge sessions, and sleep battery-drop summaries (including overnight cross-midnight sleep); permanently archives daily maximum capacity, full-charge capacity, and cycle count curves locally.
-- **100% Local & Private**: Zero network requests by default and no analytics. Health history and daily summaries are stored permanently on your Mac (5-minute usage details for 30 days, 1-minute power snapshots for 24 hours); the About page offers opt-in GitHub Releases update checks.
-- **Notifications & Launch at Login**: Low-battery alerts, charge-target notifications, optional sleep-timer expiry alerts, and launch at login.
+---
 
 ## Installation
 
-Prebuilt Release DMGs require **macOS 14.0 (Sonoma) or later (Apple Silicon)**; Intel Mac users can build locally from source (see [Building from Source](#building-from-source) below).
+Prebuilt DMG requires **macOS 14.0+ (Apple Silicon)**. Intel Macs can build locally from source below.
 
-1. Download the latest `BatteryArchive-*.dmg` from [Releases](../../releases/latest).
-2. Open the DMG and drag **BatteryArchive** into your `Applications` folder.
+1. Download the latest `BatteryArchive-*.dmg` from [Releases](https://github.com/MiohalationM/BatteryArchive/releases/latest).
+2. Open the DMG and drag **BatteryArchive** to `Applications`.
 
 <details>
-<summary>macOS Gatekeeper warning on first launch?</summary>
+<summary>macOS says "cannot be verified" or "damaged" on first launch?</summary>
 
-Because open-source builds are ad-hoc signed (not Apple notarized), macOS may warn when opening the app for the first time. Either option resolves it:
+Open-source builds are ad-hoc signed (not notarized by Apple). Allow launch with either option:
 
-- Run in Terminal:
-  ```bash
-  xattr -dr com.apple.quarantine /Applications/BatteryArchive.app
-  ```
-- Or open the app once, then click **Open Anyway** at the bottom of **System Settings → Privacy & Security**.
+- Run in Terminal: `xattr -dr com.apple.quarantine /Applications/BatteryArchive.app`
+- Or try opening once, then click **Open Anyway** in **System Settings → Privacy & Security**
 
 </details>
 
-## Permissions
+<details>
+<summary>Permissions & local data retention</summary>
 
-- **Zero privileges by default**: Battery level, wattage, temperature, usage history, and health trends all use standard macOS `IOKit` APIs — no administrator password and no background daemon required.
-- **Optional shared helper**: Enabling **Sleep Control · Closed-Lid Mode** or **Advanced Sampling** prompts for administrator authorization on demand to install or update one shared background helper. It automatically self-recovers sleep settings on boot/crash, exits when idle, and can be removed at any time under **Settings → Background Helper**.
+- **Zero privilege by default**: Battery status, power, temperature, thermal pressure, high-energy app attribution, and health history require no admin password and install no background service.
+- **On-demand helper**: Requested only if you enable **Closed-Lid Mode** or **Advanced Sampling**. Exits automatically when idle and can be removed anytime in **Settings**.
+- **Data retention**: Health history and daily summaries are kept permanently; 5-minute usage details for 30 days; 1-minute power snapshots for 24 hours—all stored locally.
 
-## Building from Source
+</details>
 
-Requires Xcode (Swift 6.2+), with zero third-party dependencies (can be built locally on both Apple Silicon and Intel Macs):
+---
+
+## Build from Source
+
+Requires Xcode (Swift 6.2+) with zero third-party dependencies (Apple Silicon & Intel):
 
 ```bash
 swift test                    # Run unit tests
-bash scripts/build-app.sh     # Build and sign the Release app
-bash scripts/build-dmg.sh     # Create a verified DMG installer
-bash scripts/update.sh        # Build, verify, and safely install to ~/Applications
+bash scripts/build-app.sh     # Build and sign Release app
+bash scripts/build-dmg.sh     # Package public ad-hoc DMG
+bash scripts/update.sh        # Build, verify, and install to ~/Applications
 ```
+
+---
 
 ## License
 
