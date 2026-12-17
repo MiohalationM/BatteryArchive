@@ -21,8 +21,6 @@ struct BatteryUsageView: View {
     @State private var detail: UsageDayReview?
     @State private var isLoading = true
     @State private var showAllSessions = false
-    @State private var hoveredDay: Date?
-    @State private var dailyPlotLeadingInset: CGFloat = 52
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var dailySummaries: [UsageDailySummary] { reports.summaries }
@@ -133,7 +131,16 @@ struct BatteryUsageView: View {
                     allowsPeriods: false
                 )
 
-                dailyChart
+                UsageDailyBarChartCard(
+                    reviews: reviews,
+                    days: days,
+                    selectedDay: selectedDay,
+                    earliest: earliest,
+                    today: today,
+                    calendar: calendar
+                ) { date in
+                    selectedDate = date
+                }
 
                 if let historyError {
                     HStack(spacing: 8) {
@@ -177,278 +184,6 @@ struct BatteryUsageView: View {
         .onAppear {
             if followingToday, !calendar.isDate(selectedDate, inSameDayAs: today) {
                 selectedDate = today
-            }
-        }
-    }
-
-    private var maximumDailySeconds: Double {
-        max(3_600, ceil((reviews.map(\.batterySeconds).max() ?? 0) / 3_600) * 3_600)
-    }
-
-    // MARK: - 日视图 7 天 Swift Charts 柱图（统一样式 + 点击/悬停/键盘选日）
-
-    private var dailyChart: some View {
-        let entries = reviews
-        let reviewByDate = Dictionary(uniqueKeysWithValues: entries.map { ($0.date, $0) })
-        let maxY = maximumDailySeconds
-        let midY = maxY / 2
-
-        return VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(
-                title: "每日离电使用",
-                systemImage: "battery.75percent",
-                tint: .bbMint
-            ) {
-                HStack(spacing: 12) {
-                    key("亮屏", color: .bbMint)
-                    key("息屏", color: .bbSlateBlue)
-                }
-            }
-
-            Chart {
-                ForEach(0..<7, id: \.self) { index in
-                    let slot = String(index)
-                    let dayDate = index < days.count ? days[index] : nil
-                    let review: UsageDayReview? = dayDate.flatMap { reviewByDate[$0] }
-                    let isSelected = dayDate == selectedDay
-                    let isHovered = dayDate != nil && hoveredDay == dayDate
-
-                    if let review, review.hasEvidence, review.batterySeconds > 0 {
-                        let hasOff = review.screenOffSeconds > 0
-                        if review.screenOnSeconds > 0 {
-                            BarMark(
-                                x: .value("日期", slot),
-                                y: .value("亮屏", review.screenOnSeconds),
-                                width: .fixed(26)
-                            )
-                            .foregroundStyle(Color.bbMint)
-                            .opacity(isSelected ? 1.0 : (isHovered ? 0.85 : 0.65))
-                            .cornerRadius(hasOff ? 0 : 5)
-                        }
-                        if hasOff {
-                            BarMark(
-                                x: .value("日期", slot),
-                                y: .value("息屏", review.screenOffSeconds),
-                                width: .fixed(26)
-                            )
-                            .foregroundStyle(Color.bbSlateBlue)
-                            .opacity(isSelected ? 0.92 : (isHovered ? 0.75 : 0.55))
-                            .cornerRadius(5)
-                        }
-                    }
-                }
-            }
-            .chartXScale(domain: (0..<7).map(String.init))
-            .chartYScale(domain: 0...maxY)
-            .chartXAxis(.hidden)
-            .chartYAxis {
-                AxisMarks(position: .leading, values: [0, midY, maxY]) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
-                        .foregroundStyle(.quaternary)
-                    AxisValueLabel {
-                        if let v = value.as(Double.self) {
-                            Text(duration(v))
-                                .font(.system(size: 10, design: .rounded).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 44, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-            .chartBackground { proxy in
-                GeometryReader { geometry in
-                    if let anchor = proxy.plotFrame {
-                        let plot = geometry[anchor]
-                        let colSpacing: CGFloat = 4
-                        let colWidth = max(0, (plot.width - colSpacing * 6) / 7)
-                        let selectedIndex = days.firstIndex(of: selectedDay)
-                        let hoveredIndex = hoveredDay.flatMap { d in
-                            d == selectedDay ? nil : days.firstIndex(of: d)
-                        }
-
-                        ZStack(alignment: .topLeading) {
-                            if let hoveredIndex {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.bbMint.opacity(0.055))
-                                    .frame(width: colWidth, height: plot.height)
-                                    .offset(x: CGFloat(hoveredIndex) * (colWidth + colSpacing), y: 0)
-                                    .transition(.opacity)
-                            }
-                            if let selectedIndex {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.bbMint.opacity(0.11))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.bbMint.opacity(0.30), lineWidth: 0.9)
-                                    }
-                                    .frame(width: colWidth, height: plot.height)
-                                    .offset(x: CGFloat(selectedIndex) * (colWidth + colSpacing), y: 0)
-                            }
-                        }
-                        .frame(width: plot.width, height: plot.height, alignment: .topLeading)
-                        .position(x: plot.midX, y: plot.midY)
-                        .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selectedIndex)
-                        .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredIndex)
-                        .onAppear { syncPlotInset(plot.minX) }
-                        .onChange(of: plot.minX) { _, newX in syncPlotInset(newX) }
-                    }
-                }
-            }
-            .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    if let anchor = proxy.plotFrame {
-                        let plot = geometry[anchor]
-                        HStack(spacing: 4) {
-                            ForEach(0..<7, id: \.self) { index in
-                                if index < days.count {
-                                    let date = days[index]
-                                    let review = reviewByDate[date]
-                                    dayColumnHitButton(date: date, review: review)
-                                } else {
-                                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                        }
-                        .frame(width: plot.width, height: plot.height)
-                        .position(x: plot.midX, y: plot.midY)
-                    }
-                }
-            }
-            .frame(height: 154)
-            .chartSurface()
-
-            // 日期与数值底标与真实绘图区左侧动态对齐（单实例跟手滑块）
-            HStack(spacing: 0) {
-                Color.clear.frame(width: max(0, dailyPlotLeadingInset), height: 1)
-                HStack(spacing: 4) {
-                    ForEach(0..<7, id: \.self) { index in
-                        if index < days.count {
-                            let date = days[index]
-                            let review = reviewByDate[date]
-                            dayFooterLabel(date: date, review: review)
-                        } else {
-                            Color.clear.frame(maxWidth: .infinity)
-                        }
-                    }
-                }
-                .backgroundPreferenceValue(DayFooterBoundsKey.self) { anchors in
-                    GeometryReader { proxy in
-                        ZStack(alignment: .topLeading) {
-                            if let hovered = hoveredDay, hovered != selectedDay, let anchor = anchors[hovered] {
-                                let rect = proxy[anchor]
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.bbBlue.opacity(0.06))
-                                    .frame(width: rect.width, height: rect.height)
-                                    .offset(x: rect.minX, y: rect.minY)
-                                    .transition(.opacity)
-                            }
-                            if let anchor = anchors[selectedDay] {
-                                let rect = proxy[anchor]
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.bbBlue.opacity(0.12))
-                                    .frame(width: rect.width, height: rect.height)
-                                    .offset(x: rect.minX, y: rect.minY)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selectedDay)
-                        .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredDay)
-                    }
-                }
-            }
-
-            Text("薄荷绿为离电亮屏，灰蓝为离电息屏；休眠与未记录时间不计入柱高。")
-                .font(BBType.caption)
-                .foregroundStyle(.secondary)
-        }
-        .productCard(accent: .bbMint)
-    }
-
-    private func syncPlotInset(_ minX: CGFloat) {
-        let adjusted = minX + 2 // 计入 chartSurface() 的 2pt 水平内边距
-        if abs(adjusted - dailyPlotLeadingInset) > 0.5 {
-            dailyPlotLeadingInset = adjusted
-        }
-    }
-
-    private func dayColumnHitButton(date: Date, review: UsageDayReview?) -> some View {
-        let selected = date == selectedDay
-        let valid = date >= earliest && date <= today
-        return Button {
-            withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
-                selectedDate = date
-            }
-        } label: {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!valid)
-        .onHover { isHovering in
-            guard valid else { return }
-            if isHovering {
-                hoveredDay = date
-            } else if hoveredDay == date {
-                hoveredDay = nil
-            }
-        }
-        .help(
-            review?.hasEvidence == true
-                ? "\(dateLabel(date, format: "M月d日"))：离电亮屏 \(duration(review?.screenOnSeconds ?? 0))；离电息屏 \(duration(review?.screenOffSeconds ?? 0))"
-                : "\(dateLabel(date, format: "M月d日"))：未记录"
-        )
-        .accessibilityLabel(
-            "\(dateLabel(date, format: "M月d日"))，\(review?.hasEvidence == true ? "离电\(duration(review?.batterySeconds ?? 0))" : "未记录")"
-        )
-        .accessibilityValue(selected ? "已选中" : "")
-        .onMoveCommand { direction in
-            let delta = direction == .left ? -1 : direction == .right ? 1 : 0
-            if delta != 0,
-               let next = calendar.date(byAdding: .day, value: delta, to: selectedDay),
-               next >= earliest, next <= today
-            {
-                withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
-                    selectedDate = next
-                }
-            }
-        }
-    }
-
-    private func dayFooterLabel(date: Date, review: UsageDayReview?) -> some View {
-        let selected = date == selectedDay
-        let valid = date >= earliest && date <= today
-        let valueText = review?.hasEvidence == true ? duration(review?.batterySeconds ?? 0) : "未记录"
-
-        return Button {
-            guard valid else { return }
-            withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
-                selectedDate = date
-            }
-        } label: {
-            VStack(spacing: 3) {
-                Text(date, format: .dateTime.month().day())
-                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? Color.bbBlue : Color.bbInk)
-                Text(valueText)
-                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .rounded).monospacedDigit())
-                    .foregroundStyle(valueText == "未记录" ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .animation(reduceMotion ? nil : ProductMotion.selection, value: selected)
-        }
-        .buttonStyle(ProductPressStyle())
-        .anchorPreference(key: DayFooterBoundsKey.self, value: .bounds) { [date: $0] }
-        .onHover { isHovering in
-            guard valid else { return }
-            if isHovering {
-                hoveredDay = date
-            } else if hoveredDay == date {
-                hoveredDay = nil
             }
         }
     }
@@ -513,13 +248,21 @@ struct BatteryUsageView: View {
                         .productWell(tint: .bbBlue, padding: 12)
                 }
                 HStack(spacing: 8) {
-                    StatusPillBadge(text: "休眠 \(duration(day.sleepSeconds))", tint: .bbPurple)
+                    StatusPillBadge(text: sleepSummaryPillText(day), tint: .bbPurple)
                     StatusPillBadge(text: "未记录 \(duration(day.unknownSeconds))", tint: .secondary)
                     Spacer()
                 }
             }
         }
         .productCard(accent: .bbMint)
+    }
+
+    private func sleepSummaryPillText(_ day: UsageDayReview) -> String {
+        let base = "休眠 \(duration(day.sleepSeconds))"
+        guard day.sleepSeconds >= 60, let drop = day.measuredSleepDropPercent else {
+            return base
+        }
+        return drop == 0 ? "\(base) · 无掉电" : "\(base) · 掉电 \(drop)%"
     }
 
     private func dayMetrics(_ day: UsageDayReview) -> some View {
@@ -702,19 +445,307 @@ struct BatteryUsageView: View {
         }
     }
 
-    private func key(_ title: String, color: Color) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2.5).fill(color).frame(width: 9, height: 9)
-            Text(title).font(BBType.captionMedium).foregroundStyle(.secondary)
-        }
-    }
-
     private func reload() async {
         let date = selectedDay
         let result = await reports.detail(for: date)
         guard !Task.isCancelled else { return }
         detail = result
         isLoading = false
+    }
+
+    private func duration(_ seconds: TimeInterval) -> String { UsageTimeFormat.duration(seconds) }
+}
+
+/// 日视图 7 天 Swift Charts 柱图独立子视图：将 `hoveredDay` 与绘图区 inset 状态隔离于此，
+/// 指针在 7 日柱条间移动时绝不触发父视图与下方 `UsageDayTimeline` 重建。
+private struct UsageDailyBarChartCard: View {
+    let reviews: [UsageDayReview]
+    let days: [Date]
+    let selectedDay: Date
+    let earliest: Date
+    let today: Date
+    let calendar: Calendar
+    let onSelectDate: (Date) -> Void
+
+    @State private var hoveredDay: Date?
+    @State private var dailyPlotLeadingInset: CGFloat = 52
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var maximumDailySeconds: Double {
+        max(3_600, ceil((reviews.map(\.batterySeconds).max() ?? 0) / 3_600) * 3_600)
+    }
+
+    var body: some View {
+        let entries = reviews
+        let reviewByDate = Dictionary(uniqueKeysWithValues: entries.map { ($0.date, $0) })
+        let maxY = maximumDailySeconds
+        let midY = maxY / 2
+
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(
+                title: "每日离电使用",
+                systemImage: "battery.75percent",
+                tint: .bbMint
+            ) {
+                HStack(spacing: 12) {
+                    key("亮屏", color: .bbMint)
+                    key("息屏", color: .bbSlateBlue)
+                }
+            }
+
+            Chart {
+                ForEach(0..<7, id: \.self) { index in
+                    let slot = String(index)
+                    let dayDate = index < days.count ? days[index] : nil
+                    let review: UsageDayReview? = dayDate.flatMap { reviewByDate[$0] }
+                    let isSelected = dayDate == selectedDay
+                    let isHovered = dayDate != nil && hoveredDay == dayDate
+
+                    if let review, review.hasEvidence, review.batterySeconds > 0 {
+                        let hasOff = review.screenOffSeconds > 0
+                        if review.screenOnSeconds > 0 {
+                            BarMark(
+                                x: .value("日期", slot),
+                                y: .value("亮屏", review.screenOnSeconds),
+                                width: .fixed(26)
+                            )
+                            .foregroundStyle(Color.bbMint)
+                            .opacity(isSelected ? 1.0 : (isHovered ? 0.85 : 0.65))
+                            .cornerRadius(hasOff ? 0 : 5)
+                        }
+                        if hasOff {
+                            BarMark(
+                                x: .value("日期", slot),
+                                y: .value("息屏", review.screenOffSeconds),
+                                width: .fixed(26)
+                            )
+                            .foregroundStyle(Color.bbSlateBlue)
+                            .opacity(isSelected ? 0.92 : (isHovered ? 0.75 : 0.55))
+                            .cornerRadius(5)
+                        }
+                    }
+                }
+            }
+            .chartXScale(domain: (0..<7).map(String.init))
+            .chartYScale(domain: 0...maxY)
+            .chartXAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading, values: [0, midY, maxY]) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3]))
+                        .foregroundStyle(.quaternary)
+                    AxisValueLabel {
+                        if let v = value.as(Double.self) {
+                            Text(duration(v))
+                                .font(.system(size: 10, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+            .chartBackground { proxy in
+                GeometryReader { geometry in
+                    if let anchor = proxy.plotFrame {
+                        let plot = geometry[anchor]
+                        let colSpacing: CGFloat = 4
+                        let colWidth = max(0, (plot.width - colSpacing * 6) / 7)
+                        let selectedIndex = days.firstIndex(of: selectedDay)
+                        let hoveredIndex = hoveredDay.flatMap { d in
+                            d == selectedDay ? nil : days.firstIndex(of: d)
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            if let hoveredIndex {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.bbMint.opacity(0.055))
+                                    .frame(width: colWidth, height: plot.height)
+                                    .offset(x: CGFloat(hoveredIndex) * (colWidth + colSpacing), y: 0)
+                                    .transition(.opacity)
+                            }
+                            if let selectedIndex {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.bbMint.opacity(0.11))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.bbMint.opacity(0.30), lineWidth: 0.9)
+                                    }
+                                    .frame(width: colWidth, height: plot.height)
+                                    .offset(x: CGFloat(selectedIndex) * (colWidth + colSpacing), y: 0)
+                            }
+                        }
+                        .frame(width: plot.width, height: plot.height, alignment: .topLeading)
+                        .position(x: plot.midX, y: plot.midY)
+                        .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selectedIndex)
+                        .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredIndex)
+                        .onAppear { syncPlotInset(plot.minX) }
+                        .onChange(of: plot.minX) { _, newX in syncPlotInset(newX) }
+                    }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    if let anchor = proxy.plotFrame {
+                        let plot = geometry[anchor]
+                        HStack(spacing: 4) {
+                            ForEach(0..<7, id: \.self) { index in
+                                if index < days.count {
+                                    let date = days[index]
+                                    let review = reviewByDate[date]
+                                    dayColumnHitButton(date: date, review: review)
+                                } else {
+                                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                        }
+                        .frame(width: plot.width, height: plot.height)
+                        .position(x: plot.midX, y: plot.midY)
+                    }
+                }
+            }
+            .frame(height: 154)
+            .chartSurface()
+
+            // 日期与数值底标与真实绘图区左侧动态对齐（单实例跟手滑块）
+            HStack(spacing: 0) {
+                Color.clear.frame(width: max(0, dailyPlotLeadingInset), height: 1)
+                HStack(spacing: 4) {
+                    ForEach(0..<7, id: \.self) { index in
+                        if index < days.count {
+                            let date = days[index]
+                            let review = reviewByDate[date]
+                            dayFooterLabel(date: date, review: review)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+                .backgroundPreferenceValue(DayFooterBoundsKey.self) { anchors in
+                    GeometryReader { proxy in
+                        ZStack(alignment: .topLeading) {
+                            if let hovered = hoveredDay, hovered != selectedDay, let anchor = anchors[hovered] {
+                                let rect = proxy[anchor]
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.bbBlue.opacity(0.06))
+                                    .frame(width: rect.width, height: rect.height)
+                                    .offset(x: rect.minX, y: rect.minY)
+                                    .transition(.opacity)
+                            }
+                            if let anchor = anchors[selectedDay] {
+                                let rect = proxy[anchor]
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.bbBlue.opacity(0.12))
+                                    .frame(width: rect.width, height: rect.height)
+                                    .offset(x: rect.minX, y: rect.minY)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selectedDay)
+                        .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredDay)
+                    }
+                }
+            }
+
+            Text("薄荷绿为离电亮屏，灰蓝为离电息屏；休眠与未记录时间不计入柱高。")
+                .font(BBType.caption)
+                .foregroundStyle(.secondary)
+        }
+        .productCard(accent: .bbMint)
+    }
+
+    private func syncPlotInset(_ minX: CGFloat) {
+        let adjusted = minX + 2 // 计入 chartSurface() 的 2pt 水平内边距
+        if abs(adjusted - dailyPlotLeadingInset) > 0.5 {
+            dailyPlotLeadingInset = adjusted
+        }
+    }
+
+    private func dayColumnHitButton(date: Date, review: UsageDayReview?) -> some View {
+        let selected = date == selectedDay
+        let valid = date >= earliest && date <= today
+        return Button {
+            withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
+                onSelectDate(date)
+            }
+        } label: {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!valid)
+        .onHover { isHovering in
+            guard valid else { return }
+            if isHovering {
+                hoveredDay = date
+            } else if hoveredDay == date {
+                hoveredDay = nil
+            }
+        }
+        .help(
+            review?.hasEvidence == true
+                ? "\(dateLabel(date, format: "M月d日"))：离电亮屏 \(duration(review?.screenOnSeconds ?? 0))；离电息屏 \(duration(review?.screenOffSeconds ?? 0))"
+                : "\(dateLabel(date, format: "M月d日"))：未记录"
+        )
+        .accessibilityLabel(
+            "\(dateLabel(date, format: "M月d日"))，\(review?.hasEvidence == true ? "离电\(duration(review?.batterySeconds ?? 0))" : "未记录")"
+        )
+        .accessibilityValue(selected ? "已选中" : "")
+        .onMoveCommand { direction in
+            let delta = direction == .left ? -1 : direction == .right ? 1 : 0
+            if delta != 0,
+               let next = calendar.date(byAdding: .day, value: delta, to: selectedDay),
+               next >= earliest, next <= today
+            {
+                withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
+                    onSelectDate(next)
+                }
+            }
+        }
+    }
+
+    private func dayFooterLabel(date: Date, review: UsageDayReview?) -> some View {
+        let selected = date == selectedDay
+        let valid = date >= earliest && date <= today
+        let valueText = review?.hasEvidence == true ? duration(review?.batterySeconds ?? 0) : "未记录"
+
+        return Button {
+            guard valid else { return }
+            withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
+                onSelectDate(date)
+            }
+        } label: {
+            VStack(spacing: 3) {
+                Text(date, format: .dateTime.month().day())
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? Color.bbBlue : Color.bbInk)
+                Text(valueText)
+                    .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .rounded).monospacedDigit())
+                    .foregroundStyle(valueText == "未记录" ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .animation(reduceMotion ? nil : ProductMotion.selection, value: selected)
+        }
+        .buttonStyle(ProductPressStyle())
+        .anchorPreference(key: DayFooterBoundsKey.self, value: .bounds) { [date: $0] }
+        .onHover { isHovering in
+            guard valid else { return }
+            if isHovering {
+                hoveredDay = date
+            } else if hoveredDay == date {
+                hoveredDay = nil
+            }
+        }
+    }
+
+    private func key(_ title: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2.5).fill(color).frame(width: 9, height: 9)
+            Text(title).font(BBType.captionMedium).foregroundStyle(.secondary)
+        }
     }
 
     private func duration(_ seconds: TimeInterval) -> String { UsageTimeFormat.duration(seconds) }
@@ -725,6 +756,8 @@ struct BatteryUsageView: View {
 
 struct UsageDayTimeline: View {
     let day: UsageDayReview
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.calendar) private var calendar
     @State private var selectedTime: Date?
 
     init(day: UsageDayReview, selectedTime: Date? = nil) {
@@ -732,8 +765,13 @@ struct UsageDayTimeline: View {
         _selectedTime = State(initialValue: selectedTime)
     }
 
-    private var nearest: UsagePlotPoint? {
+    private var selectedSleep: UsageSleepSummary? {
         guard let selectedTime else { return nil }
+        return day.sleepSummaries.first { selectedTime >= $0.visibleStart && selectedTime <= $0.visibleEnd }
+    }
+
+    private var nearest: UsagePlotPoint? {
+        guard let selectedTime, selectedSleep == nil else { return nil }
         return day.levels.min {
             abs($0.date.timeIntervalSince(selectedTime)) < abs($1.date.timeIntervalSince(selectedTime))
         }
@@ -772,36 +810,59 @@ struct UsageDayTimeline: View {
             }
 
             Chart {
+                ForEach(day.sleepSummaries) { sleep in
+                    RectangleMark(
+                        xStart: .value("休眠开始", sleep.visibleStart),
+                        xEnd: .value("休眠结束", sleep.visibleEnd),
+                        yStart: .value("基线", 0),
+                        yEnd: .value("顶部", 100)
+                    )
+                    .foregroundStyle(
+                        Color.bbPurple.opacity(
+                            selectedSleep?.id == sleep.id
+                                ? (scheme == .dark ? 0.22 : 0.14)
+                                : (scheme == .dark ? 0.11 : 0.06)
+                        )
+                    )
+                }
+
                 ForEach(Array(levelSegments.enumerated()), id: \.offset) { _, segment in
-                    ForEach(segment) { point in
-                        AreaMark(
-                            x: .value("时间", point.date),
-                            yStart: .value("基线", 0),
-                            yEnd: .value("电量", point.level),
-                            series: .value("连续区间", point.segment)
-                        )
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [Color.bbMint.opacity(0.18), Color.bbMint.opacity(0.01)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        LineMark(
-                            x: .value("时间", point.date),
-                            y: .value("电量", point.level),
-                            series: .value("连续区间", point.segment)
-                        )
-                        .foregroundStyle(Color.bbMint)
-                        .interpolationMethod(.linear)
-                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
-                        PointMark(x: .value("时间", point.date), y: .value("电量", point.level))
+                    if segment.count == 1, let only = segment.first {
+                        PointMark(x: .value("时间", only.date), y: .value("电量", only.level))
                             .foregroundStyle(Color.bbMint)
-                            .symbolSize(6)
+                            .symbolSize(24)
+                    } else {
+                        ForEach(segment) { point in
+                            AreaMark(
+                                x: .value("时间", point.date),
+                                yStart: .value("基线", 0),
+                                yEnd: .value("电量", point.level),
+                                series: .value("连续区间", point.segment)
+                            )
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [Color.bbMint.opacity(0.18), Color.bbMint.opacity(0.01)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            LineMark(
+                                x: .value("时间", point.date),
+                                y: .value("电量", point.level),
+                                series: .value("连续区间", point.segment)
+                            )
+                            .foregroundStyle(Color.bbMint)
+                            .interpolationMethod(.linear)
+                            .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+                        }
                     }
                 }
 
-                if let nearest, selectedTime != nil {
+                if selectedSleep != nil, let selectedTime {
+                    RuleMark(x: .value("读取时间", selectedTime))
+                        .foregroundStyle(Color.bbPurple.opacity(0.6))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
+                } else if let nearest, selectedTime != nil {
                     RuleMark(x: .value("读取时间", nearest.date))
                         .foregroundStyle(Color.bbMint.opacity(0.45))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
@@ -833,7 +894,16 @@ struct UsageDayTimeline: View {
             .chartPlotStyle { $0.clipped() }
             .chartOverlay { proxy in
                 GeometryReader { geometry in
-                    if let nearest, let anchor = proxy.plotFrame {
+                    if let selectedSleep, let selectedTime, let anchor = proxy.plotFrame {
+                        let plot = geometry[anchor]
+                        let x = plot.minX + (proxy.position(forX: selectedTime) ?? 0)
+                        sleepHoverTooltip(selectedSleep)
+                            .position(
+                                x: min(max(x, plot.minX + 92), plot.maxX - 92),
+                                y: plot.minY + 34
+                            )
+                            .allowsHitTesting(false)
+                    } else if let nearest, let anchor = proxy.plotFrame {
                         let plot = geometry[anchor]
                         let x = plot.minX + (proxy.position(forX: nearest.date) ?? 0)
                         let y = plot.minY + (proxy.position(forY: nearest.level) ?? 0)
@@ -892,7 +962,11 @@ struct UsageDayTimeline: View {
                     .foregroundStyle(color(span.activity))
                 }
 
-                if let nearest, selectedTime != nil {
+                if selectedSleep != nil, let selectedTime {
+                    RuleMark(x: .value("读取时间", selectedTime))
+                        .foregroundStyle(Color.bbPurple.opacity(0.75))
+                        .lineStyle(StrokeStyle(lineWidth: 1.25))
+                } else if let nearest, selectedTime != nil {
                     RuleMark(x: .value("读取时间", nearest.date))
                         .foregroundStyle(Color.bbMint.opacity(0.65))
                         .lineStyle(StrokeStyle(lineWidth: 1.25))
@@ -976,6 +1050,62 @@ struct UsageDayTimeline: View {
             RoundedRectangle(cornerRadius: 2).fill(color(activity)).frame(width: 8, height: 8)
             Text(name).font(BBType.micro).foregroundStyle(.secondary)
         }
+    }
+
+    private func sleepHoverTooltip(_ sleep: UsageSleepSummary) -> some View {
+        let startStr = sleepTimeText(sleep.sleepStart, prefix: sleep.startsBeforeDay ? "昨 " : "")
+        let endStr = sleepTimeText(sleep.sleepEnd, prefix: sleep.endsAfterDay ? "次日 " : "")
+        let durationStr = UsageTimeFormat.duration(sleep.fullDuration)
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color.bbPurple)
+                    .frame(width: 5, height: 5)
+                Text("休眠 · \(startStr)–\(endStr)")
+                    .font(BBType.micro.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text("(\(durationStr))")
+                    .font(BBType.micro.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+
+            if let startPct = sleep.startPercent, let endPct = sleep.endPercent, let delta = sleep.deltaPercent {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("\(startPct)% → \(endPct)%")
+                        .font(.system(size: 12, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(Color.bbInk)
+                    Text(sleepDeltaLabel(delta: delta, drainPerHour: sleep.drainPercentPerHour))
+                        .font(BBType.micro.monospacedDigit())
+                        .foregroundStyle(delta > 0 ? Color.bbMint : (delta < 0 ? Color.bbPurple : Color.secondary))
+                }
+            } else {
+                Text("休眠前后电量记录不完整")
+                    .font(BBType.micro)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
+        .fixedSize()
+        .productSurface(.card, tint: .bbPurple, cornerRadius: 10)
+    }
+
+    private func sleepTimeText(_ date: Date, prefix: String) -> String {
+        prefix + ProductDateFormatting.string(from: date, format: "HH:mm", timeZone: calendar.timeZone)
+    }
+
+    private func sleepDeltaLabel(delta: Int, drainPerHour: Double?) -> String {
+        if delta > 0 {
+            return "+\(delta)% · 休眠充电"
+        }
+        if delta == 0 {
+            return "无掉电"
+        }
+        if let drainPerHour {
+            return String(format: "%d%% · 约 %.1f%%/时", delta, drainPerHour)
+        }
+        return "\(delta)%"
     }
 }
 

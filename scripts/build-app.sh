@@ -10,15 +10,15 @@ cd "$SCRIPT_DIR/.."
 
 APP_NAME="BatteryArchive"
 PRODUCT_NAME="BatteryArchive"
-APP_VERSION="1.2.0"
-APP_BUILD="6"
+APP_VERSION="1.3.0"
+APP_BUILD="7"
 ICON_RESOURCE_NAME="BatteryArchiveIcon"
 HELPER_NAME="BatteryArchiveHelper"
 # 分发使用 release 构建，确保空闲 CPU 占用最低
 BUILD_DIR=".build/release"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
-BUNDLE_ID="com.batteryarchive.app"
-HELPER_BUNDLE_ID="com.batteryarchive.helper"
+BUNDLE_ID="io.github.miohalationm.batteryarchive"
+HELPER_BUNDLE_ID="io.github.miohalationm.batteryarchive.helper"
 ICON_DIR="Sources/BatteryArchive/Resources"
 
 echo "=== 编译 $APP_NAME 和 $HELPER_NAME（release） ==="
@@ -111,8 +111,21 @@ cat > "$HELPER_STAGING/Contents/Info.plist" << PLIST
 PLIST
 
 echo "=== 代码签名 ==="
+# 支持通过环境变量或未入库的 .signing.local 使用本机稳定签名证书（如 Apple Development / Developer ID），
+# 使后续应用更新免重复输入管理员密码；CI 与默认开源构建保持 ad-hoc（-）签名。
+if [ -z "${BATTERYARCHIVE_SIGN_IDENTITY:-}" ] && [ -f ".signing.local" ]; then
+    # shellcheck source=/dev/null
+    source ".signing.local"
+fi
+SIGN_IDENTITY="${BATTERYARCHIVE_SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "签名方式: 本地 ad-hoc (-)"
+else
+    echo "签名方式: 本机证书签名"
+fi
+
 # 签名 helper bundle（启用 Hardened Runtime 防同 UID 进程注入搭便车）
-codesign --force --options runtime --sign - --entitlements /dev/stdin "$HELPER_STAGING" << 'ENTITLEMENTS'
+codesign --force --options runtime --sign "$SIGN_IDENTITY" --entitlements /dev/stdin "$HELPER_STAGING" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -128,7 +141,7 @@ cp "$HELPER_STAGING/Contents/MacOS/$HELPER_NAME" "$APP_BUNDLE/Contents/Resources
 
 # 从 bundle 抽出的 Mach-O 不能沿用依赖 Info.plist 的旧签名；按其最终部署形态
 # 重新签名为独立 helper，否则严格校验与运行时 SecStaticCode 校验都会失败。
-codesign --force --options runtime --sign - --identifier "$HELPER_BUNDLE_ID" --entitlements /dev/stdin \
+codesign --force --options runtime --sign "$SIGN_IDENTITY" --identifier "$HELPER_BUNDLE_ID" --entitlements /dev/stdin \
     "$APP_BUNDLE/Contents/Resources/$HELPER_NAME" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -141,7 +154,7 @@ codesign --force --options runtime --sign - --identifier "$HELPER_BUNDLE_ID" --e
 ENTITLEMENTS
 
 # 签名主应用（启用 Hardened Runtime）
-codesign --force --options runtime --sign - --entitlements /dev/stdin "$APP_BUNDLE" << 'ENTITLEMENTS'
+codesign --force --options runtime --sign "$SIGN_IDENTITY" --entitlements /dev/stdin "$APP_BUNDLE" << 'ENTITLEMENTS'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

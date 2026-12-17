@@ -269,7 +269,7 @@ import Testing
       let output = root.appendingPathComponent(".build/qa-sleep-control")
       try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
 
-      let suite = "com.batteryarchive.tests.visual.sleepcontrol.\(UUID().uuidString)"
+      let suite = "io.github.miohalationm.batteryarchive.tests.visual.sleepcontrol.\(UUID().uuidString)"
       let defaults = UserDefaults(suiteName: suite)!
       defaults.removePersistentDomain(forName: suite)
       defer { defaults.removePersistentDomain(forName: suite) }
@@ -285,6 +285,25 @@ import Testing
           set { lock.withLock { _value = newValue } }
         }
       }
+      final class QAClockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _uptime: TimeInterval = 1_000
+        private var _date: Date
+        init(date: Date) { self._date = date }
+        var uptime: TimeInterval {
+          get { lock.withLock { _uptime } }
+          set { lock.withLock { _uptime = newValue } }
+        }
+        var date: Date {
+          get { lock.withLock { _date } }
+          set { lock.withLock { _date = newValue } }
+        }
+      }
+
+      let baseDate = Calendar.current.date(from: DateComponents(
+        year: 2026, month: 12, day: 8, hour: 1, minute: 18, second: 0
+      ))!
+      let clock = QAClockBox(date: baseDate)
       let telemetry = QATelemetryBox()
       let controller = SleepControlController(
         preferences: prefs,
@@ -296,17 +315,20 @@ import Testing
         displaySleepTrigger: QADisplaySleep(),
         lidDisplayMonitor: monitor,
         telemetryProvider: { telemetry.value },
-        noticeSender: { _, _, _ in }
+        noticeSender: { _, _, _ in },
+        uptimeProvider: { clock.uptime },
+        dateProvider: { clock.date }
       )
 
       // 1. 电池供电 · 无外接屏：折叠空闲态 & 展开态（浅色 + 深色）
+      var offExpandedHeights: [ColorScheme: Int] = [:]
       for scheme in [ColorScheme.light, .dark] {
         let suffix = scheme == .dark ? "dark" : "light"
         try renderOptionBPopover(
           controller: controller, charging: false, expanded: false, scheme: scheme,
           to: output.appendingPathComponent("popover-optionb-collapsed-off-\(suffix).png")
         )
-        try renderOptionBPopover(
+        offExpandedHeights[scheme] = try renderOptionBPopover(
           controller: controller, charging: false, expanded: true, scheme: scheme,
           to: output.appendingPathComponent("popover-optionb-expanded-no-external-\(suffix).png")
         )
@@ -323,6 +345,43 @@ import Testing
       }
       await controller.stop(reason: .manual)
 
+      // 2B. Timer Tier 2：定时运行态展开 3×2 网格（顶栏「剩 42 分钟 · 02:18」、+15分/+30分 胶囊与 0px 高度一致性）
+      await controller.start(mode: .preventIdle, duration: .oneHour)
+      clock.uptime += 18 * 60
+      clock.date = baseDate.addingTimeInterval(18 * 60) // 01:36 -> 剩 42 分钟 · 02:18
+      await controller.refresh()
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        let timedHeight = try renderOptionBPopover(
+          controller: controller, charging: false, expanded: true, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-timed-expanded-\(suffix).png")
+        )
+        #expect(timedHeight == offExpandedHeights[scheme])
+
+        // 内联「自定义…」子面板：按时长（15 分钟 / 8 小时快捷胶囊 + 小时/分钟步进器 + 应用）
+        try renderOptionBPopover(
+          controller: controller, charging: false, expanded: true,
+          customTimerExpanded: true, customTab: .duration, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-custom-duration-\(suffix).png")
+        )
+      }
+
+      // 2C. Timer Tier 2：内联「自定义…」子面板（到时间）+ 第 6 格「至 18:00」激活态
+      let target1800 = SleepControlPolicy.resolveNextClockTarget(hour: 18, minute: 0, now: clock.date)
+      await controller.updateRunningSession(
+        to: .init(mode: .preventIdle, schedule: .until(targetDate: target1800)),
+        preserveDeadline: false
+      )
+      for scheme in [ColorScheme.light, .dark] {
+        let suffix = scheme == .dark ? "dark" : "light"
+        try renderOptionBPopover(
+          controller: controller, charging: false, expanded: true,
+          customTimerExpanded: true, customTab: .clockTarget, scheme: scheme,
+          to: output.appendingPathComponent("popover-optionb-custom-clock-\(suffix).png")
+        )
+      }
+      await controller.stop(reason: .manual)
+
       // 3. 外接电源 + 外接显示器：展开态（浅色 + 深色，展示原生合盖模式提示）
       telemetry.value = PowerTelemetryInput(
         sourceKnown: true, batteryPercent: 78, externalConnected: true, isCharging: true, thermal: .nominal
@@ -331,26 +390,31 @@ import Testing
         lidClosed: false, internalAvailable: true, externalAvailable: true, onlineDisplayCount: 2, displaysAsleep: false
       )
       await controller.refresh()
+      var externalOffExpandedHeights: [ColorScheme: Int] = [:]
       for scheme in [ColorScheme.light, .dark] {
         let suffix = scheme == .dark ? "dark" : "light"
-        try renderOptionBPopover(
+        externalOffExpandedHeights[scheme] = try renderOptionBPopover(
           controller: controller, charging: true, expanded: true, scheme: scheme,
           to: output.appendingPathComponent("popover-optionb-expanded-external-\(suffix).png")
         )
       }
 
-      // 4. 外接电源 + 外接显示器：「合盖继续运行」激活态（折叠 + 展开含外接屏息屏开关，浅色 + 深色）
+      // 4. 外接电源 + 外接显示器：「合盖继续运行」定时激活态（折叠 + 展开含外接屏息屏开关与 +15分/+30分 + 设置卡片完整 ETA 与 +15分，浅色 + 深色）
       await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, duration: .fourHours))
+      clock.uptime += 45 * 60
+      clock.date = clock.date.addingTimeInterval(45 * 60) // 02:21 -> 剩 3 小时 15 分钟 · 预计 05:36 结束
+      await controller.refresh()
       for scheme in [ColorScheme.light, .dark] {
         let suffix = scheme == .dark ? "dark" : "light"
         try renderOptionBPopover(
           controller: controller, charging: true, expanded: false, scheme: scheme,
           to: output.appendingPathComponent("popover-optionb-closed-lid-collapsed-\(suffix).png")
         )
-        try renderOptionBPopover(
+        let closedLidExpandedHeight = try renderOptionBPopover(
           controller: controller, charging: true, expanded: true, scheme: scheme,
           to: output.appendingPathComponent("popover-optionb-closed-lid-expanded-external-\(suffix).png")
         )
+        #expect(closedLidExpandedHeight == externalOffExpandedHeights[scheme])
         try renderSettingsSleepControlCard(
           controller: controller, scheme: scheme,
           to: output.appendingPathComponent("settings-sleep-control-\(suffix).png")
@@ -374,12 +438,12 @@ import Testing
 
       let hosting = NSHostingView(rootView: content)
       hosting.appearance = appearance
-      let height = max(200, ceil(hosting.fittingSize.height))
-      let bounds = NSRect(x: 0, y: 0, width: width, height: height)
-      hosting.frame = bounds
+      let initialHeight = max(200, ceil(hosting.fittingSize.height))
+      let initialBounds = NSRect(x: 0, y: 0, width: width, height: initialHeight)
+      hosting.frame = initialBounds
 
       let window = NSWindow(
-        contentRect: bounds,
+        contentRect: initialBounds,
         styleMask: [.borderless],
         backing: .buffered,
         defer: false
@@ -395,11 +459,19 @@ import Testing
 
       window.layoutIfNeeded()
       hosting.layoutSubtreeIfNeeded()
+      let settledHeight = max(initialHeight, ceil(hosting.fittingSize.height))
+      let settledBounds = NSRect(x: 0, y: 0, width: width, height: settledHeight)
+      if settledBounds.height != initialBounds.height {
+        window.setContentSize(settledBounds.size)
+        hosting.frame = settledBounds
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+      }
 
       guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: Int(width * 2),
-        pixelsHigh: Int(height * 2),
+        pixelsHigh: Int(settledHeight * 2),
         bitsPerSample: 8,
         samplesPerPixel: 4,
         hasAlpha: true,
@@ -411,25 +483,32 @@ import Testing
         Issue.record("Failed to allocate bitmap rep for settings QA")
         return
       }
-      rep.size = bounds.size
-      hosting.cacheDisplay(in: bounds, to: rep)
+      rep.size = settledBounds.size
+      appearance.performAsCurrentDrawingAppearance {
+        hosting.cacheDisplay(in: settledBounds, to: rep)
+      }
       let pngData = try #require(rep.representation(using: .png, properties: [:]))
       try pngData.write(to: outputURL, options: .atomic)
     }
 
     @MainActor
+    @discardableResult
     private func renderOptionBPopover(
       controller: SleepControlController,
       charging: Bool,
       expanded: Bool,
+      customTimerExpanded: Bool = false,
+      customTab: CustomTimerTab = .duration,
       scheme: ColorScheme,
       to outputURL: URL
-    ) throws {
+    ) throws -> Int {
       let appearance = try #require(NSAppearance(named: scheme == .dark ? .darkAqua : .aqua))
       let content = PopoverPreviewFixture(
         charging: charging,
         sleepControl: controller,
-        sleepControlExpanded: expanded
+        sleepControlExpanded: expanded,
+        sleepControlCustomTimerExpanded: customTimerExpanded,
+        sleepControlCustomTab: customTab
       )
       .environment(\.colorScheme, scheme)
 
@@ -468,6 +547,7 @@ import Testing
       }
 
       var pngData: Data?
+      var renderedPixelHeight = Int(settledHeight * 2)
       if let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: Int(width * 2),
@@ -485,6 +565,7 @@ import Testing
           hosting.cacheDisplay(in: settledBounds, to: rep)
         }
         #expect(rep.pixelsWide == 624)
+        renderedPixelHeight = rep.pixelsHigh
         pngData = rep.representation(using: .png, properties: [:])
       }
 
@@ -497,11 +578,196 @@ import Testing
         }
         let rendered = try #require(cgImage)
         #expect(rendered.width == 624)
+        renderedPixelHeight = rendered.height
         pngData = NSBitmapImageRep(cgImage: rendered).representation(using: .png, properties: [:])
       }
 
       let data = try #require(pngData)
       try data.write(to: outputURL)
+      return renderedPixelHeight
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["BA_RENDER_PRODUCT_QA"] == "1"))
+    @MainActor func aboutPageVisualQA() async throws {
+      let output = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(".build/qa-about", isDirectory: true)
+      try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+
+      let fixedCheckDate = Calendar.current.date(bySettingHour: 3, minute: 25, second: 0, of: Date()) ?? Date()
+      let fixedPublishDate = Date(timeIntervalSince1970: 1_796_688_000)
+
+      let upToDateChecker = UpdateChecker(currentVersionString: AppBrand.version)
+      upToDateChecker.setPreviewState(
+        .upToDate(
+          latestVersion: SemanticVersion(parsing: AppBrand.version)!,
+          releaseURL: AppBrand.releasesURL,
+          checkedAt: fixedCheckDate
+        ),
+        lastCheckedAt: fixedCheckDate
+      )
+
+      let updateRelease = ReleaseInfo(
+        tagName: "v1.4.0",
+        version: SemanticVersion(major: 1, minor: 4, patch: 0),
+        title: "BatteryArchive v1.4.0",
+        notes: """
+        ### 主要更新
+        - 菜单栏弹窗改为 mouseDown 瞬时响应，消除切换主窗口延时，静置内存降至 ~16 MB
+        - 休眠控制定时升级：支持 15 分钟 / 8 小时、自定义时长、按结束时刻定时与 +15/+30 分钟快捷延签
+        - 新增独立「关于」页面，集成 GitHub 仓库入口与隐私优先的软件更新检查
+        """,
+        publishedAt: fixedPublishDate,
+        releasePageURL: URL(string: "https://github.com/MiohalationM/BatteryArchive/releases/tag/v1.4.0")!,
+        dmgDownloadURL: URL(string: "https://github.com/MiohalationM/BatteryArchive/releases/download/v1.4.0/BatteryArchive-v1.4.0.dmg")!,
+        dmgAssetName: "BatteryArchive-v1.4.0.dmg",
+        dmgAssetSize: 4_820_000
+      )
+      let updateAvailableChecker = UpdateChecker(currentVersionString: AppBrand.version)
+      updateAvailableChecker.setPreviewState(
+        .updateAvailable(updateRelease, checkedAt: fixedCheckDate),
+        lastCheckedAt: fixedCheckDate
+      )
+
+      let appIconURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("Sources/BatteryArchive/Resources/AppIcon.png")
+      let previousAppIcon = NSApplication.shared.applicationIconImage
+      if let realIcon = NSImage(contentsOf: appIconURL) {
+        NSApplication.shared.applicationIconImage = realIcon
+      }
+      defer {
+        if let previousAppIcon {
+          NSApplication.shared.applicationIconImage = previousAppIcon
+        }
+      }
+
+      func renderAboutScene(
+        checker: UpdateChecker,
+        name: String,
+        scheme: ColorScheme,
+        appearanceName: NSAppearance.Name
+      ) throws {
+        let appearance = try #require(NSAppearance(named: appearanceName))
+        let height: CGFloat = checker.hasUnacknowledgedUpdate ? 880 : 760
+        let canvasNSColor = scheme == .dark
+          ? NSColor(srgbRed: 0.102, green: 0.106, blue: 0.118, alpha: 1)
+          : NSColor(srgbRed: 0.957, green: 0.961, blue: 0.969, alpha: 1)
+        let sidebarColor = scheme == .dark
+          ? Color(red: 0.086, green: 0.090, blue: 0.102)
+          : Color(red: 0.935, green: 0.940, blue: 0.950)
+        let canvasColor = Color(nsColor: canvasNSColor)
+
+        let view = HStack(spacing: 0) {
+          ProductSidebar(
+            selection: .constant(.about),
+            hasUpdateBadge: checker.hasUnacknowledgedUpdate
+          ) {
+            VStack(alignment: .leading, spacing: 7) {
+              HStack(spacing: 7) {
+                Image(systemName: "powerplug.fill")
+                  .font(.system(size: 13, weight: .semibold))
+                  .foregroundStyle(Color.bbBlue)
+                Text("95%")
+                  .font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit())
+                  .foregroundStyle(Color.bbInk)
+                Spacer(minLength: 4)
+                Circle().fill(Color.bbBlue).frame(width: 6, height: 6)
+              }
+              BatteryChargeGauge(level: 95, mode: .external, targetPercent: 95, height: 5)
+              Text("电源供电").font(BBType.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+          }
+          .background(sidebarColor)
+
+          VStack(spacing: 0) {
+            ProductPageHeader(
+              title: "关于",
+              subtitle: "版本信息、软件更新与开源项目",
+              systemImage: "info.circle.fill",
+              tint: .bbBlue
+            )
+            AboutContentStack(updateChecker: checker)
+              .padding(.horizontal, BBDesign.pagePadding)
+              .padding(.top, 10)
+              .padding(.bottom, 24)
+              .frame(maxWidth: BBDesign.formMaxWidth, alignment: .leading)
+              .frame(maxWidth: .infinity, alignment: .topLeading)
+            Spacer(minLength: 0)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .background(canvasColor)
+        }
+        .background(canvasColor)
+        .frame(width: 960, height: height)
+        .environment(\.colorScheme, scheme)
+
+        let window = NSWindow(
+          contentRect: NSRect(x: -10_000, y: -10_000, width: 960, height: height),
+          styleMask: [.borderless],
+          backing: .buffered,
+          defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.isOpaque = true
+        window.backgroundColor = canvasNSColor
+        window.appearance = appearance
+        let hosting = NSHostingView(rootView: view)
+        hosting.appearance = appearance
+        hosting.frame = NSRect(x: 0, y: 0, width: 960, height: height)
+        window.contentView = hosting
+        defer { window.close() }
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        let rep = try #require(NSBitmapImageRep(
+          bitmapDataPlanes: nil,
+          pixelsWide: 1920,
+          pixelsHigh: Int(height * 2),
+          bitsPerSample: 8,
+          samplesPerPixel: 4,
+          hasAlpha: true,
+          isPlanar: false,
+          colorSpaceName: .deviceRGB,
+          bytesPerRow: 0,
+          bitsPerPixel: 0
+        ))
+        rep.size = NSSize(width: 960, height: height)
+        appearance.performAsCurrentDrawingAppearance {
+          hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        }
+        let sidebarNSColor = scheme == .dark
+          ? NSColor(srgbRed: 0.086, green: 0.090, blue: 0.102, alpha: 1)
+          : NSColor(srgbRed: 0.935, green: 0.940, blue: 0.950, alpha: 1)
+        let cgImage = try #require(rep.cgImage)
+        let widthPx = 1920
+        let heightPx = Int(height * 2)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let cgCtx = try #require(CGContext(
+          data: nil,
+          width: widthPx,
+          height: heightPx,
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: colorSpace,
+          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        cgCtx.setFillColor(canvasNSColor.cgColor)
+        cgCtx.fill(CGRect(x: 0, y: 0, width: widthPx, height: heightPx))
+        cgCtx.setFillColor(sidebarNSColor.cgColor)
+        cgCtx.fill(CGRect(x: 0, y: 0, width: Int(BBDesign.sidebarWidth * 2), height: heightPx))
+        cgCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: widthPx, height: heightPx))
+        let flattened = try #require(cgCtx.makeImage())
+        let data = try #require(
+          NSBitmapImageRep(cgImage: flattened).representation(using: .png, properties: [:])
+        )
+        try data.write(to: output.appendingPathComponent(name))
+      }
+
+      try renderAboutScene(checker: upToDateChecker, name: "about-page-uptodate-light.png", scheme: .light, appearanceName: .aqua)
+      try renderAboutScene(checker: upToDateChecker, name: "about-page-uptodate-dark.png", scheme: .dark, appearanceName: .darkAqua)
+      try renderAboutScene(checker: updateAvailableChecker, name: "about-page-update-available-light.png", scheme: .light, appearanceName: .aqua)
+      try renderAboutScene(checker: updateAvailableChecker, name: "about-page-update-available-dark.png", scheme: .dark, appearanceName: .darkAqua)
     }
   }
 
@@ -1004,6 +1270,8 @@ import Testing
     var charging = false
     var sleepControl: SleepControlController? = nil
     var sleepControlExpanded = false
+    var sleepControlCustomTimerExpanded = false
+    var sleepControlCustomTab: CustomTimerTab = .duration
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -1094,7 +1362,12 @@ import Testing
         }
 
         if let sleepControl {
-          SleepControlPopoverSection(sleepControl: sleepControl, expanded: sleepControlExpanded)
+          SleepControlPopoverSection(
+            sleepControl: sleepControl,
+            expanded: sleepControlExpanded,
+            customTimerExpanded: sleepControlCustomTimerExpanded,
+            initialCustomTab: sleepControlCustomTab
+          )
         }
 
         hairlineDivider

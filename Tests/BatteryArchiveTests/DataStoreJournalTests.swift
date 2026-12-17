@@ -252,4 +252,96 @@ import Foundation
         #expect(DataStore(directory: legacyDir).allSnapshots().map(\.id) == [legacySnap.id])
         #expect(DataStore(directory: targetDir).allSnapshots().map(\.id) == [targetSnap.id])
     }
+
+    @Test func o1CountsMatchFullReadsAndConcurrentWritesStayImmediatelyVisible() async throws {
+        let ctx = try makeStore()
+        defer { cleanUp(ctx.dir) }
+        let store = DataStore(directory: ctx.dir)
+
+        // 1. Empty store parity
+        #expect(store.snapshotCount() == 0)
+        #expect(store.localSnapshots().count == 0)
+        #expect(store.healthRecordCount() == 0)
+        #expect(store.healthHistory().count == 0)
+
+        // 2. Immediate lock-backed visibility for snapshots even before flushPendingWritesForTesting()
+        let base = Date().addingTimeInterval(-1_800)
+        for i in 0..<5 {
+            store.saveSnapshot(BatterySnapshot(
+                timestamp: base.addingTimeInterval(Double(i) * 2),
+                level: Double(80 - i),
+                isCharging: false,
+                wattage: 6.0
+            ))
+            #expect(store.snapshotCount() == i + 1)
+            #expect(store.localSnapshots().count == i + 1)
+            #expect(store.allSnapshots().count == i + 1)
+        }
+        #expect(store.localSnapshots(limit: 3).count == 3)
+        #expect(store.snapshotCount() == 5)
+
+        // 3. Health record O(1) count matches full healthHistory() across multiple days
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date()).addingTimeInterval(12 * 3600)
+        for dayOffset in 0..<3 {
+            let recordDate = calendar.date(byAdding: .day, value: -dayOffset, to: today)!
+            store.recordHealthSample(
+                date: recordDate,
+                systemHealthPercent: 95 - Double(dayOffset),
+                systemHealthReadAt: recordDate,
+                fullChargeCapacityMah: 4000 - dayOffset * 10,
+                nominalCapacityMah: 4020,
+                designCapacityMah: 4382,
+                cycleCount: 150 + dayOffset,
+                designCycleCount: 1000,
+                temperatureC: 30.5
+            )
+        }
+        store.flushPendingWritesForTesting()
+        #expect(store.healthRecordCount() == 3)
+        #expect(store.healthRecordCount() == store.healthHistory().count)
+
+        // 4. Concurrent writes and lock-backed reads stay race-free, deadlock-free, and immediately visible
+        let concurrentBase = Date().addingTimeInterval(-300)
+        let concurrentCount = 40
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<concurrentCount {
+                group.addTask {
+                    store.saveSnapshot(BatterySnapshot(
+                        timestamp: concurrentBase.addingTimeInterval(Double(i) * 0.5),
+                        level: 75,
+                        isCharging: false,
+                        wattage: 7.2
+                    ))
+                }
+                if i.isMultiple(of: 4) {
+                    group.addTask {
+                        let count = store.snapshotCount()
+                        let snaps = store.localSnapshots()
+                        let healthCount = store.healthRecordCount()
+                        let health = store.healthHistory()
+                        #expect(count >= 5)
+                        #expect(snaps.count >= 5)
+                        #expect(healthCount == 3)
+                        #expect(health.count == 3)
+                    }
+                }
+            }
+        }
+
+        // Immediately visible via lock-backed reads before flushing the utility I/O queue
+        let expectedTotal = 5 + concurrentCount
+        #expect(store.snapshotCount() == expectedTotal)
+        #expect(store.localSnapshots().count == expectedTotal)
+        #expect(store.allSnapshots().count == expectedTotal)
+        #expect(store.healthRecordCount() == store.healthHistory().count)
+
+        // Persisted journal matches after flush + cold reload
+        store.flushPendingWritesForTesting()
+        let reloaded = DataStore(directory: ctx.dir)
+        #expect(reloaded.snapshotCount() == expectedTotal)
+        #expect(reloaded.localSnapshots().count == expectedTotal)
+        #expect(reloaded.healthRecordCount() == 3)
+        #expect(reloaded.healthHistory().count == 3)
+    }
 }

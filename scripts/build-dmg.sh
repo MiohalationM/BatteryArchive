@@ -16,8 +16,17 @@ DMG_DIR="$BUILD_DIR/dmg"
 VOLUME_NAME="BatteryArchive"
 
 echo "=== Building signed app bundle ==="
-bash scripts/build-app.sh
+# 公开 DMG 发布默认强制 ad-hoc（-）签名，避免误把本机 .signing.local 里的个人开发证书打进公开发行包；
+# 如需显式使用 Developer ID 分发证书，可通过环境变量 BATTERYARCHIVE_SIGN_IDENTITY 覆盖。
+DMG_SIGN_IDENTITY="${BATTERYARCHIVE_SIGN_IDENTITY:--}"
+BATTERYARCHIVE_SIGN_IDENTITY="$DMG_SIGN_IDENTITY" bash scripts/build-app.sh
 codesign --verify --deep --strict "$APP_BUNDLE"
+if [ "$DMG_SIGN_IDENTITY" = "-" ]; then
+    if codesign -dvvv "$APP_BUNDLE" 2>&1 | grep -q '^Authority='; then
+        echo "ERROR: public ad-hoc DMG unexpectedly contains a personal signing Authority" >&2
+        exit 1
+    fi
+fi
 
 echo "=== Creating DMG ($DMG_NAME) ==="
 rm -rf "$DMG_DIR"

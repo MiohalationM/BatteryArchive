@@ -3,12 +3,13 @@ import Security
 import CryptoKit
 import os
 
-private let helperInstallerLogger = Logger(subsystem: "com.batteryarchive", category: "HelperInstaller")
+private let helperInstallerLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "HelperInstaller")
 
 /// Disk/signature checks and explicit privileged operations. No sampling or XPC.
 struct HelperInstaller: Sendable {
-    static let helperIdentifier = "com.batteryarchive.helper"
+    static let helperIdentifier = AppBrand.helperIdentifier
     static let legacyHelperIdentifier = "com.batterybar.helper"
+    static let legacyArchiveHelperIdentifier = "com.batteryarchive.helper"
 
     func installedState() -> InstalledHelperState {
         Self.installedState(
@@ -19,10 +20,16 @@ struct HelperInstaller: Sendable {
     }
 
     func hasLegacyHelperInstalled() -> Bool {
-        Self.hasLegacyHelperInstalled(
-            binaryExists: FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/\(Self.legacyHelperIdentifier)"),
-            plistExists: FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/\(Self.legacyHelperIdentifier).plist")
+        let fm = FileManager.default
+        let hasLegacyBar = Self.hasLegacyHelperInstalled(
+            binaryExists: fm.fileExists(atPath: "/Library/PrivilegedHelperTools/\(Self.legacyHelperIdentifier)"),
+            plistExists: fm.fileExists(atPath: "/Library/LaunchDaemons/\(Self.legacyHelperIdentifier).plist")
         )
+        let hasLegacyArchive = Self.hasLegacyHelperInstalled(
+            binaryExists: fm.fileExists(atPath: "/Library/PrivilegedHelperTools/\(Self.legacyArchiveHelperIdentifier)"),
+            plistExists: fm.fileExists(atPath: "/Library/LaunchDaemons/\(Self.legacyArchiveHelperIdentifier).plist")
+        )
+        return hasLegacyBar || hasLegacyArchive
     }
 
     static func hasLegacyHelperInstalled(binaryExists: Bool, plistExists: Bool) -> Bool {
@@ -105,7 +112,7 @@ struct HelperInstaller: Sendable {
     /// Helper 关闭时比较磁盘代码签名哈希、客户端绑定与 RunAtLoad 配置，不建立 XPC 连接、不触发 launchd。
     /// 用于提示遗留版本需要更新，同时保持“默认关闭 = 零 Helper 调用”。
     private func dormantInstalledHelperNeedsUpdate() -> Bool {
-        let installedURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.batteryarchive.helper")
+        let installedURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/\(Self.helperIdentifier)")
         guard let bundledPath = resolvedHelperSourcePath(),
               staticCodeIsValid(at: installedURL),
               let installedHash = staticCodeCDHash(at: installedURL),
@@ -116,13 +123,32 @@ struct HelperInstaller: Sendable {
               let env = plist["EnvironmentVariables"] as? [String: String],
               (plist["RunAtLoad"] as? Bool) == true
         else { return true }
-        return Self.needsUpdate(installedHash: installedHash, bundledHash: bundledHash,
-                                clientHash: clientHash, authorizedHash: env["BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH"])
+        return Self.needsUpdate(
+            installedHash: installedHash,
+            bundledHash: bundledHash,
+            clientHash: clientHash,
+            authorizedHash: env["BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH"],
+            clientCertSHA256: currentExecutableSigningCertSHA256(),
+            authorizedCertSHA256: env["BATTERYARCHIVE_AUTHORIZED_CLIENT_CERT_SHA256"]
+        )
     }
 
-    static func needsUpdate(installedHash: String, bundledHash: String, clientHash: String, authorizedHash: String?) -> Bool {
-        installedHash.lowercased() != bundledHash.lowercased()
-            || clientHash.isEmpty || authorizedHash?.lowercased() != clientHash.lowercased()
+    static func needsUpdate(
+        installedHash: String,
+        bundledHash: String,
+        clientHash: String,
+        authorizedHash: String?,
+        clientCertSHA256: String? = nil,
+        authorizedCertSHA256: String? = nil
+    ) -> Bool {
+        guard installedHash.lowercased() == bundledHash.lowercased() else { return true }
+        if let expectedCert = authorizedCertSHA256?.lowercased(), !expectedCert.isEmpty {
+            guard let actualCert = clientCertSHA256?.lowercased(), !actualCert.isEmpty else {
+                return true
+            }
+            return actualCert != expectedCert
+        }
+        return clientHash.isEmpty || authorizedHash?.lowercased() != clientHash.lowercased()
     }
 
     // The hash is checked on the root-owned copy that will actually be installed.
@@ -147,7 +173,7 @@ struct HelperInstaller: Sendable {
     /usr/sbin/chown root:wheel "$stage/helper" "$stage/daemon.plist"
     /bin/chmod 755 "$stage/helper"
     /bin/chmod 644 "$stage/daemon.plist"
-    /bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true
+    /bin/launchctl bootout system/io.github.miohalationm.batteryarchive.helper 2>/dev/null || true
     if test -f "/Library/Application Support/BatteryArchive/sleep-override.json" || test -f /var/run/com.batteryarchive.sleep-override; then
         if ! "$stage/helper" --restore-sleep; then
             if test -f "$plistDestination"; then
@@ -156,6 +182,8 @@ struct HelperInstaller: Sendable {
             exit 1
         fi
     fi
+    /bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true
+    /bin/rm -f /Library/PrivilegedHelperTools/com.batteryarchive.helper /Library/LaunchDaemons/com.batteryarchive.helper.plist
     /bin/launchctl bootout system/com.batterybar.helper 2>/dev/null || true
     /bin/rm -f /Library/PrivilegedHelperTools/com.batterybar.helper /Library/LaunchDaemons/com.batterybar.helper.plist
     /bin/mv -fh "$stage/helper" "$destination"
@@ -195,6 +223,25 @@ struct HelperInstaller: Sendable {
         return staticCodeCDHash(at: executableURL)
     }
 
+    private func staticCodeSigningCertSHA256(at url: URL) -> String? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let code else { return nil }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leafCert = certs.first else { return nil }
+        let certData = SecCertificateCopyData(leafCert) as Data
+        guard !certData.isEmpty else { return nil }
+        return SHA256.hash(data: certData).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func currentExecutableSigningCertSHA256() -> String? {
+        guard let executableURL = Bundle.main.executableURL else { return nil }
+        return staticCodeSigningCertSHA256(at: executableURL)
+    }
+
     /// Expected payload digest; the privileged installer verifies its private staged copy.
     static func sha256Hex(at path: String) -> String? {
         guard let data = FileManager.default.contents(atPath: path) else { return nil }
@@ -203,7 +250,7 @@ struct HelperInstaller: Sendable {
 
     /// 执行安装
     private func installHelper(from helperPath: String, forClosedLid: Bool) -> Bool {
-        let helperID = "com.batteryarchive.helper"
+        let helperID = Self.helperIdentifier
         let installPath = "/Library/PrivilegedHelperTools/\(helperID)"
         let plistPath = "/Library/LaunchDaemons/\(helperID).plist"
         guard let authorizedClientCDHash = currentExecutableCDHash() else {
@@ -213,6 +260,19 @@ struct HelperInstaller: Sendable {
         guard let expectedSourceSHA256 = Self.sha256Hex(at: helperPath) else {
             helperInstallerLogger.error("Cannot hash bundled Helper before install")
             return false
+        }
+
+        let authEnvEntry: String
+        if let signingCertSHA256 = currentExecutableSigningCertSHA256() {
+            authEnvEntry = """
+                    <key>BATTERYARCHIVE_AUTHORIZED_CLIENT_CERT_SHA256</key>
+                    <string>\(signingCertSHA256)</string>
+            """
+        } else {
+            authEnvEntry = """
+                    <key>BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH</key>
+                    <string>\(authorizedClientCDHash)</string>
+            """
         }
 
         let plistContent = """
@@ -237,8 +297,7 @@ struct HelperInstaller: Sendable {
             </dict>
             <key>EnvironmentVariables</key>
             <dict>
-                <key>BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH</key>
-                <string>\(authorizedClientCDHash)</string>
+        \(authEnvEntry)
             </dict>
         </dict>
         </plist>
@@ -254,7 +313,7 @@ struct HelperInstaller: Sendable {
             installPath,
             plistPath,
             plistContent,
-            forClosedLid ? "\(AppBrand.displayName)需要安装后台辅助服务以启用合盖继续运行"
+            forClosedLid ? "\(AppBrand.displayName)需要安装后台辅助服务以启用合盖不休眠"
                 : "\(AppBrand.displayName)需要安装后台辅助服务以读取 CPU/GPU 分项功耗",
             expectedSourceSHA256,
             Self.installShellScript,
@@ -278,13 +337,14 @@ struct HelperInstaller: Sendable {
         """
         on run argv
             set restoreCmd to "if test -f '/Library/Application Support/BatteryArchive/sleep-override.json' || test -f /var/run/com.batteryarchive.sleep-override; then if test -x " & quoted form of (item 2 of argv) & "; then " & quoted form of (item 2 of argv) & " --restore-sleep || /usr/bin/pmset -a disablesleep 0; else /usr/bin/pmset -a disablesleep 0; fi; fi"
-            set shellCommand to "(/bin/launchctl bootout " & quoted form of (item 1 of argv) & " 2>/dev/null || true) && (/bin/launchctl bootout " & quoted form of (item 4 of argv) & " 2>/dev/null || true) && (" & restoreCmd & ") && /bin/rm -f " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv) & " '/Library/Application Support/BatteryArchive/sleep-override.json' /var/run/com.batteryarchive.sleep-override"
+            set legacyCleanup to "(/bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true) && /bin/rm -f /Library/PrivilegedHelperTools/com.batteryarchive.helper /Library/LaunchDaemons/com.batteryarchive.helper.plist"
+            set shellCommand to "(/bin/launchctl bootout " & quoted form of (item 1 of argv) & " 2>/dev/null || true) && (/bin/launchctl bootout " & quoted form of (item 4 of argv) & " 2>/dev/null || true) && (" & legacyCleanup & ") && (" & restoreCmd & ") && /bin/rm -f " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 5 of argv) & " " & quoted form of (item 6 of argv) & " '/Library/Application Support/BatteryArchive/sleep-override.json' /var/run/com.batteryarchive.sleep-override"
             do shell script shellCommand with administrator privileges with prompt (item 7 of argv)
         end run
         """
     }
 
-    /// 卸载 helper：一次管理员授权同时 bootout 并清理当前 BatteryArchive 与旧版 BatteryBar 后台服务及 plist。
+    /// 卸载 helper：一次管理员授权同时 bootout 并清理当前与旧版后台服务及 plist。
     /// 返回 false 表示用户取消密码框或卸载失败（守护进程保留，但 app 侧不再调用；
     /// helper 4.0 起 powermetrics 有 60s 空闲自停，保留也不产生持续开销）。
     @discardableResult
@@ -293,13 +353,16 @@ struct HelperInstaller: Sendable {
         let plistPath = "/Library/LaunchDaemons/\(Self.helperIdentifier).plist"
         let legacyInstallPath = "/Library/PrivilegedHelperTools/\(Self.legacyHelperIdentifier)"
         let legacyPlistPath = "/Library/LaunchDaemons/\(Self.legacyHelperIdentifier).plist"
+        let legacyArchiveInstallPath = "/Library/PrivilegedHelperTools/\(Self.legacyArchiveHelperIdentifier)"
+        let legacyArchivePlistPath = "/Library/LaunchDaemons/\(Self.legacyArchiveHelperIdentifier).plist"
 
         // 当前与旧版均不在则无需提权
+        let fm = FileManager.default
         guard Self.needsUninstall(
-            binaryExists: FileManager.default.fileExists(atPath: installPath),
-            plistExists: FileManager.default.fileExists(atPath: plistPath),
-            legacyBinaryExists: FileManager.default.fileExists(atPath: legacyInstallPath),
-            legacyPlistExists: FileManager.default.fileExists(atPath: legacyPlistPath)
+            binaryExists: fm.fileExists(atPath: installPath),
+            plistExists: fm.fileExists(atPath: plistPath),
+            legacyBinaryExists: fm.fileExists(atPath: legacyInstallPath) || fm.fileExists(atPath: legacyArchiveInstallPath),
+            legacyPlistExists: fm.fileExists(atPath: legacyPlistPath) || fm.fileExists(atPath: legacyArchivePlistPath)
         ) else {
             return true
         }

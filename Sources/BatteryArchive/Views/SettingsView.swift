@@ -4,11 +4,16 @@ struct SettingsView: View {
     @Environment(PowerSampler.self) private var sampler
     @Environment(SleepControlController.self) private var sleepControl
     @Environment(LoginItemState.self) private var loginItem
+    @Environment(ProductNavigation.self) private var navigation
+    @Environment(MenuBarAppearancePreferences.self) private var menuBarAppearance
     @Environment(\.isSectionActive) private var isSectionActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @State private var needsCountReload = false
     @State private var localSnapshotCount = 0
     @State private var healthRecordCount = 0
+    @State private var highlightAdvancedSampling = false
+    @State private var hoveredMenuBarStyle: MenuBarDisplayStyle?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,27 +23,44 @@ struct SettingsView: View {
                 systemImage: "gearshape.fill",
                 tint: .bbBlue
             )
-            ScrollView {
-                VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
-                    generalAndNotificationsCard
-                    sleepControlCard
-                    AdvancedSamplingCard(sampler: sampler, showRemovalControl: true)
-                    localDataSection
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
+                        generalAndNotificationsCard
+                        sleepControlCard
+                        AdvancedSamplingCard(sampler: sampler, showRemovalControl: true)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: BBDesign.cornerRadius, style: .continuous)
+                                    .strokeBorder(
+                                        Color.bbBlue.opacity(highlightAdvancedSampling ? 0.55 : 0),
+                                        lineWidth: 1.5
+                                    )
+                                    .allowsHitTesting(false)
+                            }
+                            .id(SettingsFocusTarget.advancedSampling)
+                        localDataSection
+                    }
+                    .padding(.horizontal, BBDesign.pagePadding)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: BBDesign.formMaxWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .padding(.horizontal, BBDesign.pagePadding)
-                .padding(.bottom, 28)
-                .frame(maxWidth: BBDesign.formMaxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .productScrollEdges()
+                .onAppear {
+                    consumePendingFocus(using: proxy)
+                }
+                .onChange(of: navigation.settingsFocusNonce) { _, _ in
+                    consumePendingFocus(using: proxy)
+                }
             }
-            .productScrollEdges()
         }
         .task {
             await reloadLocalCountsAsync()
-            loginItem.refresh()
+            loginItem.refreshAsync()
         }
         .onChange(of: isSectionActive) { _, active in
             guard active else { return }
-            loginItem.refresh()
+            loginItem.refreshAsync()
             if needsCountReload {
                 Task { await reloadLocalCountsAsync() }
             }
@@ -55,6 +77,28 @@ struct SettingsView: View {
                 Task { await reloadLocalCountsAsync() }
             } else {
                 needsCountReload = true
+            }
+        }
+    }
+
+    private func consumePendingFocus(using proxy: ScrollViewProxy) {
+        guard navigation.settingsFocusTarget == .advancedSampling else { return }
+        navigation.settingsFocusTarget = nil
+        Task { @MainActor in
+            await Task.yield()
+            if reduceMotion {
+                proxy.scrollTo(SettingsFocusTarget.advancedSampling, anchor: .center)
+            } else {
+                withAnimation(ProductMotion.page) {
+                    proxy.scrollTo(SettingsFocusTarget.advancedSampling, anchor: .center)
+                }
+                withAnimation(ProductMotion.selection) {
+                    highlightAdvancedSampling = true
+                }
+                try? await Task.sleep(for: .milliseconds(1200))
+                withAnimation(ProductMotion.reveal) {
+                    highlightAdvancedSampling = false
+                }
             }
         }
     }
@@ -114,6 +158,10 @@ struct SettingsView: View {
 
                 Divider().opacity(0.45)
 
+                menuBarStylePickerSection
+
+                Divider().opacity(0.45)
+
                 notificationToggle(
                     title: "低电量提醒",
                     detail: "电量 ≤ 20% 且未接电时提醒",
@@ -136,6 +184,17 @@ struct SettingsView: View {
                     )
                 )
 
+                notificationToggle(
+                    title: "休眠定时到期提醒",
+                    detail: "休眠控制定时结束并自动恢复默认休眠时提醒",
+                    isOn: Binding(
+                        get: { notifier.sleepTimerExpiredEnabled },
+                        set: { newValue in
+                            Task { @MainActor in await notifier.setSleepTimerExpiredEnabled(newValue) }
+                        }
+                    )
+                )
+
                 authorizationRow
 
                 if let message = notifier.lastErrorMessage {
@@ -153,6 +212,109 @@ struct SettingsView: View {
         .onAppear {
             Task { @MainActor in await notifier.refreshAuthorization() }
         }
+    }
+
+    private var menuBarStylePickerSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("状态栏显示")
+                    .font(BBType.bodyMedium)
+                    .foregroundStyle(Color.bbInk)
+                Text(menuBarAppearance.style.subtitle)
+                    .font(BBType.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(MenuBarDisplayStyle.allCases) { style in
+                    menuBarStyleOptionTile(style)
+                }
+            }
+
+            Text("按住 ⌘ 拖动状态栏图标，可排到系统电池图标左侧；保持唤醒开启时会在左侧附带紧凑微标。")
+                .font(BBType.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func menuBarStyleOptionTile(_ style: MenuBarDisplayStyle) -> some View {
+        let isSelected = menuBarAppearance.style == style
+        let isHovered = hoveredMenuBarStyle == style && !isSelected
+        let previewState = MenuBarRenderState(
+            style: style,
+            sourceKnown: true,
+            levelPercent: 90,
+            powerAvailable: true,
+            wattage: 5.2,
+            indicator: .none
+        )
+        let previewImage = MenuBarIconRenderer.renderImage(for: previewState)
+
+        return Button {
+            withAnimation(reduceMotion ? nil : ProductMotion.selection) {
+                menuBarAppearance.style = style
+            }
+        } label: {
+            VStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    Image(nsImage: previewImage)
+                        .renderingMode(.template)
+                        .foregroundStyle(Color.bbInk)
+                        .frame(width: previewImage.size.width, height: previewImage.size.height)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            scheme == .dark
+                                ? Color.white.opacity(isSelected ? 0.11 : 0.06)
+                                : Color.black.opacity(isSelected ? 0.06 : 0.04)
+                        )
+                )
+
+                Text(style.title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.bbBlue : Color.bbInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 8)
+            .background(
+                RoundedRectangle(cornerRadius: BBDesign.cornerRadiusSmall, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.bbBlue.opacity(scheme == .dark ? 0.16 : 0.09)
+                            : (isHovered
+                                ? (scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.75))
+                                : (scheme == .dark ? Color.white.opacity(0.025) : Color.black.opacity(0.018)))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: BBDesign.cornerRadiusSmall, style: .continuous)
+                    .strokeBorder(
+                        isSelected
+                            ? Color.bbBlue.opacity(scheme == .dark ? 0.55 : 0.45)
+                            : Color.primary.opacity(isHovered ? 0.14 : 0.07),
+                        lineWidth: isSelected ? 1.25 : 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: BBDesign.cornerRadiusSmall, style: .continuous))
+            .animation(reduceMotion ? nil : ProductMotion.hover, value: isHovered)
+            .animation(reduceMotion ? nil : ProductMotion.selection, value: isSelected)
+        }
+        .buttonStyle(ProductPressStyle())
+        .onHover { hovering in
+            if hovering {
+                hoveredMenuBarStyle = style
+            } else if hoveredMenuBarStyle == style {
+                hoveredMenuBarStyle = nil
+            }
+        }
+        .accessibilityLabel("\(style.title)，\(style.subtitle)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func notificationToggle(title: String, detail: String, isOn: Binding<Bool>) -> some View {
@@ -282,15 +444,8 @@ struct SettingsView: View {
     @MainActor
     private func reloadLocalCountsAsync() async {
         needsCountReload = false
-        let (snapshots, healthDays) = await Task.detached(priority: .utility) {
-            (
-                DataStore.shared.localSnapshots().count,
-                DataStore.shared.healthHistory().count
-            )
-        }.value
-        guard !Task.isCancelled else { return }
-        localSnapshotCount = snapshots
-        healthRecordCount = healthDays
+        localSnapshotCount = DataStore.shared.snapshotCount()
+        healthRecordCount = DataStore.shared.healthRecordCount()
     }
 }
 
@@ -322,7 +477,10 @@ struct SleepControlSettingsCard: View {
 
         let defaultModeBinding = Binding<QuickWakeMode>(
             get: { prefs.defaultQuickMode },
-            set: { prefs.defaultQuickMode = $0 }
+            set: { newValue in
+                prefs.keepDisplayOn = (newValue == .keepDisplayOn)
+                Task { await sleepControl.syncPreferencesToRunningSession() }
+            }
         )
         let defaultDurationBinding = Binding<WakeDuration>(
             get: { prefs.defaultDuration },
@@ -339,13 +497,6 @@ struct SleepControlSettingsCard: View {
             get: { prefs.lowBatteryThreshold },
             set: { newValue in
                 prefs.lowBatteryThreshold = newValue
-                Task { await sleepControl.syncPreferencesToRunningSession() }
-            }
-        )
-        let closedLidSleepExternalBinding = Binding<Bool>(
-            get: { prefs.closedLidSleepExternalDisplay },
-            set: { newValue in
-                prefs.closedLidSleepExternalDisplay = newValue
                 Task { await sleepControl.syncPreferencesToRunningSession() }
             }
         )
@@ -375,18 +526,18 @@ struct SleepControlSettingsCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("默认一键模式")
+                        Text("默认屏幕")
                             .font(BBType.bodyMedium)
                             .foregroundStyle(Color.bbInk)
-                        Text("弹窗顶部开关与状态栏右键菜单快速开启时选用的零特权唤醒模式")
+                        Text("保持唤醒时的默认屏幕策略，同时决定合盖后息屏或亮屏")
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
                     ProductSegmentedControl(
-                        title: "默认一键模式",
+                        title: "默认屏幕",
                         selection: defaultModeBinding,
-                        options: QuickWakeMode.allCases.map { .init($0, $0.shortLabel) },
+                        options: QuickWakeMode.allCases.map { .init($0, $0.screenLabel) },
                         tint: .bbBlue
                     )
                     .frame(width: 176)
@@ -397,7 +548,7 @@ struct SleepControlSettingsCard: View {
                         Text("默认时长")
                             .font(BBType.bodyMedium)
                             .foregroundStyle(Color.bbInk)
-                        Text("一键开启休眠控制时的默认时长（初装默认持续开启，可在弹窗快捷定时）")
+                        Text("一键开启保持唤醒时的默认定时时长")
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -405,7 +556,7 @@ struct SleepControlSettingsCard: View {
                     ProductMenuPicker(
                         title: "默认时长",
                         selection: defaultDurationBinding,
-                        options: [WakeDuration.indefinite, .halfHour, .oneHour, .twoHours, .fourHours].map {
+                        options: WakeDuration.allCases.map {
                             .init($0, $0.label)
                         }
                     )
@@ -439,7 +590,7 @@ struct SleepControlSettingsCard: View {
                         Text("离电低电量自动停止")
                             .font(BBType.bodyMedium)
                             .foregroundStyle(Color.bbInk)
-                        Text("对全部模式统一生效且不可关闭；离电降至该电量时立即恢复系统默认休眠")
+                        Text("离电降至该电量时立即恢复系统默认休眠")
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -456,39 +607,17 @@ struct SleepControlSettingsCard: View {
                 Divider().opacity(0.45)
 
                 if supportsClosedLid {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("合盖时自动息屏外接屏")
-                                    .font(BBType.bodyMedium)
-                                    .foregroundStyle(Color.bbInk)
-                                Text("仅在「合盖继续运行」且已连外接显示器时生效：合盖瞬间自动息屏外接屏，手动键鼠唤醒后不打断；未连外接屏时内置屏幕由硬件自动熄灭")
-                                    .font(BBType.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            Toggle("", isOn: closedLidSleepExternalBinding)
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("场景说明：插电并连接外接显示器时，macOS 本身已支持原生合盖模式，无需开启「合盖继续运行」；该模式适用于无外接屏合盖或离电合盖场景。")
-                            Text("安全提示：开启「合盖继续运行」期间系统级睡眠会被暂禁（包括苹果菜单「睡眠」），如需手动睡眠请先停止。触发低电量、持续过热，或应用崩溃、强杀、系统重启后均会自动恢复默认休眠。")
-                        }
+                    Text("开启「合盖不休眠」期间系统睡眠会被暂禁，手动睡眠前请先关闭。触发低电量、持续过热、应用退出或系统重启均会自动恢复默认休眠。")
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .productWell(tint: .bbAmber, padding: 10)
-                    }
                 } else {
                     HStack(spacing: 8) {
                         Image(systemName: "desktopcomputer")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
-                        Text(sleepControl.capability.unsupportedClosedLidReason ?? "当前机型不支持合盖继续运行。")
+                        Text(sleepControl.capability.unsupportedClosedLidReason ?? "当前机型不支持合盖不休眠。")
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -517,6 +646,9 @@ struct SleepControlSettingsCard: View {
         } else {
             "moon.zzz.fill"
         }
+        let isBusy = sleepControl.state == .starting
+            || sleepControl.state == .stopping
+            || sleepControl.isClosedLidTransitionInFlight
         return HStack(spacing: 10) {
             BrandSymbol(
                 systemImage: symbol,
@@ -524,26 +656,40 @@ struct SleepControlSettingsCard: View {
                 size: 26
             )
             VStack(alignment: .leading, spacing: 2) {
-                Text(session?.activeModeTitle ?? (sleepControl.state == .restorationUnconfirmed ? "休眠恢复未确认" : "休眠控制未开启"))
+                Text(session?.activeModeTitle ?? (sleepControl.state == .restorationUnconfirmed ? "休眠恢复未确认" : "保持唤醒未开启"))
                     .font(BBType.captionMedium)
                     .foregroundStyle(Color.bbInk)
                 Text(
-                    session?.remainingTimeLabel(at: tick)
+                    session.map { active in
+                        "\(active.screenBehaviorLabel) · \(active.detailedTimeLabel(at: tick, nowDate: sleepControl.currentDate))"
+                    }
                         ?? (sleepControl.state == .restorationUnconfirmed
                             ? WakeTerminationReason.restoreUnconfirmed.uiMessage
-                            : "可在菜单栏弹窗一键开启或切换模式")
+                            : "可在菜单栏弹窗随时开启")
                 )
-                .font(BBType.caption)
+                .font(BBType.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            if session != nil {
-                Button("停止") {
-                    Task { await sleepControl.stop(reason: .manual) }
+            if let session {
+                HStack(spacing: 6) {
+                    if session.isTimed {
+                        Button("+15分") {
+                            Task { await sleepControl.extendRunningSession(by: 900) }
+                        }
+                        .adaptiveGlassButton(tint: accent)
+                        .controlSize(.small)
+                        .disabled(isBusy || !sleepControl.canExtendRunningSession)
+                        .accessibilityLabel("延长 15 分钟")
+                    }
+                    Button("停止") {
+                        Task { await sleepControl.stop(reason: .manual) }
+                    }
+                    .adaptiveGlassButton(tint: accent)
+                    .controlSize(.small)
+                    .disabled(sleepControl.state == .stopping)
                 }
-                .adaptiveGlassButton(tint: accent)
-                .controlSize(.small)
             } else {
                 Button("立即开启") {
                     let config = prefs.makeQuickSessionConfig()
@@ -551,7 +697,7 @@ struct SleepControlSettingsCard: View {
                 }
                 .adaptiveGlassButton(tint: .bbBlue)
                 .controlSize(.small)
-                .disabled(sleepControl.state == .starting || sleepControl.state == .stopping)
+                .disabled(isBusy)
             }
         }
         .productWell(tint: accent, padding: 10)

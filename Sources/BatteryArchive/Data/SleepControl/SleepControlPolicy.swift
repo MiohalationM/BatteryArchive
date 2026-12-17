@@ -1,11 +1,26 @@
 import Foundation
 import TelemetryCore
 
-/// 休眠控制会话配置（三选一互斥模式 + 合盖外接屏息屏选项 + 统一会话时长）。
+/// 休眠控制会话配置（三选一互斥模式 + 合盖外接屏息屏选项 + 双锚点定时调度）。
 struct SleepControlSessionConfig: Equatable, Sendable {
     var mode: SleepControlMode
     var closedLidSleepExternalDisplay: Bool
-    var duration: WakeDuration
+    var schedule: WakeTimerSchedule
+
+    var duration: WakeDuration {
+        get { schedule.activePreset ?? .indefinite }
+        set { schedule = .from(newValue) }
+    }
+
+    init(
+        mode: SleepControlMode,
+        closedLidSleepExternalDisplay: Bool = false,
+        schedule: WakeTimerSchedule
+    ) {
+        self.mode = mode
+        self.closedLidSleepExternalDisplay = closedLidSleepExternalDisplay
+        self.schedule = schedule
+    }
 
     init(
         mode: SleepControlMode,
@@ -14,7 +29,7 @@ struct SleepControlSessionConfig: Equatable, Sendable {
     ) {
         self.mode = mode
         self.closedLidSleepExternalDisplay = closedLidSleepExternalDisplay
-        self.duration = duration
+        self.schedule = .from(duration)
     }
 }
 
@@ -143,6 +158,49 @@ enum WakeTerminationReason: Equatable, Sendable {
 
 /// 休眠控制纯逻辑规则引擎（100% 脱离硬件/XPC 可单测）。
 enum SleepControlPolicy {
+    /// 产品层定时合法区间：1 分钟至 24 小时（严格落在 Helper v7.0 `60...604_800` 安全区间内）。
+    static let validTimerSecondsRange: ClosedRange<Int> = 60...86_400
+
+    static func clampedTimerSeconds(_ seconds: Int) -> Int {
+        min(validTimerSecondsRange.upperBound, max(validTimerSecondsRange.lowerBound, seconds))
+    }
+
+    /// 解析下一个未来的 `hour:minute` 墙钟目标时刻（至少晚于 `now` 60 秒，严格不超过 24 小时）：
+    /// - 当日目标尚未到达且距 `now` ≥ 60 秒 -> 返回当日目标时刻；
+    /// - 当日目标已过或距 `now` < 60 秒 -> 自动顺延至次日；
+    /// - 经由 `Calendar.nextDate` 保证夏令时（DST）切换日安全，最终钳制在 `[now + 60s, now + 24h]`。
+    static func resolveNextClockTarget(
+        hour: Int,
+        minute: Int,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Date {
+        let clampedHour = min(23, max(0, hour))
+        let clampedMinute = min(59, max(0, minute))
+        let minimumTarget = now.addingTimeInterval(TimeInterval(validTimerSecondsRange.lowerBound))
+        let maximumTarget = now.addingTimeInterval(TimeInterval(validTimerSecondsRange.upperBound))
+
+        let components = DateComponents(hour: clampedHour, minute: clampedMinute, second: 0, nanosecond: 0)
+        var candidate = calendar.nextDate(
+            after: now,
+            matching: components,
+            matchingPolicy: .nextTime,
+            repeatedTimePolicy: .first,
+            direction: .forward
+        )
+        if let first = candidate, first < minimumTarget {
+            candidate = calendar.nextDate(
+                after: first,
+                matching: components,
+                matchingPolicy: .nextTime,
+                repeatedTimePolicy: .first,
+                direction: .forward
+            )
+        }
+        let resolved = candidate ?? maximumTarget
+        return min(maximumTarget, max(minimumTarget, resolved))
+    }
+
     /// 统一启动前置校验（自动分流零特权模式与特权合盖模式）。
     static func validateStart(
         mode: SleepControlMode,
@@ -220,9 +278,10 @@ enum SleepControlPolicy {
     /// - `.preventIdle`：`PreventUserIdleSystemSleep`；
     /// - `.keepDisplayOn`：`PreventUserIdleDisplaySleep`；
     /// - `.keepAwakeClosedLid`：
-    ///   - 无外接显示器：硬件合盖自动灭内屏，持有 `PreventUserIdleSystemSleep`；
-    ///   - 有外接显示器且 `closedLidSleepExternalDisplay == false`：合盖时持有 `PreventUserIdleDisplaySleep` 保持外接屏常亮，开盖时持有 `PreventUserIdleSystemSleep`；
-    ///   - 有外接显示器且 `closedLidSleepExternalDisplay == true`：始终持有 `PreventUserIdleSystemSleep`（并在合盖上升沿单次触发息屏）。
+    ///   - `closedLidSleepExternalDisplay == true`（允许息屏 / 合盖立即息屏）：始终持有 `PreventUserIdleSystemSleep`，
+    ///     配合合盖上升沿 `pmset displaysleepnow` 熄灭内置屏与外接屏；
+    ///   - `closedLidSleepExternalDisplay == false`（保持常亮 / 合盖亮屏）：持有 `PreventUserIdleDisplaySleep`，
+    ///     无论是否连接外接显示器，合盖与开盖均保持屏幕常亮。
     static func effectiveAssertionKind(
         mode: SleepControlMode,
         closedLidSleepExternalDisplay: Bool,
@@ -234,12 +293,9 @@ enum SleepControlPolicy {
         case .keepDisplayOn:
             return .preventUserIdleDisplaySleep
         case .keepAwakeClosedLid:
-            if !closedLidSleepExternalDisplay,
-               snapshot?.lidClosed == true,
-               snapshot?.externalAvailable == true {
-                return .preventUserIdleDisplaySleep
-            }
-            return .preventUserIdleSystemSleep
+            return closedLidSleepExternalDisplay
+                ? .preventUserIdleSystemSleep
+                : .preventUserIdleDisplaySleep
         }
     }
 
@@ -322,44 +378,10 @@ enum SleepControlPolicy {
             }
 
         case .keepAwakeClosedLid:
-            if externalDisplayConnected {
-                if closedLidSleepExternalDisplay {
-                    if onBattery {
-                        return isRunning
-                            ? "离电合盖自动息屏外接屏，后台持续运行；期间暂禁系统睡眠。"
-                            : "离电连外接屏：合盖自动息屏外接屏并保持后台运行，按键可唤醒。"
-                    } else if onAC {
-                        return isRunning
-                            ? "合盖自动息屏外接屏，后台持续运行；期间暂禁系统睡眠。"
-                            : "已连外接屏：合盖瞬间自动息屏外接屏，后台持续运行（按键可唤醒）。"
-                    } else {
-                        return "已连外接屏：合盖瞬间自动息屏外接屏，系统在后台继续运行。"
-                    }
-                } else {
-                    if onBattery {
-                        return isRunning
-                            ? "离电合盖运行且外接屏常亮；期间暂禁系统睡眠，留意散热。"
-                            : "离电连外接屏：支持离电合盖外接屏常亮，系统继续运行不休眠。"
-                    } else if onAC {
-                        return isRunning
-                            ? "已插电连外接屏：合盖保持外接屏常亮；期间暂禁系统睡眠。"
-                            : "已插电连外接屏：合盖后系统继续运行，外接屏保持常亮。"
-                    } else {
-                        return "已连外接屏：合盖后系统继续运行并保持外接屏常亮。"
-                    }
-                }
+            if closedLidSleepExternalDisplay {
+                return "合盖立即息屏，后台继续运行"
             } else {
-                if onBattery {
-                    return isRunning
-                        ? "离电合盖自动灭内屏，后台持续运行；期间暂禁系统睡眠，留意散热。"
-                        : "离电也支持合盖继续运行：合盖自动灭内屏，后台任务持续运行。"
-                } else if onAC {
-                    return isRunning
-                        ? "合盖自动灭内屏，后台持续运行；期间暂禁系统睡眠，留意散热。"
-                        : "未连外接屏：合盖自动灭内屏，系统与后台任务继续运行不休眠。"
-                } else {
-                    return "未连外接屏：合盖自动灭内屏，系统继续运行（开盖同时防闲置休眠）。"
-                }
+                return "合盖保持亮屏，不进入休眠"
             }
         }
     }
@@ -415,8 +437,13 @@ enum SleepControlPolicy {
         }
     }
 
-    /// 格式化剩余时间文案（精确到分钟，与 UI 30~60s 刷新节奏一致）。
+    /// 格式化剩余时间文案（详版，供设置页、菜单、Tooltip 与预览使用）：
+    /// - `< 60s` 返回 `"不足 1 分钟"`；
+    /// - 其余精确到分钟/小时（与 UI 分钟刷新节奏一致）。
     static func formattedRemainingDuration(remainingSeconds: TimeInterval) -> String {
+        if remainingSeconds < 60 {
+            return "不足 1 分钟"
+        }
         let clamped = max(1, Int(ceil(remainingSeconds / 60.0)))
         if clamped.isMultiple(of: 60) {
             return "\(clamped / 60) 小时"
@@ -426,12 +453,51 @@ enum SleepControlPolicy {
             return "\(clamped) 分钟"
         }
     }
+
+    /// 格式化极简剩余时间文案（适配 312pt Popover 顶栏 ~160pt 宽度，零截断）：
+    /// 如 `"不足 1 分钟"`、`"42 分钟"`、`"1小时15分"`、`"8 小时"`。
+    static func formattedCompactRemaining(remainingSeconds: TimeInterval) -> String {
+        if remainingSeconds < 60 {
+            return "不足 1 分钟"
+        }
+        let clamped = max(1, Int(ceil(remainingSeconds / 60.0)))
+        if clamped.isMultiple(of: 60) {
+            return "\(clamped / 60) 小时"
+        } else if clamped > 60 {
+            return "\(clamped / 60)小时\(clamped % 60)分"
+        } else {
+            return "\(clamped) 分钟"
+        }
+    }
+
+    /// 格式化预计结束的墙钟时刻（24 小时制 `HH:mm`，零 `DateFormatter` 分配）：
+    /// - 同日 -> `"HH:mm"`；
+    /// - 次日 -> `compact == true` 返回 `"明 HH:mm"`，`compact == false` 返回 `"明天 HH:mm"`。
+    static func formattedClockTime(
+        _ date: Date,
+        relativeTo now: Date,
+        calendar: Calendar = .current,
+        compact: Bool = false
+    ) -> String {
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        let timeString = String(format: "%02d:%02d", hour, minute)
+        if calendar.isDate(date, inSameDayAs: now) {
+            return timeString
+        }
+        if date > now {
+            return compact ? "明 \(timeString)" : "明天 \(timeString)"
+        }
+        return timeString
+    }
 }
 
-/// 合盖外接屏息屏边沿检测器：
-/// - 仅在机盖由「开/未知 -> 闭」边沿、已连外接显示器且存在亮着的在线显示器时触发一次息屏；
-/// - 合盖期间用户主动通过外接键鼠唤醒外接显示器时，绝不反复强制息屏打断用户操作；
-/// - 无外接显示器或无在线显示器（`onlineDisplayCount == 0`）时永不触发 `pmset displaysleepnow`。
+/// 合盖息屏边沿检测器（统一覆盖 Apple Silicon 内置屏与外接显示器）：
+/// - 在 Apple Silicon 上开启 `SleepDisabled = 1` 且无外接屏时，macOS 不会自动切断内置屏幕背光；
+/// - 只要在机盖由「开/未知 -> 闭」边沿检测到仍有亮着的在线显示器（内置屏或外接屏），即单次触发 `pmset displaysleepnow`；
+/// - 合盖期间用户主动通过外接键鼠唤醒显示器时，绝不反复强制息屏打断用户操作；
+/// - 若硬件已切断全部在线显示器（`onlineDisplayCount == 0` 或 `displaysAsleep == true`），不重复调用。
 struct ClosedLidDisplayEdgeTracker: Equatable, Sendable {
     private var lastObservedLidClosed: Bool?
     private var hasDispatchedForCurrentClosure = false
@@ -450,12 +516,12 @@ struct ClosedLidDisplayEdgeTracker: Equatable, Sendable {
             return false
         }
 
-        // 仅当本次合盖尚未触发过，且确实存在亮着的在线外接显示器时才请求一次息屏。
+        // 仅当本次合盖尚未触发过，且确实存在亮着的在线显示器（内置屏或外接屏）时才请求一次息屏。
         let enteredClosedState = (lastObservedLidClosed != true)
         guard enteredClosedState || !hasDispatchedForCurrentClosure else {
             return false
         }
-        guard snapshot.externalAvailable && snapshot.hasAwakeOnlineDisplay else {
+        guard snapshot.hasAwakeOnlineDisplay else {
             hasDispatchedForCurrentClosure = true
             return false
         }

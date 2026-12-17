@@ -90,7 +90,38 @@ import Testing
         #expect(navigation.section == .energy)
         navigation.go(.settings)
         #expect(navigation.section == .settings)
+        navigation.go(.about)
+        #expect(navigation.section == .about)
         navigation.go(.overview)
         #expect(navigation.section == .overview)
+
+        let beforeNonce = navigation.settingsFocusNonce
+        navigation.openAdvancedSamplingSettings()
+        #expect(navigation.section == .settings)
+        #expect(navigation.settingsFocusTarget == .advancedSampling)
+        #expect(navigation.settingsFocusNonce == beforeNonce + 1)
+    }
+
+    @Test func appBrandVersionAndBuildMatchPackagingScript() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let scriptURL = repoRoot.appendingPathComponent("scripts/build-app.sh")
+        let content = try String(contentsOf: scriptURL, encoding: .utf8)
+
+        let versionLine = try #require(
+            content.split(separator: "\n").first { $0.hasPrefix("APP_VERSION=") }
+        )
+        let buildLine = try #require(
+            content.split(separator: "\n").first { $0.hasPrefix("APP_BUILD=") }
+        )
+        let bundleLine = try #require(
+            content.split(separator: "\n").first { $0.hasPrefix("BUNDLE_ID=") }
+        )
+
+        #expect(String(versionLine) == "APP_VERSION=\"\(AppBrand.version)\"")
+        #expect(String(buildLine) == "APP_BUILD=\"\(AppBrand.build)\"")
+        #expect(String(bundleLine) == "BUNDLE_ID=\"\(AppBrand.bundleIdentifier)\"")
     }
 }

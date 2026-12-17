@@ -696,4 +696,111 @@ import Testing
         // 即使传入非空系统 100% 估算，非 100% 目标也绝不采用系统值
         #expect(RuntimeEstimator.preferredChargeEstimate(app: customApp, system: system35) == customApp)
     }
+
+    @Test func historicalChargeSlopeAppliesCVTaperAboveEightyAndAcceptsFastCharge() throws {
+        // 1. 35W 标准充电（50%/h，30 分钟从 35% 充到 60%）：
+        //    80% 上限保持纯 CC 线性（24 分钟），100% 目标必须接入 CV 降功率积分（而非直线外推 48 分钟）。
+        var standard = RuntimeEstimator.Inputs()
+        standard.now = t0.addingTimeInterval(1800)
+        standard.currentLevel = 60
+        standard.externalConnected = true
+        standard.isCharging = true
+        standard.snapshots = (0...30).map { minute in
+            snapshot(TimeInterval(minute * 60), 35 + Double(minute) * (50.0 / 60.0),
+                     externalConnected: true, isCharging: true)
+        }
+
+        var hoursByGoal: [Int: Double] = [:]
+        for goal in [80, 85, 90, 95, 100] {
+            var input = standard
+            input.chargeTargetPercent = Double(goal)
+            let est = try #require(RuntimeEstimator.chargeEstimate(input))
+            #expect(est.basis == .historicalSlope)
+            #expect(est.goalPercent == Double(goal))
+            #expect(abs(est.valueHours * est.ratePercentPerHour - (Double(goal) - 60.0)) < 1e-6)
+            hoursByGoal[goal] = est.valueHours
+        }
+
+        let h80 = try #require(hoursByGoal[80])
+        let h85 = try #require(hoursByGoal[85])
+        let h90 = try #require(hoursByGoal[90])
+        let h95 = try #require(hoursByGoal[95])
+        let h100 = try #require(hoursByGoal[100])
+        #expect(abs(h80 - 0.40) < 1e-4)
+        #expect(h80 < h85 && h85 < h90 && h90 < h95 && h95 < h100)
+        // 80→100% CV 段每 1% 耗时应显著慢于 60→80% 线性段（约 2.19×）
+        let cvPerPercent = (h100 - h80) / 20.0
+        let ccPerPercent = h80 / 20.0
+        #expect(cvPerPercent > ccPerPercent * 2.0)
+
+        // 2. 70W 快充（100%/h，15 分钟从 35% 充到 60%）：此前会被 80%/h 上限误杀，现应正常通过历史斜率输出
+        var fast = RuntimeEstimator.Inputs()
+        fast.now = t0.addingTimeInterval(900)
+        fast.currentLevel = 60
+        fast.externalConnected = true
+        fast.isCharging = true
+        fast.chargeTargetPercent = 100
+        fast.snapshots = (0...15).map { minute in
+            snapshot(TimeInterval(minute * 60), 35 + Double(minute) * (100.0 / 60.0),
+                     externalConnected: true, isCharging: true)
+        }
+        let fastEst = try #require(RuntimeEstimator.chargeEstimate(fast))
+        #expect(fastEst.basis == .historicalSlope)
+        // 60→80% 需 12 分钟，80→100% 需约 26.8 分钟 → 合计约 38.8 分钟（远高于纯直线 24 分钟）
+        #expect(fastEst.valueHours > 0.60 && fastEst.valueHours < 0.72)
+
+        // 超过 120%/h 的异常斜率依然直接拒绝
+        var overLimit = fast
+        overLimit.snapshots = (0...15).map { minute in
+            snapshot(TimeInterval(minute * 60), 20 + Double(minute) * (130.0 / 60.0),
+                     externalConnected: true, isCharging: true)
+        }
+        #expect(RuntimeEstimator.chargeEstimate(overLimit) == nil)
+    }
+
+    @Test func ccCVIntegralIsContinuousMonotonicAndAccountsForWindowMidpoint() throws {
+        // 1. 跨越 cvFloorRatePercentPerHour（10%/h）边界连续且无跳变
+        for start in [50.0, 85.0, 95.0] {
+            let below = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                from: start, to: 100, observedRatePercentPerHour: 9.999, observedAtLevel: start
+            ))
+            let atBoundary = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                from: start, to: 100, observedRatePercentPerHour: 10.0, observedAtLevel: start
+            ))
+            let above = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                from: start, to: 100, observedRatePercentPerHour: 10.001, observedAtLevel: start
+            ))
+            #expect(abs(below - atBoundary) < 1e-3)
+            #expect(abs(above - atBoundary) < 1e-3)
+        }
+
+        // 2. 对任意起点，充电速率越高预测耗时严格单调不增
+        for start in [50.0, 80.0, 86.0, 93.0] {
+            var previous = Double.infinity
+            for rate in stride(from: 5.0, through: 120.0, by: 2.5) {
+                let hours = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                    from: start, to: 100, observedRatePercentPerHour: rate, observedAtLevel: start
+                ))
+                #expect(hours <= previous + 1e-12)
+                previous = hours
+            }
+        }
+
+        // 3. 历史窗口跨越 80% 拐点（65%→85%，中位电量 75%），到达 85% 时仍能按 CV 尾段给出保守于直线的预测
+        var straddling = RuntimeEstimator.Inputs()
+        straddling.now = t0.addingTimeInterval(1800)
+        straddling.currentLevel = 85
+        straddling.externalConnected = true
+        straddling.isCharging = true
+        straddling.chargeTargetPercent = 100
+        straddling.snapshots = (0...30).map { minute in
+            snapshot(TimeInterval(minute * 60), 65 + Double(minute) * (20.0 / 30.0),
+                     externalConnected: true, isCharging: true)
+        }
+        let est = try #require(RuntimeEstimator.chargeEstimate(straddling))
+        #expect(est.basis == .historicalSlope)
+        #expect(est.failureReason == "涓流/优化充电阶段")
+        let naiveLinearHours = (100.0 - 85.0) / 40.0 // 0.375h = 22.5m
+        #expect(est.valueHours > naiveLinearHours * 1.6)
+    }
 }

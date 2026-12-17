@@ -117,6 +117,46 @@ import TelemetryCore
         #expect(!HelperInstaller.needsUpdate(installedHash: "AA", bundledHash: "aa", clientHash: "BB", authorizedHash: "bb"))
     }
 
+    @Test func certificatePinnedClientSkipsReinstallWhenHelperUnchanged() {
+        let certA = String(repeating: "a", count: 64)
+        let certB = String(repeating: "b", count: 64)
+        // 主程序更新（clientHash 改变）但签名证书与 Helper 二进制均一致 -> 无需重装 Helper（免密码）
+        #expect(!HelperInstaller.needsUpdate(
+            installedHash: "helper-v7",
+            bundledHash: "helper-v7",
+            clientHash: "new-app-cdhash",
+            authorizedHash: nil,
+            clientCertSHA256: certA.uppercased(),
+            authorizedCertSHA256: certA
+        ))
+        // Helper 二进制更新 -> 必须重装
+        #expect(HelperInstaller.needsUpdate(
+            installedHash: "helper-v7",
+            bundledHash: "helper-v8",
+            clientHash: "new-app-cdhash",
+            authorizedHash: nil,
+            clientCertSHA256: certA,
+            authorizedCertSHA256: certA
+        ))
+        // 证书变化或降级为 ad-hoc -> 必须重装
+        #expect(HelperInstaller.needsUpdate(
+            installedHash: "helper-v7",
+            bundledHash: "helper-v7",
+            clientHash: "new-app-cdhash",
+            authorizedHash: nil,
+            clientCertSHA256: certB,
+            authorizedCertSHA256: certA
+        ))
+        #expect(HelperInstaller.needsUpdate(
+            installedHash: "helper-v7",
+            bundledHash: "helper-v7",
+            clientHash: "new-app-cdhash",
+            authorizedHash: nil,
+            clientCertSHA256: nil,
+            authorizedCertSHA256: certA
+        ))
+    }
+
     @Test func timeoutCannotBeOverwrittenByLateReply() async throws {
         let pending = HelperReply<Int>()
         do {
@@ -195,6 +235,8 @@ import TelemetryCore
     }
 
     @Test func legacyHelperDetectionAndCleanupContract() {
+        #expect(HelperInstaller.helperIdentifier == "io.github.miohalationm.batteryarchive.helper")
+        #expect(HelperInstaller.legacyArchiveHelperIdentifier == "com.batteryarchive.helper")
         #expect(HelperInstaller.legacyHelperIdentifier == "com.batterybar.helper")
 
         #expect(HelperInstaller.hasLegacyHelperInstalled(binaryExists: false, plistExists: false) == false)
@@ -208,6 +250,9 @@ import TelemetryCore
         #expect(HelperInstaller.needsUninstall(binaryExists: false, plistExists: false, legacyBinaryExists: true, legacyPlistExists: false) == true)
         #expect(HelperInstaller.needsUninstall(binaryExists: false, plistExists: false, legacyBinaryExists: false, legacyPlistExists: true) == true)
 
+        #expect(HelperInstaller.installShellScript.contains("/bin/launchctl bootout system/io.github.miohalationm.batteryarchive.helper 2>/dev/null || true"))
+        #expect(HelperInstaller.installShellScript.contains("/bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true"))
+        #expect(HelperInstaller.installShellScript.contains("/bin/rm -f /Library/PrivilegedHelperTools/com.batteryarchive.helper /Library/LaunchDaemons/com.batteryarchive.helper.plist"))
         #expect(HelperInstaller.installShellScript.contains("/bin/launchctl bootout system/com.batterybar.helper 2>/dev/null || true"))
         #expect(HelperInstaller.installShellScript.contains("/bin/rm -f /Library/PrivilegedHelperTools/com.batterybar.helper /Library/LaunchDaemons/com.batterybar.helper.plist"))
         #expect(HelperInstaller.installShellScript.contains("/Library/Application Support/BatteryArchive/sleep-override.json"))
@@ -218,6 +263,7 @@ import TelemetryCore
         for index in 1...7 {
             #expect(uninstallScript.contains("item \(index) of argv"))
         }
+        #expect(uninstallScript.contains("/bin/launchctl bootout system/com.batteryarchive.helper 2>/dev/null || true"))
         #expect(uninstallScript.contains("/Library/Application Support/BatteryArchive/sleep-override.json"))
         #expect(uninstallScript.contains("/var/run/com.batteryarchive.sleep-override"))
         #expect(uninstallScript.contains("/usr/bin/pmset -a disablesleep 0"))

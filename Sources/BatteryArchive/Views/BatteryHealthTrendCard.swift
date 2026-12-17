@@ -12,19 +12,36 @@ struct BatteryHealthTrendCard: View {
     @State private var range: HealthTrendRange
     @State private var userSelectedRange = false
     @State private var selectedDate: Date?
+    @State private var cached: CachedTrendData
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
     init(records: [BatteryHealthRecord], calendar: Calendar = .current) {
         self.records = records
         self.calendar = calendar
-        _range = State(initialValue: BatteryHealthTrendAnalysis.defaultRange(for: records, calendar: calendar))
+        let initialRange = BatteryHealthTrendAnalysis.defaultRange(for: records, calendar: calendar)
+        _range = State(initialValue: initialRange)
+        _cached = State(initialValue: Self.computeTrendData(
+            records: records,
+            range: initialRange,
+            metric: .healthPercent,
+            calendar: calendar
+        ))
     }
 
     private struct PlotEntry: Identifiable, Equatable {
         let date: Date
         let record: BatteryHealthRecord
         var id: String { record.id }
+    }
+
+    private struct CachedTrendData: Equatable {
+        let filtered: [BatteryHealthRecord]
+        let summary: BatteryHealthTrendSummary
+        let entries: [PlotEntry]
+        let xDomain: ClosedRange<Date>
+        let yDomain: ClosedRange<Double>
+        let hasPlottableData: Bool
     }
 
     private struct MetricPoint: Identifiable {
@@ -55,9 +72,9 @@ struct BatteryHealthTrendCard: View {
     }
 
     var body: some View {
-        let filtered = BatteryHealthTrendAnalysis.filtered(records, range: range, calendar: calendar)
-        let summary = BatteryHealthTrendAnalysis.summarize(filtered, calendar: calendar)
-        let entries = plotEntries(from: filtered)
+        let filtered = cached.filtered
+        let summary = cached.summary
+        let entries = cached.entries
 
         VStack(alignment: .leading, spacing: 14) {
             SectionHeader(title: "健康度趋势", systemImage: "chart.xyaxis.line", tint: .bbMint) {
@@ -115,14 +132,19 @@ struct BatteryHealthTrendCard: View {
                     detail: "切换到更长时间范围或「全部」以查看历史健康度记录",
                     systemImage: "calendar.badge.clock"
                 )
-            } else if !hasPlottableData(in: entries) {
+            } else if !cached.hasPlottableData {
                 EmptyChartState(
                     title: "当前范围暂无该项读数",
                     detail: "已保存基础记录，系统提供有效读数后会自动显示趋势",
                     systemImage: "chart.xyaxis.line"
                 )
             } else {
-                trendChart(entries: entries, filtered: filtered, summary: summary)
+                trendChart(
+                    entries: entries,
+                    summary: summary,
+                    xDomain: cached.xDomain,
+                    yDomain: cached.yDomain
+                )
             }
 
             if filtered.count == 1 {
@@ -146,10 +168,50 @@ struct BatteryHealthTrendCard: View {
         .productCard(accent: .bbMint)
         .onAppear {
             syncDefaultRangeIfNeeded()
+            recomputeCachedData()
         }
-        .onChange(of: records.count) { _, _ in
+        .onChange(of: records) { _, _ in
             syncDefaultRangeIfNeeded()
+            recomputeCachedData()
         }
+        .onChange(of: range) { _, _ in
+            recomputeCachedData()
+        }
+        .onChange(of: metric) { _, _ in
+            recomputeCachedData()
+        }
+        .onChange(of: calendar.timeZone.identifier) { _, _ in
+            recomputeCachedData()
+        }
+    }
+
+    private func recomputeCachedData() {
+        let next = Self.computeTrendData(records: records, range: range, metric: metric, calendar: calendar)
+        if next != cached {
+            cached = next
+        }
+    }
+
+    private static func computeTrendData(
+        records: [BatteryHealthRecord],
+        range: HealthTrendRange,
+        metric: HealthTrendMetric,
+        calendar: Calendar
+    ) -> CachedTrendData {
+        let filtered = BatteryHealthTrendAnalysis.filtered(records, range: range, calendar: calendar)
+        let summary = BatteryHealthTrendAnalysis.summarize(filtered, calendar: calendar)
+        let entries = plotEntries(from: filtered, calendar: calendar)
+        let xDomain = chartXDomain(for: entries)
+        let yDomain = chartYDomain(for: filtered, metric: metric)
+        let plottable = hasPlottableData(in: entries, metric: metric)
+        return CachedTrendData(
+            filtered: filtered,
+            summary: summary,
+            entries: entries,
+            xDomain: xDomain,
+            yDomain: yDomain,
+            hasPlottableData: plottable
+        )
     }
 
     private func syncDefaultRangeIfNeeded() {
@@ -321,11 +383,10 @@ struct BatteryHealthTrendCard: View {
 
     private func trendChart(
         entries: [PlotEntry],
-        filtered: [BatteryHealthRecord],
-        summary: BatteryHealthTrendSummary
+        summary: BatteryHealthTrendSummary,
+        xDomain: ClosedRange<Date>,
+        yDomain: ClosedRange<Double>
     ) -> some View {
-        let xDomain = chartXDomain(for: entries)
-        let yDomain = chartYDomain(for: filtered)
         let accent: Color = metric == .cycleCount ? .bbBlue : .bbMint
         let selectedEntry = selectedDate.flatMap { closestEntry(to: $0, in: entries) }
 
@@ -638,7 +699,10 @@ struct BatteryHealthTrendCard: View {
 
     // MARK: - 坐标轴与辅助计算
 
-    private func plotEntries(from records: [BatteryHealthRecord]) -> [PlotEntry] {
+    private static func plotEntries(
+        from records: [BatteryHealthRecord],
+        calendar: Calendar
+    ) -> [PlotEntry] {
         records.compactMap { record in
             let date = record.parsedDate(calendar: calendar) ?? record.recordedAt
             return PlotEntry(date: date, record: record)
@@ -646,7 +710,10 @@ struct BatteryHealthTrendCard: View {
         .sorted { $0.date < $1.date }
     }
 
-    private func hasPlottableData(in entries: [PlotEntry]) -> Bool {
+    private static func hasPlottableData(
+        in entries: [PlotEntry],
+        metric: HealthTrendMetric
+    ) -> Bool {
         switch metric {
         case .healthPercent:
             entries.contains { $0.record.systemHealthPercent != nil || $0.record.capacityRatioPercent != nil }
@@ -668,7 +735,7 @@ struct BatteryHealthTrendCard: View {
         }
     }
 
-    private func chartXDomain(for entries: [PlotEntry]) -> ClosedRange<Date> {
+    private static func chartXDomain(for entries: [PlotEntry]) -> ClosedRange<Date> {
         guard let first = entries.first?.date, let last = entries.last?.date else {
             let now = Date()
             return now.addingTimeInterval(-86_400)...now
@@ -679,7 +746,10 @@ struct BatteryHealthTrendCard: View {
         return first...last
     }
 
-    private func chartYDomain(for filtered: [BatteryHealthRecord]) -> ClosedRange<Double> {
+    private static func chartYDomain(
+        for filtered: [BatteryHealthRecord],
+        metric: HealthTrendMetric
+    ) -> ClosedRange<Double> {
         switch metric {
         case .healthPercent:
             BatteryHealthTrendAnalysis.healthPercentDomain(filtered)

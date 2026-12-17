@@ -24,33 +24,167 @@ final class SleepControlController {
     struct Session: Equatable, Sendable {
         var mode: SleepControlMode
         var closedLidSleepExternalDisplay: Bool
+        var schedule: WakeTimerSchedule
         var deadlineUptime: TimeInterval?
-        var presetDuration: WakeDuration
+        var targetDate: Date?
+        var activePreset: WakeDuration?
         let sessionID: UUID
 
+        init(
+            mode: SleepControlMode,
+            closedLidSleepExternalDisplay: Bool,
+            schedule: WakeTimerSchedule,
+            deadlineUptime: TimeInterval?,
+            targetDate: Date? = nil,
+            activePreset: WakeDuration? = nil,
+            sessionID: UUID
+        ) {
+            self.mode = mode
+            self.closedLidSleepExternalDisplay = closedLidSleepExternalDisplay
+            self.schedule = schedule
+            self.deadlineUptime = deadlineUptime
+            self.targetDate = targetDate ?? schedule.targetDate
+            self.activePreset = activePreset ?? schedule.activePreset
+            self.sessionID = sessionID
+        }
+
         var isClosedLidActive: Bool { mode == .keepAwakeClosedLid }
-        var isTimed: Bool { deadlineUptime != nil }
+        var isDisplayKeptOn: Bool {
+            switch mode {
+            case .preventIdle: false
+            case .keepDisplayOn: true
+            case .keepAwakeClosedLid: !closedLidSleepExternalDisplay
+            }
+        }
+        var screenBehaviorLabel: String {
+            if isClosedLidActive {
+                return isDisplayKeptOn ? "合盖亮屏" : "合盖息屏"
+            }
+            return isDisplayKeptOn ? "保持常亮" : "允许息屏"
+        }
+        var isTimed: Bool { deadlineUptime != nil || targetDate != nil }
+        var isCustomOrClockTarget: Bool { schedule.isCustomOrClockTarget }
 
         var activeModeTitle: String { mode.title }
         var compactModeLabel: String { mode.shortLabel }
 
-        func remainingSeconds(at nowUptime: TimeInterval) -> TimeInterval? {
+        func remainingSeconds(at nowUptime: TimeInterval, nowDate: Date? = nil) -> TimeInterval? {
+            if let targetDate, let nowDate {
+                return max(0, targetDate.timeIntervalSince(nowDate))
+            }
             guard let deadlineUptime else { return nil }
             return max(0, deadlineUptime - nowUptime)
         }
 
-        func statusLabel(at nowUptime: TimeInterval) -> String {
-            guard let remaining = remainingSeconds(at: nowUptime) else {
-                return "\(compactModeLabel) · 持续"
+        func endDate(at nowUptime: TimeInterval, nowDate: Date) -> Date? {
+            if let targetDate {
+                return targetDate
             }
-            return "\(compactModeLabel) · 剩 \(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining))"
+            guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate) else { return nil }
+            return nowDate.addingTimeInterval(remaining)
         }
 
-        func remainingTimeLabel(at nowUptime: TimeInterval) -> String {
-            guard let remaining = remainingSeconds(at: nowUptime) else {
+        /// 312pt Popover 顶栏专用紧凑 ETA（~160pt 宽零截断）：
+        /// `"持续开启"` / `"剩 42 分钟 · 02:18"` / `"不足 1 分钟 · 02:18"` / `"剩 8 小时 · 明 08:00"`。
+        func remainingTimeLabel(
+            at nowUptime: TimeInterval,
+            nowDate: Date = Date(),
+            calendar: Calendar = .current
+        ) -> String {
+            guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
+                  let endDate = endDate(at: nowUptime, nowDate: nowDate)
+            else {
                 return "持续开启"
             }
-            return "剩 \(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining))"
+            let durationText = SleepControlPolicy.formattedCompactRemaining(remainingSeconds: remaining)
+            let clockText = SleepControlPolicy.formattedClockTime(
+                endDate,
+                relativeTo: nowDate,
+                calendar: calendar,
+                compact: true
+            )
+            if remaining < 60 {
+                return "\(durationText) · \(clockText)"
+            }
+            return "剩 \(durationText) · \(clockText)"
+        }
+
+        /// 设置页 / 状态栏 Tooltip / 详细提示专用完整 ETA：
+        /// `"持续开启"` / `"剩 1 小时 15 分钟 · 预计 02:18 结束"` / `"剩 8 小时 · 预计明天 08:00 结束"`。
+        func detailedTimeLabel(
+            at nowUptime: TimeInterval,
+            nowDate: Date = Date(),
+            calendar: Calendar = .current
+        ) -> String {
+            guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
+                  let endDate = endDate(at: nowUptime, nowDate: nowDate)
+            else {
+                return "持续开启"
+            }
+            let durationText = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining)
+            let clockText = SleepControlPolicy.formattedClockTime(
+                endDate,
+                relativeTo: nowDate,
+                calendar: calendar,
+                compact: false
+            )
+            let etaClause = calendar.isDate(endDate, inSameDayAs: nowDate)
+                ? "预计 \(clockText) 结束"
+                : "预计\(clockText) 结束"
+            if remaining < 60 {
+                return "\(durationText) · \(etaClause)"
+            }
+            return "剩 \(durationText) · \(etaClause)"
+        }
+
+        /// 右键菜单等简洁状态摘要：`"防闲置 · 持续"` / `"防闲置 · 剩 30 分钟 · 15:00"`。
+        func statusLabel(
+            at nowUptime: TimeInterval,
+            nowDate: Date = Date(),
+            calendar: Calendar = .current
+        ) -> String {
+            guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
+                  let endDate = endDate(at: nowUptime, nowDate: nowDate)
+            else {
+                return "\(compactModeLabel) · 持续"
+            }
+            let durationText = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining)
+            let clockText = SleepControlPolicy.formattedClockTime(
+                endDate,
+                relativeTo: nowDate,
+                calendar: calendar,
+                compact: true
+            )
+            if remaining < 60 {
+                return "\(compactModeLabel) · \(durationText) · \(clockText)"
+            }
+            return "\(compactModeLabel) · 剩 \(durationText) · \(clockText)"
+        }
+
+        /// Popover 3×2 网格第 6 格活动文案（仅当使用自定义时长、15分/8小时、延长后或墙钟到点目标时非空）：
+        /// 如 `"45 分钟"`、`"8 小时"`、`"至 18:00"`、`"至 明 08:00"`。
+        func customChipLabel(
+            nowDate: Date = Date(),
+            calendar: Calendar = .current
+        ) -> String? {
+            guard schedule.isCustomOrClockTarget else { return nil }
+            switch schedule {
+            case .indefinite:
+                return nil
+            case .duration(let seconds, let preset):
+                if let preset {
+                    return preset.label
+                }
+                return SleepControlPolicy.formattedCompactRemaining(remainingSeconds: TimeInterval(seconds))
+            case .until(let target):
+                let clock = SleepControlPolicy.formattedClockTime(
+                    target,
+                    relativeTo: nowDate,
+                    calendar: calendar,
+                    compact: true
+                )
+                return "至 \(clock)"
+            }
         }
     }
 
@@ -110,7 +244,9 @@ final class SleepControlController {
     @ObservationIgnored private let lidDisplayMonitor: any LidDisplayEventMonitoring
     @ObservationIgnored private let telemetryProvider: @MainActor () -> PowerTelemetryInput
     @ObservationIgnored private let noticeSender: @MainActor (String, String, String) -> Void
+    @ObservationIgnored private let shouldNotifyOnExpiry: @MainActor () -> Bool
     @ObservationIgnored private let uptimeProvider: @Sendable () -> TimeInterval
+    @ObservationIgnored private let dateProvider: @Sendable () -> Date
     @ObservationIgnored private let helperDiskPresenceChecker: @Sendable () -> Bool
     @ObservationIgnored private let renewIntervalSeconds: TimeInterval
 
@@ -123,6 +259,7 @@ final class SleepControlController {
     @ObservationIgnored private var leaseConnection: (any SleepOverrideClientSession)?
     @ObservationIgnored private var monitorTask: Task<Void, Never>?
     @ObservationIgnored private var uiMinuteTickTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryVerifyTask: Task<Void, Never>?
     @ObservationIgnored private var visibleUISurfaces: Set<LiveReadingSurface> = []
     @ObservationIgnored private var displaySleepTask: Task<Void, Never>?
     @ObservationIgnored private var pendingEventTask: Task<Void, Never>?
@@ -151,9 +288,18 @@ final class SleepControlController {
     }
 
     var currentUptime: TimeInterval { uptimeProvider() }
+    var currentDate: Date { dateProvider() }
     var hasExternalDisplay: Bool { environmentSnapshot.externalAvailable }
     var currentPowerTelemetry: PowerTelemetryInput { telemetryProvider() }
     var isExternalPowerConnected: Bool { telemetryProvider().externalConnected }
+    /// 当前是否允许对运行中的定时会话执行快捷延长（距离 24 小时上限仍留有 ≥ 60 秒余量）。
+    var canExtendRunningSession: Bool {
+        guard case .running(let session) = state,
+              session.isTimed,
+              let remaining = session.remainingSeconds(at: uptimeProvider(), nowDate: dateProvider())
+        else { return false }
+        return remaining < TimeInterval(SleepControlPolicy.validTimerSecondsRange.upperBound - 60)
+    }
     /// 供测试核验 UI 分钟刷新任务是否在无可见界面时保持零唤醒。
     var isUIMinuteTickRunning: Bool { uiMinuteTickTask != nil }
 
@@ -170,7 +316,11 @@ final class SleepControlController {
         noticeSender: @escaping @MainActor (String, String, String) -> Void = { title, body, id in
             NotificationManager.shared.sendSleepControlNotice(title: title, body: body, identifier: id)
         },
+        shouldNotifyOnExpiry: @escaping @MainActor () -> Bool = {
+            NotificationManager.shared.sleepTimerExpiredEnabled
+        },
         uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        dateProvider: @escaping @Sendable () -> Date = Date.init,
         helperDiskPresenceChecker: @escaping @Sendable () -> Bool = {
             HelperInstaller().installedState() != .notInstalled
         },
@@ -187,7 +337,9 @@ final class SleepControlController {
         self.lidDisplayMonitor = resolvedMonitor
         self.telemetryProvider = telemetryProvider
         self.noticeSender = noticeSender
+        self.shouldNotifyOnExpiry = shouldNotifyOnExpiry
         self.uptimeProvider = uptimeProvider
+        self.dateProvider = dateProvider
         self.helperDiskPresenceChecker = helperDiskPresenceChecker
         self.renewIntervalSeconds = renewIntervalSeconds
         self.displayClockTick = uptimeProvider()
@@ -223,6 +375,7 @@ final class SleepControlController {
             let reply = try await transport.readSleepOverrideStatus(token: UUID())
             if reply.needsRecovery || reply.sleepDisabled == true {
                 state = .restorationUnconfirmed
+                scheduleRestorationVerification(attempt: generation)
             } else {
                 preferences.hadActiveClosedLidSession = false
                 recoveryNotice = "上次应用异常退出或重启，系统合盖休眠已自动恢复。"
@@ -258,9 +411,16 @@ final class SleepControlController {
         inlineNotice = nil
     }
 
+    /// 关闭非危险的结束提示条幅（`.ended(_)` -> `.off`）；绝不隐藏 `.restorationUnconfirmed` 安全告警。
+    func dismissEndedNotice() {
+        if case .ended = state {
+            state = .off
+        }
+    }
+
     /// 供窗口/弹窗生命周期同步可见性：
-    /// 仅当存在可见 UI（Popover 或主窗口）且处于有限时长会话时驱动每分钟 `displayClockTick` 刷新；
-    /// 后台全部隐藏期间彻底停掉 UI 分钟定时，避免无意义每分钟唤醒。
+    /// 仅当存在可见 UI（Popover 或主窗口）且处于有限时长会话时更新 `displayClockTick` 并驱动每分钟刷新；
+    /// OFF / 常开态打开界面零额外失效，后台全部隐藏期间彻底停掉 UI 分钟定时。
     func setUISurfaceVisible(_ surface: LiveReadingSurface, visible: Bool) {
         let wasVisible = !visibleUISurfaces.isEmpty
         if visible {
@@ -271,9 +431,11 @@ final class SleepControlController {
         let isVisible = !visibleUISurfaces.isEmpty
 
         if isVisible {
-            displayClockTick = uptimeProvider()
-            if !wasVisible, case .running(let session) = state {
-                restartUIMinuteTickTask(for: session, attempt: generation)
+            if case .running(let session) = state, session.isTimed {
+                displayClockTick = uptimeProvider()
+                if !wasVisible {
+                    restartUIMinuteTickTask(for: session, attempt: generation)
+                }
             }
         } else if wasVisible {
             uiMinuteTickTask?.cancel()
@@ -316,12 +478,17 @@ final class SleepControlController {
         )
     }
 
-    /// 便捷启动入口：按指定模式与当前偏好（或显式时长）开启会话。
+    /// 便捷启动入口：按指定模式与当前偏好（或显式预设时长）开启会话。
     func start(mode: SleepControlMode, duration: WakeDuration? = nil) async {
+        await start(mode: mode, schedule: .from(duration ?? preferences.defaultDuration))
+    }
+
+    /// 便捷启动入口：按指定模式与定时调度（预设 / 自定义时长 / 墙钟目标时刻）开启会话。
+    func start(mode: SleepControlMode, schedule: WakeTimerSchedule) async {
         let config = SleepControlSessionConfig(
             mode: mode,
             closedLidSleepExternalDisplay: preferences.closedLidSleepExternalDisplay,
-            duration: duration ?? preferences.defaultDuration
+            schedule: schedule
         )
         await start(config)
     }
@@ -337,6 +504,8 @@ final class SleepControlController {
         }
         switch state {
         case .off, .ended, .restorationUnconfirmed:
+            recoveryVerifyTask?.cancel()
+            recoveryVerifyTask = nil
             break
         case .starting, .stopping, .running:
             return
@@ -357,6 +526,11 @@ final class SleepControlController {
             return
         }
 
+        guard Self.resolveSchedule(config.schedule, nowUptime: uptimeProvider(), nowDate: dateProvider()) != nil else {
+            applyEndedState(.expired, notify: false)
+            return
+        }
+
         generation &+= 1
         let attempt = generation
         let requiresHelper = config.mode.requiresClosedLidHelper
@@ -366,7 +540,6 @@ final class SleepControlController {
         }
 
         let sessionID = UUID()
-        let seconds = config.duration.rawValue
         let closedLidPolicy = preferences.currentClosedLidPolicy
         var establishedLease: (any SleepOverrideClientSession)?
 
@@ -382,12 +555,21 @@ final class SleepControlController {
                 return
             }
 
+            guard let postAuthResolved = Self.resolveSchedule(
+                config.schedule,
+                nowUptime: uptimeProvider(),
+                nowDate: dateProvider()
+            ) else {
+                applyEndedState(.expired, notify: false)
+                return
+            }
+
             let connection = transport.makeLeaseSession()
             do {
                 let reply = try await connection.request(
                     .start,
                     token: sessionID,
-                    seconds: seconds,
+                    seconds: postAuthResolved.helperSeconds,
                     policy: closedLidPolicy
                 )
                 guard generation == attempt else {
@@ -437,6 +619,25 @@ final class SleepControlController {
             }
         }
 
+        let commitNow = uptimeProvider()
+        let commitDate = dateProvider()
+        guard let finalResolved = Self.resolveSchedule(
+            config.schedule,
+            nowUptime: commitNow,
+            nowDate: commitDate
+        ) else {
+            if let establishedLease {
+                let stopReply = try? await establishedLease.request(.stop, token: sessionID, seconds: 0, policy: closedLidPolicy)
+                establishedLease.invalidate()
+                if stopReply?.status == .restoreFailed {
+                    state = .restorationUnconfirmed
+                    return
+                }
+            }
+            applyEndedState(.expired, notify: false)
+            return
+        }
+
         let effectiveSnapshot = requiresHelper ? lidDisplayMonitor.readSnapshot() : initialSnapshot
         refreshEnvironmentSnapshot(effectiveSnapshot)
         let desiredKind = SleepControlPolicy.effectiveAssertionKind(
@@ -446,7 +647,11 @@ final class SleepControlController {
         )
         let assertionLabel = config.mode.assertionName
 
-        guard let assertionID = assertions.create(kind: desiredKind, name: assertionLabel, timeoutSeconds: seconds) else {
+        guard let assertionID = assertions.create(
+            kind: desiredKind,
+            name: assertionLabel,
+            timeoutSeconds: finalResolved.assertionTimeoutSeconds
+        ) else {
             if let establishedLease {
                 let stopReply = try? await establishedLease.request(.stop, token: sessionID, seconds: 0, policy: closedLidPolicy)
                 establishedLease.invalidate()
@@ -468,17 +673,17 @@ final class SleepControlController {
             preferences.hadActiveClosedLidSession = true
         }
 
-        let now = uptimeProvider()
-        let deadline: TimeInterval? = seconds == 0 ? nil : now + Double(seconds)
         let session = Session(
             mode: config.mode,
             closedLidSleepExternalDisplay: config.closedLidSleepExternalDisplay,
-            deadlineUptime: deadline,
-            presetDuration: config.duration,
+            schedule: finalResolved.schedule,
+            deadlineUptime: finalResolved.deadlineUptime,
+            targetDate: finalResolved.targetDate,
+            activePreset: finalResolved.activePreset,
             sessionID: sessionID
         )
         syncProcessActivity(for: session)
-        displayClockTick = now
+        displayClockTick = commitNow
         inlineNotice = nil
         state = .running(session)
 
@@ -490,32 +695,32 @@ final class SleepControlController {
         restartMonitorTasks(for: session, attempt: attempt)
     }
 
-    /// 运行中无缝切换互斥模式、调整合盖外接屏息屏选项或切换时长。
+    /// 运行中无缝切换互斥模式、调整合盖外接屏息屏选项或切换定时方案。
     func updateRunningSession(to config: SleepControlSessionConfig, preserveDeadline: Bool = false) async {
         guard case .running(let currentSession) = state else { return }
         // 若当前合盖授权/XPC 切换正在进行，静默合并重复触发，绝不弹出虚假的“后台辅助服务正在处理其他操作”。
         guard !isClosedLidTransitionInFlight else { return }
         inlineNotice = nil
 
-        let now = uptimeProvider()
-        if preserveDeadline, let existingDeadline = currentSession.deadlineUptime, now >= existingDeadline {
-            await stop(reason: .expired)
-            return
-        }
-
-        let nextDeadline: TimeInterval?
-        let helperSeconds: Int
+        let preNow = uptimeProvider()
+        let preDate = dateProvider()
+        let preHelperSeconds: Int
         if preserveDeadline {
-            nextDeadline = currentSession.deadlineUptime
-            if let existingDeadline = currentSession.deadlineUptime {
-                helperSeconds = max(60, Int(ceil(existingDeadline - now)))
+            if let remaining = currentSession.remainingSeconds(at: preNow, nowDate: preDate) {
+                if remaining <= 0 {
+                    await stop(reason: .expired)
+                    return
+                }
+                preHelperSeconds = SleepControlPolicy.clampedTimerSeconds(Int(ceil(remaining)))
             } else {
-                helperSeconds = 0
+                preHelperSeconds = 0
             }
         } else {
-            let seconds = config.duration.rawValue
-            nextDeadline = seconds == 0 ? nil : now + Double(seconds)
-            helperSeconds = seconds
+            guard let preResolved = Self.resolveSchedule(config.schedule, nowUptime: preNow, nowDate: preDate) else {
+                await stop(reason: .expired)
+                return
+            }
+            preHelperSeconds = preResolved.helperSeconds
         }
 
         let power = telemetryProvider()
@@ -560,7 +765,7 @@ final class SleepControlController {
 
             // 降级到零特权模式后，若当前供电状态已触发保护门槛，则直接有序终止并通知。
             if let wakeFailure = SleepControlPolicy.evaluateWakeProtection(
-                power: power,
+                power: telemetryProvider(),
                 powerScope: preferences.powerScope,
                 lowBatteryThreshold: preferences.lowBatteryThreshold
             ) {
@@ -587,6 +792,32 @@ final class SleepControlController {
                 return
             }
 
+            // 授权弹窗耗时可能较长：重读最新时钟；若旧定时在授权期间已到期则干净停止，绝不创建过期租约。
+            let postAuthNow = uptimeProvider()
+            let postAuthDate = dateProvider()
+            let startHelperSeconds: Int
+            if preserveDeadline {
+                if let remaining = currentSession.remainingSeconds(at: postAuthNow, nowDate: postAuthDate) {
+                    if remaining <= 0 {
+                        performLocalStopSynchronously(reason: .expired)
+                        return
+                    }
+                    startHelperSeconds = SleepControlPolicy.clampedTimerSeconds(Int(ceil(remaining)))
+                } else {
+                    startHelperSeconds = 0
+                }
+            } else {
+                guard let postAuthResolved = Self.resolveSchedule(
+                    config.schedule,
+                    nowUptime: postAuthNow,
+                    nowDate: postAuthDate
+                ) else {
+                    performLocalStopSynchronously(reason: .expired)
+                    return
+                }
+                startHelperSeconds = postAuthResolved.helperSeconds
+            }
+
             // 每次新获取 Helper 租约均分配全新 UUID，避免「合盖 -> 防闲置 -> 再回合盖」撞上 Helper 历史 endedStatuses。
             let freshLeaseID = UUID()
             let connection = transport.makeLeaseSession()
@@ -594,7 +825,7 @@ final class SleepControlController {
                 let reply = try await connection.request(
                     .start,
                     token: freshLeaseID,
-                    seconds: helperSeconds,
+                    seconds: startHelperSeconds,
                     policy: closedLidPolicy
                 )
                 guard generation == attempt else {
@@ -622,7 +853,7 @@ final class SleepControlController {
                 return
             }
         } else if wasClosedLid && wantsClosedLid, let leaseConnection {
-            let updateSeconds = preserveDeadline ? SleepOverridePolicy.preserveDeadlineSeconds : helperSeconds
+            let updateSeconds = preserveDeadline ? SleepOverridePolicy.preserveDeadlineSeconds : preHelperSeconds
             do {
                 let reply = try await leaseConnection.request(
                     .updatePolicy,
@@ -646,7 +877,63 @@ final class SleepControlController {
             }
         }
 
-        // 2. 更新环境快照、断言与会话元数据
+        // 2. 跨 await 后重读最新单调时钟与墙钟，杜绝陈旧 now 导致过期断言或倒计时漂移。
+        let commitNow = uptimeProvider()
+        let commitDate = dateProvider()
+
+        let finalResolved: ResolvedSchedule?
+        if preserveDeadline {
+            if currentSession.isTimed {
+                let remaining = currentSession.remainingSeconds(at: commitNow, nowDate: commitDate) ?? 0
+                if remaining <= 0 {
+                    finalResolved = nil
+                } else {
+                    let nextDeadline: TimeInterval = currentSession.targetDate != nil
+                        ? (commitNow + remaining)
+                        : (currentSession.deadlineUptime ?? (commitNow + remaining))
+                    finalResolved = ResolvedSchedule(
+                        schedule: currentSession.schedule,
+                        deadlineUptime: nextDeadline,
+                        targetDate: currentSession.targetDate,
+                        activePreset: currentSession.activePreset,
+                        helperSeconds: SleepControlPolicy.clampedTimerSeconds(Int(ceil(remaining))),
+                        assertionTimeoutSeconds: max(1, Int(ceil(remaining)))
+                    )
+                }
+            } else {
+                finalResolved = ResolvedSchedule(
+                    schedule: .indefinite,
+                    deadlineUptime: nil,
+                    targetDate: nil,
+                    activePreset: .indefinite,
+                    helperSeconds: 0,
+                    assertionTimeoutSeconds: 0
+                )
+            }
+        } else {
+            finalResolved = Self.resolveSchedule(config.schedule, nowUptime: commitNow, nowDate: commitDate)
+        }
+
+        guard let finalResolved else {
+            if let acquired = newlyAcquiredLease {
+                let stopReply = try? await acquired.connection.request(.stop, token: acquired.sessionID, seconds: 0, policy: closedLidPolicy)
+                acquired.connection.invalidate()
+                if stopReply?.status == .restoreFailed {
+                    await finishWithRestoreUnconfirmed()
+                    return
+                }
+                performLocalStopSynchronously(reason: .expired)
+                return
+            }
+            if wasClosedLid && wantsClosedLid {
+                await stop(reason: .expired)
+            } else {
+                performLocalStopSynchronously(reason: .expired)
+            }
+            return
+        }
+
+        // 3. 更新环境快照、断言与会话元数据
         let snapshot = lidDisplayMonitor.readSnapshot()
         refreshEnvironmentSnapshot(snapshot)
 
@@ -655,13 +942,13 @@ final class SleepControlController {
             closedLidSleepExternalDisplay: config.closedLidSleepExternalDisplay,
             snapshot: snapshot
         )
-        let assertionTimeout: Int = if let nextDeadline {
-            max(1, Int(ceil(nextDeadline - now)))
-        } else {
-            0
-        }
         let label = config.mode.assertionName
-        if !replaceAssertion(kind: desiredKind, name: label, timeoutSeconds: assertionTimeout, forceRecreate: !preserveDeadline) {
+        if !replaceAssertion(
+            kind: desiredKind,
+            name: label,
+            timeoutSeconds: finalResolved.assertionTimeoutSeconds,
+            forceRecreate: !preserveDeadline
+        ) {
             if let acquired = newlyAcquiredLease {
                 let stopReply = try? await acquired.connection.request(.stop, token: acquired.sessionID, seconds: 0, policy: closedLidPolicy)
                 acquired.connection.invalidate()
@@ -689,13 +976,15 @@ final class SleepControlController {
         let updatedSession = Session(
             mode: config.mode,
             closedLidSleepExternalDisplay: config.closedLidSleepExternalDisplay,
-            deadlineUptime: nextDeadline,
-            presetDuration: preserveDeadline ? currentSession.presetDuration : config.duration,
+            schedule: finalResolved.schedule,
+            deadlineUptime: finalResolved.deadlineUptime,
+            targetDate: finalResolved.targetDate,
+            activePreset: finalResolved.activePreset,
             sessionID: nextSessionID
         )
         syncProcessActivity(for: updatedSession)
 
-        displayClockTick = now
+        displayClockTick = commitNow
         inlineNotice = nil
         state = .running(updatedSession)
 
@@ -713,6 +1002,197 @@ final class SleepControlController {
         restartMonitorTasks(for: updatedSession, attempt: attempt)
     }
 
+    /// 快捷延长当前运行中的定时会话（如 +15 分 / +30 分），安全钳制在 `validTimerSecondsRange`（1 分钟...24 小时）：
+    /// - 合盖继续运行同步向 Helper 下发 `.updatePolicy(seconds:)`；
+    /// - 强制重建内核 `IOPMAssertion`（`forceRecreate: true`）确保 `powerd` 刷新超时；
+    /// - 清除 `activePreset` 避免旧预设芯片残留高亮；`.until` 同步顺延墙钟目标时刻。
+    func extendRunningSession(by additionalSeconds: Int) async {
+        guard additionalSeconds > 0, !isClosedLidTransitionInFlight else { return }
+        guard case .running(let currentSession) = state, currentSession.isTimed else { return }
+        inlineNotice = nil
+
+        let preNow = uptimeProvider()
+        let preDate = dateProvider()
+        guard let preRemaining = currentSession.remainingSeconds(at: preNow, nowDate: preDate) else { return }
+        if preRemaining <= 0 {
+            await stop(reason: .expired)
+            return
+        }
+
+        let newRemaining = SleepControlPolicy.clampedTimerSeconds(Int(ceil(preRemaining)) + additionalSeconds)
+        let attempt = generation
+
+        if currentSession.isClosedLidActive, let leaseConnection {
+            let closedLidPolicy = preferences.currentClosedLidPolicy
+            do {
+                let reply = try await leaseConnection.request(
+                    .updatePolicy,
+                    token: currentSession.sessionID,
+                    seconds: newRemaining,
+                    policy: closedLidPolicy
+                )
+                guard generation == attempt else { return }
+                if reply.status != .active {
+                    let reason = SleepControlPolicy.terminationReason(
+                        from: reply.status,
+                        lowBatteryThreshold: closedLidPolicy.lowBatteryPercent
+                    )
+                    await terminateFromHelperStatus(reason: reason)
+                    return
+                }
+            } catch {
+                guard generation == attempt else { return }
+                await handleLeaseDisconnect(expectedSessionID: currentSession.sessionID, attempt: attempt)
+                return
+            }
+        }
+
+        let commitNow = uptimeProvider()
+        let commitDate = dateProvider()
+        let snapshot = lidDisplayMonitor.readSnapshot()
+        refreshEnvironmentSnapshot(snapshot)
+
+        let desiredKind = SleepControlPolicy.effectiveAssertionKind(
+            mode: currentSession.mode,
+            closedLidSleepExternalDisplay: currentSession.closedLidSleepExternalDisplay,
+            snapshot: snapshot
+        )
+        guard replaceAssertion(
+            kind: desiredKind,
+            name: currentSession.mode.assertionName,
+            timeoutSeconds: newRemaining,
+            forceRecreate: true
+        ) else {
+            inlineNotice = WakeTerminationReason.assertionFailed.uiMessage
+            return
+        }
+
+        let nextSchedule: WakeTimerSchedule
+        let nextTargetDate: Date?
+        if currentSession.targetDate != nil {
+            let shiftedTarget = commitDate.addingTimeInterval(Double(newRemaining))
+            nextSchedule = .until(targetDate: shiftedTarget)
+            nextTargetDate = shiftedTarget
+        } else {
+            nextSchedule = .duration(seconds: newRemaining, preset: nil)
+            nextTargetDate = nil
+        }
+
+        let updatedSession = Session(
+            mode: currentSession.mode,
+            closedLidSleepExternalDisplay: currentSession.closedLidSleepExternalDisplay,
+            schedule: nextSchedule,
+            deadlineUptime: commitNow + Double(newRemaining),
+            targetDate: nextTargetDate,
+            activePreset: nil,
+            sessionID: currentSession.sessionID
+        )
+        syncProcessActivity(for: updatedSession)
+
+        let previousState = state
+        displayClockTick = commitNow
+        inlineNotice = nil
+        state = .running(updatedSession)
+        if previousState == state {
+            NotificationCenter.default.post(name: .sleepControlStateDidChange, object: nil)
+        }
+        restartMonitorTasks(for: updatedSession, attempt: attempt)
+    }
+
+    /// 响应系统墙钟改时（`NSSystemClockDidChange`）或时区切换（`NSSystemTimeZoneDidChange`）：
+    /// - `.until(targetDate)`：重算距目标剩余秒数；若已到期则按 `.expired` 停止；
+    ///   若与单调截止差值 > 5s，重同步 `deadlineUptime`、强制重建 `IOPMAssertion` 并更新 Helper；
+    /// - `.duration`：保持单调截止不变，仅刷新 `displayClockTick` 使 ETA 反映新墙钟/时区。
+    func handleWallClockOrTimeZoneDidChange() async {
+        guard case .running(let session) = state else { return }
+        let nowUptime = uptimeProvider()
+        let nowDate = dateProvider()
+
+        if let targetDate = session.targetDate {
+            let rawRemaining = targetDate.timeIntervalSince(nowDate)
+            if rawRemaining <= 0 {
+                await stop(reason: .expired)
+                return
+            }
+
+            let maxSeconds = TimeInterval(SleepControlPolicy.validTimerSecondsRange.upperBound)
+            let clampedRemaining = min(maxSeconds, rawRemaining)
+            let currentUptimeRemaining = session.deadlineUptime.map { $0 - nowUptime } ?? clampedRemaining
+
+            guard abs(clampedRemaining - currentUptimeRemaining) > 5 else {
+                displayClockTick = nowUptime
+                NotificationCenter.default.post(name: .sleepControlStateDidChange, object: nil)
+                return
+            }
+
+            let attempt = generation
+            let helperSeconds = SleepControlPolicy.clampedTimerSeconds(Int(ceil(clampedRemaining)))
+            if session.isClosedLidActive, let leaseConnection {
+                let closedLidPolicy = preferences.currentClosedLidPolicy
+                do {
+                    let reply = try await leaseConnection.request(
+                        .updatePolicy,
+                        token: session.sessionID,
+                        seconds: helperSeconds,
+                        policy: closedLidPolicy
+                    )
+                    guard generation == attempt else { return }
+                    if reply.status != .active {
+                        let reason = SleepControlPolicy.terminationReason(
+                            from: reply.status,
+                            lowBatteryThreshold: closedLidPolicy.lowBatteryPercent
+                        )
+                        await terminateFromHelperStatus(reason: reason)
+                        return
+                    }
+                } catch {
+                    guard generation == attempt else { return }
+                    await handleLeaseDisconnect(expectedSessionID: session.sessionID, attempt: attempt)
+                    return
+                }
+            }
+
+            let commitNow = uptimeProvider()
+            let commitDate = dateProvider()
+            let commitRawRemaining = targetDate.timeIntervalSince(commitDate)
+            if commitRawRemaining <= 0 {
+                await stop(reason: .expired)
+                return
+            }
+            let effectiveRemaining = min(maxSeconds, commitRawRemaining)
+            let assertionTimeout = max(1, Int(ceil(effectiveRemaining)))
+
+            let snapshot = lidDisplayMonitor.readSnapshot()
+            refreshEnvironmentSnapshot(snapshot)
+            let desiredKind = SleepControlPolicy.effectiveAssertionKind(
+                mode: session.mode,
+                closedLidSleepExternalDisplay: session.closedLidSleepExternalDisplay,
+                snapshot: snapshot
+            )
+            guard replaceAssertion(
+                kind: desiredKind,
+                name: session.mode.assertionName,
+                timeoutSeconds: assertionTimeout,
+                forceRecreate: true
+            ) else {
+                inlineNotice = WakeTerminationReason.assertionFailed.uiMessage
+                return
+            }
+
+            var updatedSession = session
+            updatedSession.deadlineUptime = commitNow + effectiveRemaining
+            displayClockTick = commitNow
+            state = .running(updatedSession)
+            restartMonitorTasks(for: updatedSession, attempt: attempt)
+            return
+        }
+
+        if session.isTimed {
+            displayClockTick = nowUptime
+            NotificationCenter.default.post(name: .sleepControlStateDidChange, object: nil)
+        }
+    }
+
     /// 供设置页修改统一保护策略（供电范围 / 低电量阈值 / 合盖外接屏息屏）时实时同步到运行中会话与 Helper。
     func syncPreferencesToRunningSession() async {
         guard case .running(let session) = state else { return }
@@ -725,6 +1205,16 @@ final class SleepControlController {
                 lowBatteryThreshold: preferences.lowBatteryThreshold
             ) {
                 await stop(reason: reason)
+                return
+            }
+            let desiredMode = preferences.defaultQuickMode.sleepControlMode
+            if session.mode != desiredMode {
+                let config = SleepControlSessionConfig(
+                    mode: desiredMode,
+                    closedLidSleepExternalDisplay: preferences.closedLidSleepExternalDisplay,
+                    schedule: session.schedule
+                )
+                await updateRunningSession(to: config, preserveDeadline: true)
             }
             return
         }
@@ -732,19 +1222,33 @@ final class SleepControlController {
         let config = SleepControlSessionConfig(
             mode: .keepAwakeClosedLid,
             closedLidSleepExternalDisplay: preferences.closedLidSleepExternalDisplay,
-            duration: session.presetDuration
+            schedule: session.schedule
         )
         await updateRunningSession(to: config, preserveDeadline: true)
     }
 
-    /// 供 Popover 打开或定时唤醒时主动刷新环境快照与运行态会话（覆盖全部 3 种模式的到期与保护校验）。
-    func refresh() async {
-        refreshEnvironmentSnapshot()
+    /// 供 Popover 打开或定时唤醒时主动刷新环境快照与运行态会话（覆盖全部模式的到期、合盖息屏兜底与保护校验）。
+    func refresh(refreshEnvironment: Bool = true) async {
+        if refreshEnvironment {
+            let snapshot = lidDisplayMonitor.readSnapshot()
+            if case .running(let session) = state, session.isClosedLidActive {
+                handleDisplayOrLidEvent(snapshot)
+            } else {
+                refreshEnvironmentSnapshot(snapshot)
+            }
+        }
+        if state == .restorationUnconfirmed {
+            await verifyPendingRestoration()
+            return
+        }
         guard case .running(let session) = state else { return }
         let now = uptimeProvider()
-        displayClockTick = now
+        let nowDate = dateProvider()
+        if session.isTimed {
+            displayClockTick = now
+        }
 
-        if let deadline = session.deadlineUptime, now >= deadline {
+        if let remaining = session.remainingSeconds(at: now, nowDate: nowDate), remaining <= 0 {
             await stop(reason: .expired)
             return
         }
@@ -757,6 +1261,16 @@ final class SleepControlController {
                 lowBatteryThreshold: preferences.lowBatteryThreshold
             ) {
                 await stop(reason: reason)
+                return
+            }
+            let desiredMode = preferences.defaultQuickMode.sleepControlMode
+            if session.mode != desiredMode {
+                let config = SleepControlSessionConfig(
+                    mode: desiredMode,
+                    closedLidSleepExternalDisplay: preferences.closedLidSleepExternalDisplay,
+                    schedule: session.schedule
+                )
+                await updateRunningSession(to: config, preserveDeadline: true)
             }
             return
         }
@@ -940,8 +1454,8 @@ final class SleepControlController {
             closedLidSleepExternalDisplay: session.closedLidSleepExternalDisplay,
             snapshot: snapshot
         )
-        let remaining: Int = if let deadline = session.deadlineUptime {
-            max(1, Int(ceil(deadline - uptimeProvider())))
+        let remaining: Int = if let rem = session.remainingSeconds(at: uptimeProvider(), nowDate: dateProvider()) {
+            max(1, Int(ceil(rem)))
         } else {
             0
         }
@@ -952,36 +1466,92 @@ final class SleepControlController {
             forceRecreate: false
         )
 
-        // 2. 更新合盖外接屏行为状态文案与单次息屏边沿触发
+        // 2. 更新合盖屏幕行为状态文案与单次息屏边沿触发（统一覆盖内置屏与外接屏）
         if session.closedLidSleepExternalDisplay {
             if snapshot.lidClosed == false {
-                setDisplayStatus(snapshot.externalAvailable ? "合盖时自动息屏外接显示器" : "未连外接屏 · 合盖自动灭内屏")
+                setDisplayStatus("合盖后立即息屏，后台继续运行")
             } else if snapshot.lidClosed == nil {
                 setDisplayStatus("暂时无法读取机盖状态")
-            } else if !snapshot.externalAvailable {
-                setDisplayStatus("合盖运行中 · 内置屏幕已息屏")
             } else if !snapshot.hasAwakeOnlineDisplay {
-                setDisplayStatus("合盖运行中 · 外接显示器已息屏")
+                setDisplayStatus("合盖运行中 · 屏幕已息屏")
             } else {
-                setDisplayStatus("合盖运行中 · 外接显示器已唤醒")
+                setDisplayStatus("合盖运行中 · 屏幕已唤醒")
             }
             if edgeTracker.shouldTriggerDisplaySleep(for: snapshot) {
                 triggerDisplaySleep(attempt: generation)
             }
         } else {
             if snapshot.lidClosed == true {
-                if snapshot.externalAvailable {
-                    setDisplayStatus(snapshot.displaysAsleep ? "合盖中 · 外接屏当前息屏" : "合盖中 · 外接屏保持常亮")
-                } else {
-                    setDisplayStatus("合盖运行中 · 内置屏幕已息屏")
-                }
+                setDisplayStatus(snapshot.displaysAsleep ? "合盖运行中 · 屏幕当前息屏" : "合盖运行中 · 屏幕保持常亮")
             } else {
-                setDisplayStatus(snapshot.externalAvailable ? "合盖后保持外接屏常亮" : "合盖后自动灭内屏，后台继续运行")
+                setDisplayStatus("合盖后保持亮屏，不进入休眠")
             }
         }
     }
 
     // MARK: - 内部清理与恢复
+
+    private struct ResolvedSchedule {
+        let schedule: WakeTimerSchedule
+        let deadlineUptime: TimeInterval?
+        let targetDate: Date?
+        let activePreset: WakeDuration?
+        let helperSeconds: Int
+        let assertionTimeoutSeconds: Int
+    }
+
+    /// 将 `WakeTimerSchedule` 在指定 `(nowUptime, nowDate)` 解析为运行期参数。
+    /// 若 `.until(targetDate)` 在 `nowDate` 已到期（`<= 0`）则返回 `nil`。
+    private static func resolveSchedule(
+        _ schedule: WakeTimerSchedule,
+        nowUptime: TimeInterval,
+        nowDate: Date
+    ) -> ResolvedSchedule? {
+        switch schedule {
+        case .indefinite:
+            return ResolvedSchedule(
+                schedule: .indefinite,
+                deadlineUptime: nil,
+                targetDate: nil,
+                activePreset: .indefinite,
+                helperSeconds: 0,
+                assertionTimeoutSeconds: 0
+            )
+        case .duration(let rawSeconds, let preset):
+            let clampedSeconds = SleepControlPolicy.clampedTimerSeconds(rawSeconds)
+            let normalizedPreset: WakeDuration? = if let preset, preset != .indefinite, preset.rawValue == clampedSeconds {
+                preset
+            } else {
+                nil
+            }
+            return ResolvedSchedule(
+                schedule: .duration(seconds: clampedSeconds, preset: normalizedPreset),
+                deadlineUptime: nowUptime + Double(clampedSeconds),
+                targetDate: nil,
+                activePreset: normalizedPreset,
+                helperSeconds: clampedSeconds,
+                assertionTimeoutSeconds: clampedSeconds
+            )
+        case .until(let targetDate):
+            let rawRemaining = targetDate.timeIntervalSince(nowDate)
+            guard rawRemaining > 0 else { return nil }
+            let maxSeconds = TimeInterval(SleepControlPolicy.validTimerSecondsRange.upperBound)
+            let effectiveRemaining = min(maxSeconds, rawRemaining)
+            let effectiveTargetDate = rawRemaining > maxSeconds
+                ? nowDate.addingTimeInterval(effectiveRemaining)
+                : targetDate
+            let helperSeconds = SleepControlPolicy.clampedTimerSeconds(Int(ceil(effectiveRemaining)))
+            let assertionTimeout = max(1, Int(ceil(effectiveRemaining)))
+            return ResolvedSchedule(
+                schedule: .until(targetDate: effectiveTargetDate),
+                deadlineUptime: nowUptime + effectiveRemaining,
+                targetDate: effectiveTargetDate,
+                activePreset: nil,
+                helperSeconds: helperSeconds,
+                assertionTimeoutSeconds: assertionTimeout
+            )
+        }
+    }
 
     private func refreshEnvironmentSnapshot(_ snapshot: ClosedLidDisplaySnapshot? = nil) {
         let next = snapshot ?? lidDisplayMonitor.readSnapshot()
@@ -1006,14 +1576,16 @@ final class SleepControlController {
 
         if let activeLease {
             state = .stopping
-            activeLease.onDisconnect = nil
             let policy = preferences.currentClosedLidPolicy
             let stopID = activeSessionID ?? UUID()
-            let reply = try? await activeLease.request(.stop, token: stopID, seconds: 0, policy: policy)
-            activeLease.invalidate()
+            let restored = await stopClosedLidLeaseResiliently(
+                activeLease: activeLease,
+                sessionID: stopID,
+                policy: policy
+            )
             guard generation == attempt else { return }
 
-            if let reply, reply.status != .restoreFailed, !reply.needsRecovery {
+            if restored {
                 preferences.hadActiveClosedLidSession = false
                 inlineNotice = nil
                 applyEndedState(reason, notify: reason != .manual)
@@ -1033,14 +1605,86 @@ final class SleepControlController {
             return true
         }
         leaseConnection = nil
-        activeLease.onDisconnect = nil
-        let reply = try? await activeLease.request(.stop, token: sessionID, seconds: 0, policy: policy)
-        activeLease.invalidate()
-        if let reply, reply.status != .restoreFailed, !reply.needsRecovery {
+        let restored = await stopClosedLidLeaseResiliently(
+            activeLease: activeLease,
+            sessionID: sessionID,
+            policy: policy
+        )
+        if restored {
             preferences.hadActiveClosedLidSession = false
             return true
         }
         return false
+    }
+
+    /// 弹性归还合盖租约：
+    /// 1. 优先沿当前长连接发 `.stop`；
+    /// 2. 若旧长连接已中断/超时或首次返回未确认，自动新建一条干净 XPC 连接补发一次 `.stop`；
+    /// 3. 仍未确认时再做一次只读 `.status` 核对，避免 Helper 已实际恢复 `SleepDisabled = 0` 却误报「休眠恢复未确认」。
+    private func stopClosedLidLeaseResiliently(
+        activeLease: any SleepOverrideClientSession,
+        sessionID: UUID,
+        policy: SleepOverridePolicy
+    ) async -> Bool {
+        activeLease.onDisconnect = nil
+        let firstReply = try? await activeLease.request(.stop, token: sessionID, seconds: 0, policy: policy)
+        activeLease.invalidate()
+        if let firstReply, firstReply.status != .restoreFailed, !firstReply.needsRecovery {
+            return true
+        }
+
+        let freshSession = transport.makeLeaseSession()
+        let retryReply = try? await freshSession.request(.stop, token: sessionID, seconds: 0, policy: policy)
+        freshSession.invalidate()
+        if let retryReply, retryReply.status != .restoreFailed, !retryReply.needsRecovery {
+            return true
+        }
+
+        if let statusReply = try? await transport.readSleepOverrideStatus(token: sessionID),
+           !statusReply.needsRecovery,
+           statusReply.sleepDisabled != true
+        {
+            return true
+        }
+        return false
+    }
+
+    /// 当状态进入 `.restorationUnconfirmed` 时主动复核 Helper 恢复进度：
+    /// 一旦确认 `SleepDisabled` 已恢复且无残留恢复记录，立即自动清除告警并回到 `.off`。
+    func verifyPendingRestoration() async {
+        guard state == .restorationUnconfirmed else { return }
+        let attempt = generation
+        guard let reply = try? await transport.readSleepOverrideStatus(token: UUID()),
+              generation == attempt,
+              state == .restorationUnconfirmed
+        else { return }
+
+        if !reply.needsRecovery && reply.sleepDisabled != true {
+            preferences.hadActiveClosedLidSession = false
+            recoveryVerifyTask?.cancel()
+            recoveryVerifyTask = nil
+            state = .off
+            recoveryNotice = "系统合盖休眠已恢复正常。"
+        }
+    }
+
+    private func scheduleRestorationVerification(attempt: UInt64) {
+        recoveryVerifyTask?.cancel()
+        recoveryVerifyTask = Task { @MainActor [weak self] in
+            let delays: [Duration] = [.milliseconds(1500), .milliseconds(2500), .milliseconds(4000)]
+            for delay in delays {
+                try? await Task.sleep(for: delay)
+                guard let self,
+                      !Task.isCancelled,
+                      self.generation == attempt,
+                      self.state == .restorationUnconfirmed
+                else { return }
+                await self.verifyPendingRestoration()
+                if self.state != .restorationUnconfirmed {
+                    return
+                }
+            }
+        }
     }
 
     private func terminateFromHelperStatus(reason: WakeTerminationReason) async {
@@ -1163,10 +1807,22 @@ final class SleepControlController {
             state = .off
         } else if reason == .restoreUnconfirmed {
             state = .restorationUnconfirmed
+            scheduleRestorationVerification(attempt: generation)
         } else {
             state = .ended(reason)
         }
-        if notify, let payload = reason.notificationPayload {
+        guard notify else { return }
+        if reason == .expired {
+            if shouldNotifyOnExpiry() {
+                noticeSender(
+                    "休眠控制定时已到期",
+                    "已按计划自动恢复系统默认休眠。",
+                    "sleep-control-timer-expired"
+                )
+            }
+            return
+        }
+        if let payload = reason.notificationPayload {
             noticeSender(payload.title, payload.body, payload.identifier)
         }
     }
@@ -1207,7 +1863,7 @@ final class SleepControlController {
     /// 仅在存在后台定时/心跳需求时持有 App Nap 豁免凭证（合盖 10s XPC 续约或有限时长到期定时）；
     /// 零特权「持续开启（常开）」完全由内核 `powerd` 的 `IOPMAssertion` 维持，不阻止系统对应用做能效合并。
     private func syncProcessActivity(for session: Session) {
-        if session.isClosedLidActive || session.deadlineUptime != nil {
+        if session.isClosedLidActive || session.isTimed {
             ensureProcessActivityHeld()
         } else {
             endProcessActivityIfHeld()
@@ -1264,7 +1920,7 @@ final class SleepControlController {
     private func triggerDisplaySleep(attempt: UInt64) {
         guard !isDisplaySleepInFlight else { return }
         isDisplaySleepInFlight = true
-        setDisplayStatus("已请求外接屏息屏")
+        setDisplayStatus("正在息屏…")
         let trigger = displaySleepTrigger
         displaySleepTask = Task { @MainActor [weak self] in
             let ok = await trigger.requestDisplaySleep()
@@ -1287,15 +1943,15 @@ final class SleepControlController {
     private func restartMonitorTasks(for session: Session, attempt: UInt64) {
         cancelMonitorTasks()
 
-        if session.isClosedLidActive || session.deadlineUptime != nil {
+        if session.isClosedLidActive || session.isTimed {
             let renewInterval = renewIntervalSeconds
             monitorTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
                     guard let self, self.generation == attempt else { return }
                     let now = self.uptimeProvider()
+                    let nowDate = self.dateProvider()
                     let nextWait: TimeInterval
-                    if let deadline = session.deadlineUptime {
-                        let remaining = deadline - now
+                    if let remaining = session.remainingSeconds(at: now, nowDate: nowDate) {
                         if remaining <= 0 {
                             await self.stop(reason: .expired)
                             return
@@ -1328,14 +1984,14 @@ final class SleepControlController {
         uiMinuteTickTask?.cancel()
         uiMinuteTickTask = nil
 
-        guard !visibleUISurfaces.isEmpty, let deadline = session.deadlineUptime else { return }
+        guard !visibleUISurfaces.isEmpty, session.isTimed else { return }
         uiMinuteTickTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.generation == attempt else { return }
                 let now = self.uptimeProvider()
+                let nowDate = self.dateProvider()
                 self.displayClockTick = now
-                let remaining = deadline - now
-                guard remaining > 0 else { return }
+                guard let remaining = session.remainingSeconds(at: now, nowDate: nowDate), remaining > 0 else { return }
                 let mod = remaining.truncatingRemainder(dividingBy: 60)
                 let step = mod > 0.5 ? mod : min(60, remaining)
                 let sleepNanos = UInt64(max(1.0, step) * 1_000_000_000)
@@ -1353,5 +2009,7 @@ final class SleepControlController {
         monitorTask = nil
         uiMinuteTickTask?.cancel()
         uiMinuteTickTask = nil
+        recoveryVerifyTask?.cancel()
+        recoveryVerifyTask = nil
     }
 }

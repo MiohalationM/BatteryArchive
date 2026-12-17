@@ -8,6 +8,9 @@
 # macOS
 .DS_Store
 
+# Local signing config (never commit personal Team ID or signing identity)
+.signing.local
+
 # IDEs
 .vscode/
 .idea/

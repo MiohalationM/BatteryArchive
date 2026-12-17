@@ -1,23 +1,26 @@
 import SwiftUI
 import Charts
 
-/// 历史趋势曲线与实时指标隔离。父页面刷新数字时，只要输入点不变，
+/// 历史趋势曲线与实时指标隔离。父页面刷新数字时，只要输入点与休眠区间不变，
 /// EquatableView 会跳过全部 Chart marks 的重新构造。
 /// 曲线口径：v5 分钟聚合的 systemPowerAverage / temperatureAverage；
-/// 覆盖率不足的分钟留缺口，不外推、不插值。
+/// 覆盖率不足的分钟留缺口，不外推、不插值；已知成对休眠区间以淡紫色底带标示。
 struct TrendChartPlot: View, @MainActor Equatable {
     let points: [TrendPoint]
     let timeRange: TimeRange
     let unit: String
     let tintColor: Color
     var isTemperature = false
+    var sleepSpans: [ChartSleepSpan] = []
 
+    @Environment(\.colorScheme) private var scheme
     @State private var selectedTime: Date?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.points == rhs.points && lhs.timeRange == rhs.timeRange
             && lhs.unit == rhs.unit && lhs.tintColor == rhs.tintColor
             && lhs.isTemperature == rhs.isTemperature
+            && lhs.sleepSpans == rhs.sleepSpans
     }
 
     /// 按 breakBefore 切分成连续段；每段独立绘制，段间自然留缺口。
@@ -35,14 +38,36 @@ struct TrendChartPlot: View, @MainActor Equatable {
         return result
     }
 
+    private func visibleSleepSpans(in domain: ClosedRange<Date>) -> [ChartSleepSpan] {
+        sleepSpans.compactMap { span in
+            let start = max(span.start, domain.lowerBound)
+            let end = min(span.end, domain.upperBound)
+            guard end > start else { return nil }
+            return ChartSleepSpan(start: start, end: end)
+        }
+    }
+
     var body: some View {
         let domain = xDomain
         let segments = segments(in: domain)
+        let visibleSleeps = visibleSleepSpans(in: domain)
         let visibleValues = segments.flatMap { $0.map(\.value) }
         let yLower = isTemperature ? min(0, floor((visibleValues.min() ?? 0) / 5) * 5) : 0
         let yUpper = ceil(max(2, visibleValues.max() ?? 2) * 1.18 / 2) * 2
+        let yTop = max(yLower + 2, yUpper)
 
         return Chart {
+            // 已知休眠区间底色带：与电池页休眠紫保持同一色相，直观区分“休眠断口”与“未记录空白”。
+            ForEach(visibleSleeps) { span in
+                RectangleMark(
+                    xStart: .value("休眠开始", span.start),
+                    xEnd: .value("休眠结束", span.end),
+                    yStart: .value("基线", yLower),
+                    yEnd: .value("顶部", yTop)
+                )
+                .foregroundStyle(Color.bbPurple.opacity(scheme == .dark ? 0.14 : 0.08))
+            }
+
             // 每个连续段一个独立 ForEach：Charts 会把同组 LineMark/AreaMark 连成一体，
             // 段与段之间自然留缺口，绝不跨缺口插值。
             ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
@@ -83,23 +108,36 @@ struct TrendChartPlot: View, @MainActor Equatable {
                 }
             }
 
-            if let selectedTime, let closest = closestPoint(to: selectedTime, in: domain) {
-                RuleMark(x: .value("选中", closest.time))
-                    .foregroundStyle(tintColor.opacity(0.45))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
-                PointMark(x: .value("时间", closest.time), y: .value("值", closest.value))
-                    .foregroundStyle(tintColor.opacity(0.22))
-                    .symbolSize(160)
-                PointMark(x: .value("时间", closest.time), y: .value("值", closest.value))
-                    .foregroundStyle(tintColor)
-                    .symbolSize(52)
-                    .annotation(
-                        position: .top,
-                        alignment: .center,
-                        overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
-                    ) {
-                        tooltip(closest)
-                    }
+            if let selectedTime {
+                if let sleepSpan = visibleSleeps.first(where: { selectedTime >= $0.start && selectedTime <= $0.end }) {
+                    RuleMark(x: .value("选中", selectedTime))
+                        .foregroundStyle(Color.bbPurple.opacity(0.55))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
+                        .annotation(
+                            position: .top,
+                            alignment: .center,
+                            overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                        ) {
+                            sleepTooltip(sleepSpan)
+                        }
+                } else if let closest = closestPoint(to: selectedTime, in: domain) {
+                    RuleMark(x: .value("选中", closest.time))
+                        .foregroundStyle(tintColor.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
+                    PointMark(x: .value("时间", closest.time), y: .value("值", closest.value))
+                        .foregroundStyle(tintColor.opacity(0.22))
+                        .symbolSize(160)
+                    PointMark(x: .value("时间", closest.time), y: .value("值", closest.value))
+                        .foregroundStyle(tintColor)
+                        .symbolSize(52)
+                        .annotation(
+                            position: .top,
+                            alignment: .center,
+                            overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                        ) {
+                            tooltip(closest)
+                        }
+                }
             }
         }
         .chartXSelection(value: $selectedTime)
@@ -134,7 +172,7 @@ struct TrendChartPlot: View, @MainActor Equatable {
                     .foregroundStyle(.quinary)
             }
         }
-        .chartYScale(domain: yLower...max(yLower + 2, yUpper))
+        .chartYScale(domain: yLower...yTop)
         .chartPlotStyle { $0.clipped() }
         .frame(height: 184)
         .chartSurface()
@@ -148,6 +186,29 @@ struct TrendChartPlot: View, @MainActor Equatable {
         points.lazy.filter { domain.contains($0.time) }.min {
             abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date))
         }
+    }
+
+    private func sleepTooltip(_ span: ChartSleepSpan) -> some View {
+        VStack(spacing: 2.5) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Color.bbPurple)
+                    .frame(width: 5, height: 5)
+                Text("系统休眠")
+                    .font(BBType.micro)
+                    .foregroundStyle(.secondary)
+            }
+            Text("\(span.start, format: .dateTime.hour().minute())–\(span.end, format: .dateTime.hour().minute())")
+                .font(.system(size: 11.5, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(Color.bbInk)
+            Text("休眠 \(UsageTimeFormat.duration(span.duration))")
+                .font(BBType.micro.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .fixedSize()
+        .productSurface(.card, tint: .bbPurple, cornerRadius: 10)
     }
 
     private func tooltip(_ point: TrendPoint) -> some View {
@@ -181,7 +242,7 @@ struct TrendChartPlot: View, @MainActor Equatable {
     /// 选中的范围始终对应真实墙上时间，而不是被现有少量样本自动撑满。
     private var xDomain: ClosedRange<Date> {
         let now = Date()
-        let end = max(now, points.last?.time ?? now)
+        let end = max(now, points.last?.time ?? now, sleepSpans.last?.end ?? now)
         return timeRange.domain(endingAt: end)
     }
 }

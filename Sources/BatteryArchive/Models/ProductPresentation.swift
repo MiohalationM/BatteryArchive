@@ -2,15 +2,21 @@ import Foundation
 import Observation
 
 enum ProductSection: Int, CaseIterable, Identifiable {
-    case overview, energy, battery, settings
+    case overview, energy, battery, settings, about
     var id: Int { rawValue }
 }
 
-enum ProductDestination { case overview, energy, battery, health, settings }
+enum ProductDestination { case overview, energy, battery, health, settings, about }
+
+enum SettingsFocusTarget: Hashable {
+    case advancedSampling
+}
 
 @Observable final class ProductNavigation {
     var section: ProductSection = .overview
     var batteryHealth = false
+    var settingsFocusTarget: SettingsFocusTarget?
+    var settingsFocusNonce: UInt64 = 0
 
     func go(_ destination: ProductDestination) {
         switch destination {
@@ -19,7 +25,14 @@ enum ProductDestination { case overview, energy, battery, health, settings }
         case .battery: batteryHealth = false; section = .battery
         case .health: batteryHealth = true; section = .battery
         case .settings: section = .settings
+        case .about: section = .about
         }
+    }
+
+    func openAdvancedSamplingSettings() {
+        settingsFocusTarget = .advancedSampling
+        settingsFocusNonce &+= 1
+        section = .settings
     }
 }
 

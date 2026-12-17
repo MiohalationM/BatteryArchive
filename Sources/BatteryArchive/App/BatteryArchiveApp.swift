@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import QuartzCore
 import Darwin
 import TelemetryCore
 
@@ -10,6 +9,7 @@ enum BatteryArchiveApp {
     private static var retainedDelegate: AppDelegate?
 
     static func main() {
+        AppBrand.migrateLegacyPreferencesIfNeeded()
         let app = NSApplication.shared
         let delegate = AppDelegate()
         retainedDelegate = delegate
@@ -19,31 +19,33 @@ enum BatteryArchiveApp {
     }
 }
 
-/// AppDelegate — 状态栏（左键 Popover / 右键菜单）、开机自启与按需窗口生命周期管理。
+/// AppDelegate — 状态栏（左键瞬开悬浮面板 / 右键菜单）、开机自启与按需窗口生命周期管理。
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("BatteryArchiveMainWindow")
+    /// 所有可见界面关闭后保留暖缓存的时长；到期后彻底释放 SwiftUI 视图树与明细缓存并归还堆内存。
+    private static let deepIdleTeardownDelay: Duration = .seconds(90)
 
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
-    private var aboutWindow: NSWindow?
-    private var aboutWindowObserver: NSObjectProtocol?
+    private let statusPanel = StatusBarPanelController()
+    private let popoverUIState = PopoverUIState()
     private var observer: NSObjectProtocol?
     private var sleepControlObserver: NSObjectProtocol?
     private var loginItemActivationObserver: NSObjectProtocol?
     private var usageObserver: NSObjectProtocol?
     private var timeZoneObserver: NSObjectProtocol?
+    private var clockDidChangeObserver: NSObjectProtocol?
     private var mainWindowObservers: [NSObjectProtocol] = []
     private var mainWindow: NSWindow?
     private var reclaimMemoryTask: Task<Void, Never>?
-    // refreshTitle 门控：文字、低电量态与休眠控制激活态都没变时跳过（title/length 赋值会触发菜单栏重排）
-    private var lastTitleText: String?
-    private var lastTitleLowBattery = false
-    private var lastTitleIndicator: SleepControlController.MenuBarIndicator = .none
-    private var isPopoverOpen = false
-    private var lastPopoverHeight: CGFloat = 0
-    private var popoverChromeHeight: CGFloat = 0
-    private var popoverResizeGeneration: UInt64 = 0
+    // refreshTitle 门控：渲染状态未变时直接跳过，杜绝冗余绘制与菜单栏重排
+    private var lastRenderState: MenuBarRenderState?
+    private var hasDeferredTitleUpdate = false
+    private var isOpeningMainWindowFromPopover = false
+
+    private var isMainWindowVisible: Bool {
+        mainWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
+    }
 
     let sampler = PowerSampler()
     let sleepControl: SleepControlController
@@ -51,6 +53,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let navigation = ProductNavigation()
     /// 开机自启动共享状态：右键菜单与设置页 Toggle 共用，禁止两套逻辑漂移
     let loginItem = LoginItemState()
+    /// 状态栏样式偏好：设置页与菜单栏共享，修改后即时重绘
+    let menuBarAppearance = MenuBarAppearancePreferences()
+    /// 软件更新检查器（默认不主动联网，仅在用户手动触发或开启自动检查时访问 GitHub Releases）
+    let updateChecker = UpdateChecker()
 
     override init() {
         let sampler = self.sampler
@@ -98,6 +104,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .environment(loginItem)
             .environment(usageReport)
             .environment(navigation)
+            .environment(menuBarAppearance)
+            .environment(updateChecker)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -117,7 +125,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.sampler.isForegroundReadingActive else { return }
-                self.refreshUsageReport()
+                if self.isMainWindowVisible {
+                    self.refreshUsageReport()
+                } else {
+                    self.usageReport.refreshTodayTotalOnly(live: self.sampler.liveUsageBuckets())
+                }
             }
         }
         timeZoneObserver = NotificationCenter.default.addObserver(
@@ -127,11 +139,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard let self else { return }
                 self.usageReport.syncSystemTimeZoneIfFollowing()
                 if self.sampler.isForegroundReadingActive {
-                    self.refreshUsageReport()
+                    if self.isMainWindowVisible {
+                        self.refreshUsageReport()
+                    } else {
+                        self.usageReport.refreshTodayTotalOnly(live: self.sampler.liveUsageBuckets())
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    await self?.sleepControl.handleWallClockOrTimeZoneDidChange()
                 }
             }
         }
-        loginItem.refresh()
+        clockDidChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                _ = Task { @MainActor [weak self] in
+                    await self?.sleepControl.handleWallClockOrTimeZoneDidChange()
+                }
+            }
+        }
+        loginItem.refreshAsync()
 
         // 通知设置初始化：只查询授权状态、绝不请求权限（策略见 NotificationManager）
         NotificationManager.shared.attachSystemPresentationDelegate()
@@ -139,30 +168,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             await NotificationManager.shared.start()
         }
 
-        // 应用重新激活后刷新系统设置中的真实状态。通知路径只查询授权，绝不请求权限。
+        // 应用重新激活后异步刷新系统设置中的真实状态。通知路径只查询授权，绝不请求权限。
         loginItemActivationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.loginItem.refresh()
+                self?.loginItem.refreshAsync()
                 Task { @MainActor in
                     await NotificationManager.shared.refreshAuthorization()
                 }
             }
         }
 
-        // 初始用 variableLength，后续在 refreshTitle 中改为固定值
+        // 使用原生 variableLength + 静态模板图像，享有系统控制中心同款点击圆角底囊与壁纸混合
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.statusItem = statusItem
 
         if let button = statusItem.button {
-            button.title = "—"
-            button.image = nil
-            button.font = NSFont.menuBarFont(ofSize: 0)
+            button.title = ""
+            button.attributedTitle = NSAttributedString()
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
+            button.setAccessibilityLabel(AppBrand.displayName)
             button.target = self
             button.action = #selector(statusItemClicked(_:))
-            // 左键弹 Popover，右键弹菜单（在 statusItemClicked 中按事件类型分流）
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            // MouseDown 立即响应：左键瞬开悬浮面板，右键瞬弹菜单（对齐原生控制中心手感）
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        }
+
+        menuBarAppearance.onStyleChanged = { [weak self] in
+            self?.refreshTitle(force: true)
+        }
+        sampler.onMenuBarPowerTick = { [weak self] in
+            guard let self, self.menuBarAppearance.style == .percentageAndPower else { return }
+            self.refreshTitle()
         }
 
         // 监听 sampler 与休眠控制状态变化，更新状态栏指示
@@ -188,17 +227,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             await self?.sleepControl.checkPreviousSessionRecoveryOnLaunch()
         }
 
-        // 仅保留轻量 NSPopover 外壳，按需打开时才挂载 SwiftUI 视图树，关闭后立即销毁释放内存
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentSize = NSSize(width: 312, height: 310)
-        self.popover = popover
+        // 状态栏无动画悬浮面板回调：首次打开挂载 SwiftUI 视图树，短时关闭暖复用，90 秒无可见界面后彻底卸载释放内存
+        statusPanel.onWillShow = { [weak self] in
+            self?.handleStatusPanelWillShow()
+        }
+        statusPanel.onDidClose = { [weak self] in
+            self?.handleStatusPanelDidClose()
+        }
+        if let button = statusItem.button {
+            statusPanel.attachTrigger(
+                button: button,
+                onOptionClick: { [weak self] in
+                    guard let self else { return }
+                    if self.statusPanel.isShown {
+                        self.openMainWindowFromPopover()
+                    } else {
+                        self.presentMainWindow()
+                    }
+                },
+                makeContent: { [weak self] in
+                    guard let self else {
+                        return PopoverTopPinnedHost(content: AnyView(EmptyView()), onHeightChange: { _ in })
+                    }
+                    return self.makeStatusPanelRootView()
+                }
+            )
+        }
 
         // 启动时 sampler.start() 已同步完成首次读数，立即刷新状态栏；1 秒后保底再同步一次。
         refreshTitle()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.refreshTitle()
+        }
+
+        // 若用户已手动开启「自动检查更新」，启动 5 秒后静默检查一次（默认关闭，零网络开销）。
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            await self?.updateChecker.checkAutomaticallyIfNeeded()
         }
     }
 
@@ -213,6 +278,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             keyEquivalent: ""
         )
         aboutItem.target = self
+        let updateItem = appMenu.addItem(
+            withTitle: "检查更新…",
+            action: #selector(checkForUpdatesFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        updateItem.target = self
         appMenu.addItem(.separator())
         let settingsItem = appMenu.addItem(
             withTitle: "设置…",
@@ -285,19 +356,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         reclaimMemoryTask = nil
     }
 
-    private func releaseIdleUICachesAndReclaimMemory() {
-        guard !sampler.isForegroundReadingActive else { return }
-        usageReport.releaseDetailedCache()
+    /// 分级空闲内存回收：全部界面关闭后保留 90 秒暖缓存（重开 <20ms），
+    /// 90 秒内无任何可见界面则彻底卸载 Popover/主窗口视图树与明细缓存，并触发 malloc 堆归还。
+    private func scheduleDeepIdleTeardownIfIdle() {
+        guard !sampler.isForegroundReadingActive, !isOpeningMainWindowFromPopover else { return }
         cancelPendingMemoryReclaim()
         reclaimMemoryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard let self, !Task.isCancelled, !self.sampler.isForegroundReadingActive else { return }
+            try? await Task.sleep(for: Self.deepIdleTeardownDelay)
+            guard let self,
+                  !Task.isCancelled,
+                  !self.sampler.isForegroundReadingActive,
+                  !self.isOpeningMainWindowFromPopover
+            else { return }
             self.reclaimMemoryTask = nil
-            _ = malloc_zone_pressure_relief(nil, 0)
+            self.performDeepIdleTeardown()
         }
     }
 
-    // MARK: - 状态栏点击分流（左键 Popover / 右键菜单）
+    private func performDeepIdleTeardown() {
+        if !statusPanel.isShown {
+            statusPanel.releaseContentViewController()
+        }
+        if let window = mainWindow, !window.isVisible, !window.isMiniaturized {
+            clearMainWindowObservers()
+            window.delegate = nil
+            window.contentViewController = nil
+            mainWindow = nil
+        }
+        usageReport.releaseDetailedCache()
+        _ = malloc_zone_pressure_relief(nil, 0)
+    }
+
+    // MARK: - 状态栏点击分流（左键瞬开浮窗 / 右键菜单）
 
     @objc func statusItemClicked(_ sender: Any?) {
         guard let event = NSApp.currentEvent else {
@@ -307,15 +397,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         switch event.type {
         case .rightMouseUp, .rightMouseDown:
             guard let item = statusItem else { return }
-            // 临时挂载菜单让系统显示它，显示完移除，恢复左键 Popover 行为
+            if statusPanel.isShown {
+                statusPanel.close()
+            }
+            // 临时挂载菜单让系统显示它，显示完移除，恢复左键浮窗行为
             item.menu = buildStatusMenu()
             item.button?.performClick(nil)
             item.menu = nil
         default:
-            // Option+左键直达主窗口，普通左键切换轻量 Popover
+            // Option+左键直达主窗口，普通左键切换轻量悬浮面板
             if event.modifierFlags.contains(.option) {
-                popover?.performClose(nil)
-                presentMainWindow()
+                if statusPanel.isShown {
+                    openMainWindowFromPopover()
+                } else {
+                    presentMainWindow()
+                }
             } else {
                 togglePopover(sender)
             }
@@ -323,24 +419,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func buildStatusMenu() -> NSMenu {
-        self.loginItem.refresh()
+        self.loginItem.refreshAsync()
         let menu = NSMenu()
 
-        // 主窗口由 AppDelegate 按需创建，关闭时彻底释放视图树
         let openItem = menu.addItem(withTitle: "打开主窗口", action: #selector(openMainWindowFromMenu(_:)), keyEquivalent: "")
         openItem.target = self
 
         menu.addItem(.separator())
 
         if let session = sleepControl.activeSession {
+            let timeDetail = session.detailedTimeLabel(at: sleepControl.currentUptime, nowDate: sleepControl.currentDate)
             let statusRow = menu.addItem(
-                withTitle: "休眠控制：\(session.statusLabel(at: sleepControl.currentUptime))",
+                withTitle: "\(session.compactModeLabel) · \(session.screenBehaviorLabel) · \(timeDetail)",
                 action: nil,
                 keyEquivalent: ""
             )
             statusRow.isEnabled = false
+            if session.isTimed {
+                let extend15 = menu.addItem(
+                    withTitle: "延长 15 分钟",
+                    action: #selector(extendSleepControl15MinutesFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                extend15.target = self
+                extend15.isEnabled = sleepControl.canExtendRunningSession
+
+                let extend30 = menu.addItem(
+                    withTitle: "延长 30 分钟",
+                    action: #selector(extendSleepControl30MinutesFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                extend30.target = self
+                extend30.isEnabled = sleepControl.canExtendRunningSession
+            }
             let stopItem = menu.addItem(
-                withTitle: "停止休眠控制",
+                withTitle: "停止保持唤醒",
                 action: #selector(stopSleepControlFromMenu(_:)),
                 keyEquivalent: ""
             )
@@ -349,11 +462,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let quickMode = sleepControl.preferences.defaultQuickMode
             let quickDuration = sleepControl.preferences.defaultDuration
             let quickItem = menu.addItem(
-                withTitle: "快速开启：\(quickMode.shortLabel)（\(quickDuration.shortLabel)）",
+                withTitle: "开启\(quickMode.shortLabel) · \(quickDuration.shortLabel)",
                 action: #selector(quickStartSleepControlFromMenu(_:)),
                 keyEquivalent: ""
             )
             quickItem.target = self
+
+            let timedItem = menu.addItem(withTitle: "定时开启", action: nil, keyEquivalent: "")
+            let timedSubmenu = NSMenu(title: "定时开启")
+            for duration in [WakeDuration.fifteenMinutes, .halfHour, .oneHour, .twoHours, .fourHours, .eightHours] {
+                let option = timedSubmenu.addItem(
+                    withTitle: duration.label,
+                    action: #selector(startTimedSleepControlFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                option.target = self
+                option.tag = duration.rawValue
+            }
+            timedItem.submenu = timedSubmenu
         }
 
         menu.addItem(.separator())
@@ -374,6 +500,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let settingsItem = menu.addItem(withTitle: "系统电池设置…", action: #selector(openBatterySettingsFromMenu(_:)), keyEquivalent: "")
         settingsItem.target = self
+
+        let updateTitle: String = if let release = updateChecker.availableRelease, updateChecker.hasUnacknowledgedUpdate {
+            "发现新版本 \(release.tagName)…"
+        } else {
+            "检查更新…"
+        }
+        let checkUpdateItem = menu.addItem(
+            withTitle: updateTitle,
+            action: #selector(checkForUpdatesFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        checkUpdateItem.target = self
 
         let aboutItem = menu.addItem(withTitle: "关于 \(AppBrand.displayName)", action: #selector(showAbout(_:)), keyEquivalent: "")
         aboutItem.target = self
@@ -402,7 +540,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// 状态栏菜单与 Popover 共用：已显示则前置，最小化则还原，否则按需创建原生主窗口。
+    @objc private func startTimedSleepControlFromMenu(_ sender: NSMenuItem) {
+        guard let duration = WakeDuration(rawValue: sender.tag) else { return }
+        let config = sleepControl.preferences.makeQuickSessionConfig(duration: duration)
+        Task { @MainActor [weak self] in
+            await self?.sleepControl.start(config)
+        }
+    }
+
+    @objc private func extendSleepControl15MinutesFromMenu(_ sender: Any?) {
+        Task { @MainActor [weak self] in
+            await self?.sleepControl.extendRunningSession(by: 900)
+        }
+    }
+
+    @objc private func extendSleepControl30MinutesFromMenu(_ sender: Any?) {
+        Task { @MainActor [weak self] in
+            await self?.sleepControl.extendRunningSession(by: 1800)
+        }
+    }
+
+    /// 状态栏菜单与 Popover 共用：已显示则前置，最小化则还原，暖隐藏则瞬显，否则按需创建原生主窗口。
     private func presentMainWindow() {
         cancelPendingMemoryReclaim()
         let hasVisible = mainWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
@@ -420,8 +578,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             showMainWindow(mainWindow)
         case .createNativeWindow:
-            presentNativeMainWindow()
+            if let warmWindow = mainWindow {
+                showMainWindow(warmWindow)
+            } else {
+                presentNativeMainWindow()
+            }
         }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === mainWindow else { return true }
+        hideMainWindowForWarmReuse(sender)
+        return false
+    }
+
+    private func hideMainWindowForWarmReuse(_ window: NSWindow) {
+        sampler.setPowerPageVisible(false)
+        sampler.setReadingSurface(.mainWindow, visible: false)
+        sleepControl.setUISurfaceVisible(.mainWindow, visible: false)
+        window.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+        scheduleDeepIdleTeardownIfIdle()
     }
 
     private func clearMainWindowObservers() {
@@ -430,13 +607,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             center.removeObserver(token)
         }
         mainWindowObservers.removeAll(keepingCapacity: false)
-    }
-
-    private func clearAboutWindowObserver() {
-        if let token = aboutWindowObserver {
-            NotificationCenter.default.removeObserver(token)
-            aboutWindowObserver = nil
-        }
     }
 
     private func observeMainWindowLifecycle(_ window: NSWindow) {
@@ -451,12 +621,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.sampler.setPowerPageVisible(false)
                 self.sampler.setReadingSurface(.mainWindow, visible: false)
                 self.sleepControl.setUISurfaceVisible(.mainWindow, visible: false)
+                window?.delegate = nil
                 window?.contentViewController = nil
                 if self.mainWindow === window {
                     self.mainWindow = nil
                 }
                 NSApp.setActivationPolicy(.accessory)
-                self.releaseIdleUICachesAndReclaimMemory()
+                self.scheduleDeepIdleTeardownIfIdle()
             }
         })
         mainWindowObservers.append(center.addObserver(
@@ -467,7 +638,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.sampler.setPowerPageVisible(false)
                 self.sampler.setReadingSurface(.mainWindow, visible: false)
                 self.sleepControl.setUISurfaceVisible(.mainWindow, visible: false)
-                self.releaseIdleUICachesAndReclaimMemory()
+                self.scheduleDeepIdleTeardownIfIdle()
             }
         })
         mainWindowObservers.append(center.addObserver(
@@ -512,6 +683,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // ARC 强引用由 willCloseNotification 主动清零释放，必须设为 false 避免 AppKit 重复 release 崩溃；
         // 清空 contentViewController 与 self.mainWindow 后 NSWindow 会立即 deinit。
         window.isReleasedWhenClosed = false
+        window.delegate = self
         if !window.setFrameUsingName("BatteryArchiveMainWindow") {
             window.center()
         }
@@ -522,13 +694,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         showMainWindow(window)
     }
 
-    /// Popover 跳转入口：先收起弹窗再呈现主窗口（同一权威路径）
+    /// 浮窗跳转入口：零延迟瞬时切入主窗口（用交接守卫避免中途掉出前台或触发空闲回收）。
     func openMainWindowFromPopover() {
         cancelPendingMemoryReclaim()
-        popover?.performClose(nil)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            self?.presentMainWindow()
+        isOpeningMainWindowFromPopover = true
+        defer { isOpeningMainWindowFromPopover = false }
+        if statusPanel.isShown {
+            statusPanel.close()
+        }
+        presentMainWindow()
+        // statusPanel.close() 同步触发的 handleStatusPanelDidClose 因交接守卫跳过了撤销 .statusPopover；
+        // 此刻 .mainWindow 已登记可见，补清 .statusPopover 防止表面集合泄漏。
+        if !statusPanel.isShown {
+            sampler.setReadingSurface(.statusPopover, visible: false)
+            sleepControl.setUISurfaceVisible(.statusPopover, visible: false)
         }
     }
 
@@ -537,37 +716,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func showAbout(_ sender: Any?) {
-        cancelPendingMemoryReclaim()
-        NSApp.activate(ignoringOtherApps: true)
-        if aboutWindow == nil {
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: 240),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "关于 \(AppBrand.displayName)"
-            // 同主窗口：由 ARC 强引用配合 willCloseNotification 清零实现安全释放
-            window.isReleasedWhenClosed = false
-            window.contentViewController = NSHostingController(rootView: AboutPanelView())
-            window.center()
-            aboutWindow = window
-            clearAboutWindowObserver()
-            aboutWindowObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.clearAboutWindowObserver()
-                    window?.contentViewController = nil
-                    if self.aboutWindow === window {
-                        self.aboutWindow = nil
-                    }
-                    self.releaseIdleUICachesAndReclaimMemory()
-                }
-            }
+        navigation.go(.about)
+        if statusPanel.isShown {
+            openMainWindowFromPopover()
+        } else {
+            presentMainWindow()
         }
-        aboutWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func checkForUpdatesFromMenu(_ sender: Any?) {
+        showAbout(sender)
+        Task { @MainActor [weak self] in
+            await self?.updateChecker.checkForUpdates(userInitiated: true)
+        }
     }
 
     // MARK: - 开机自启动（与设置页共用 LoginItemState）
@@ -583,212 +744,132 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    // MARK: - Popover
+    // MARK: - 状态栏悬浮面板
+
+    private func makeStatusPanelRootView() -> PopoverTopPinnedHost<AnyView> {
+        let popoverView = StatusPopover(
+            sampler: sampler,
+            sleepControl: sleepControl,
+            uiState: popoverUIState,
+            requestOpenMainWindow: { [weak self] destination in
+                self?.navigation.go(destination)
+                self?.openMainWindowFromPopover()
+            }
+        )
+        .environment(usageReport)
+        return PopoverTopPinnedHost(content: AnyView(popoverView)) { [weak self] newHeight in
+            self?.statusPanel.updateHeight(newHeight)
+        }
+    }
 
     @objc func togglePopover(_ sender: Any?) {
-        guard let popover = popover, let button = statusItem?.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            cancelPendingMemoryReclaim()
-            sleepControl.setUISurfaceVisible(.statusPopover, visible: true)
-            // 同步刷新一次外接屏/机盖快照，确保弹窗初高与首帧抽屉布局在打开瞬间就准确，杜绝异步 refresh 触发二次跳高。
-            sleepControl.refreshEnvironment()
-            let popoverView = StatusPopover(
-                sampler: sampler,
-                sleepControl: sleepControl,
-                requestOpenMainWindow: { [weak self] destination in
-                    self?.navigation.go(destination)
-                    self?.openMainWindowFromPopover()
-                }
-            )
-            .environment(usageReport)
-
-            // 复用单一顶对齐宿主 NSHostingController：先取自然初高再关闭自动 sizingOptions，
-            // 既避免打开 Popover 时构建双份 SwiftUI 视图树，又确保展开/收起时顶栏零垂直位移。
-            let hostedRoot = PopoverTopPinnedHost(content: popoverView) { [weak self] newHeight in
-                self?.updatePopoverHeight(newHeight)
-            }
-            let popoverController = NSHostingController(rootView: hostedRoot)
-            let initialHeight = max(310, ceil(popoverController.view.fittingSize.height))
-            lastPopoverHeight = initialHeight
-            popoverResizeGeneration &+= 1
-
-            popoverController.sizingOptions = []
-            popover.animates = true
-            popover.contentViewController = popoverController
-            popover.contentSize = NSSize(width: 312, height: initialHeight)
-            isPopoverOpen = true
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            if let window = popover.contentViewController?.view.window {
-                popoverChromeHeight = max(0, window.frame.height - initialHeight)
-                window.makeKey()
-            }
+        guard let button = statusItem?.button else { return }
+        statusPanel.toggle(relativeTo: button) {
+            makeStatusPanelRootView()
         }
     }
 
-    private func updatePopoverHeight(_ newHeight: CGFloat) {
-        let clamped = max(240, ceil(newHeight))
-        // 2pt 死区过滤文本重排产生的 1pt 次像素微抖，避免中途打断正在进行的缩放动画。
-        guard abs(clamped - lastPopoverHeight) >= 2.0 else { return }
-        lastPopoverHeight = clamped
-        guard let popover else { return }
-        let target = NSSize(width: 312, height: clamped)
-        guard popover.isShown, let window = popover.contentViewController?.view.window else {
-            popover.contentSize = target
-            return
-        }
-
-        popoverResizeGeneration &+= 1
-        let resizeGen = popoverResizeGeneration
-
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let savedAnimates = popover.animates
-            popover.animates = false
-            popover.contentSize = target
-            popover.animates = savedAnimates
-            return
-        }
-
-        // 用绝对目标高度（clamped + popoverChromeHeight）配合固定顶边（topY = frame.maxY），
-        // 即使动画中途快速连续点击展开/收起也绝不累计误差；同时关闭 allowsImplicitAnimation 杜绝双动画抽动。
-        let topY = window.frame.maxY
-        var nextFrame = window.frame
-        nextFrame.size.height = clamped + popoverChromeHeight
-        nextFrame.origin.y = topY - nextFrame.size.height
-
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = PopoverMotion.drawerDuration
-            context.timingFunction = CAMediaTimingFunction(
-                controlPoints: PopoverMotion.timingPoints.0,
-                PopoverMotion.timingPoints.1,
-                PopoverMotion.timingPoints.2,
-                PopoverMotion.timingPoints.3
-            )
-            context.allowsImplicitAnimation = false
-            window.animator().setFrame(nextFrame, display: false)
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self,
-                      self.popoverResizeGeneration == resizeGen,
-                      let popover = self.popover,
-                      popover.isShown
-                else { return }
-                let savedAnimates = popover.animates
-                popover.animates = false
-                popover.contentSize = target
-                popover.animates = savedAnimates
-            }
-        })
-    }
-
-    func popoverWillShow(_ notification: Notification) {
+    private func handleStatusPanelWillShow() {
         cancelPendingMemoryReclaim()
-        isPopoverOpen = true
+        popoverUIState.resetCollapsed()
         sampler.setReadingSurface(.statusPopover, visible: true)
         sleepControl.setUISurfaceVisible(.statusPopover, visible: true)
-        refreshUsageReport()
-        Task { await sleepControl.refresh() }
+        // 同步刷新一次外接屏/机盖快照，确保浮窗初高与首帧抽屉布局在打开瞬间就准确，杜绝异步 refresh 触发二次跳高。
+        sleepControl.refreshEnvironment()
+        usageReport.refreshTodayTotalOnly(live: sampler.liveUsageBuckets())
+        Task { await sleepControl.refresh(refreshEnvironment: false) }
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        isPopoverOpen = false
-        popoverResizeGeneration &+= 1
-        sampler.setReadingSurface(.statusPopover, visible: false)
-        sleepControl.setUISurfaceVisible(.statusPopover, visible: false)
-        popover?.contentViewController = nil
-        refreshTitle(force: true)
-        releaseIdleUICachesAndReclaimMemory()
+    private func handleStatusPanelDidClose() {
+        popoverUIState.resetCollapsed()
+        if !isOpeningMainWindowFromPopover {
+            sampler.setReadingSurface(.statusPopover, visible: false)
+            sleepControl.setUISurfaceVisible(.statusPopover, visible: false)
+        }
+        if hasDeferredTitleUpdate || sleepControl.menuBarIndicator != lastRenderState?.indicator {
+            hasDeferredTitleUpdate = false
+            refreshTitle(force: true)
+        }
+        if !isOpeningMainWindowFromPopover {
+            scheduleDeepIdleTeardownIfIdle()
+        }
     }
 
-    /// 更新状态栏文字（跟随系统逻辑：纯百分比，不显示预估时间）
-    /// 低电量（≤20% 且未充电）时文字变红。
+    /// 更新状态栏图像（苹果控制中心级模板渲染，定位为系统电池图标旁的伴侣读数：仅百分比 / 百分比与功耗）。
     ///
-    /// 宽度控制：button.attributedTitle + 固定 statusItem.length（NSAttributedString 精确测宽 + ceil + 2pt）。
-    /// 不再用 NSTextField 子视图方案——macOS 27 上 NSTextField 嵌入 NSStatusBarButton
-    /// 会触发 AppKit 布局引擎持续重排，造成明显的空闲 CPU 占用。
+    /// 采用静态绘制 `NSImage` + `NSStatusItem.variableLength`：
+    /// - 12pt .medium 等宽数字 + CoreText 光学居中，对齐系统官方电池百分比；
+    /// - 百分比文字始终保持单色原生混合；
+    /// - 零 `NSTextField` 子视图布局重排，空闲 CPU 保持 0%。
     private func refreshTitle(force: Bool = false) {
         let level = BatteryLevelPresentation.percent(sampler.currentLevel)
-        let text = sampler.currentSourceKnown ? "\(level)%" : "—"
-        let lowBattery = sampler.currentSourceKnown && level <= 20 && !sampler.currentExternalConnected
         let desiredIndicator = sleepControl.menuBarIndicator
 
-        // Popover 打开期间禁止变更状态栏图标与 statusItem.length（右对齐状态栏宽度变化会把锚定中的
-        // NSPopover 横向推偏）；等 popoverDidClose 关闭后再一次性同步最新图标与精确宽度。
-        let effectiveIndicator = isPopoverOpen ? lastTitleIndicator : desiredIndicator
-
-        // 内容、低电量与休眠控制激活态均未变时跳过：title/length 赋值会触发菜单栏重排
-        guard force
-            || text != lastTitleText
-            || lowBattery != lastTitleLowBattery
-            || effectiveIndicator != lastTitleIndicator
-        else { return }
-        lastTitleText = text
-        lastTitleLowBattery = lowBattery
-        lastTitleIndicator = effectiveIndicator
-
         guard let button = statusItem?.button else { return }
-        let font = NSFont.menuBarFont(ofSize: 0)
-        // 低电量变红；labelColor 为动态色，自动跟随系统深浅模式
-        let color: NSColor = lowBattery ? .systemRed : .labelColor
 
-        let attributed = NSMutableAttributedString()
-        if let symbolAttachment = Self.menuBarIndicatorAttachment(for: effectiveIndicator, font: font) {
-            attributed.append(NSAttributedString(attachment: symbolAttachment))
-            attributed.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        // 动态 ETA Tooltip 与图标渲染门控解耦：
+        // 模式切换、延长定时或分钟跳变立即刷新 Tooltip 且零菜单栏重排。
+        let nextToolTip = Self.menuBarToolTip(
+            for: desiredIndicator,
+            session: sleepControl.activeSession,
+            uptime: sleepControl.currentUptime,
+            nowDate: sleepControl.currentDate
+        )
+        if button.toolTip != nextToolTip {
+            button.toolTip = nextToolTip
         }
-        attributed.append(NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color]))
 
-        button.attributedTitle = attributed
-        button.toolTip = Self.menuBarToolTip(for: desiredIndicator)
-        if !isPopoverOpen {
-            // 精确宽度：attributed size（含字体与前置图标）→ ceil 防小数裁切 + 2pt 余量防 % 边缘被裁
-            let width = ceil(attributed.size().width) + 2
-            statusItem?.length = width
+        let desiredState = MenuBarRenderState(
+            style: menuBarAppearance.style,
+            sourceKnown: sampler.currentSourceKnown,
+            levelPercent: level,
+            powerAvailable: sampler.currentPowerAvailable,
+            wattage: sampler.currentWattage,
+            indicator: desiredIndicator
+        )
+
+        guard force || desiredState != lastRenderState else { return }
+
+        // 浮窗打开期间禁止变更状态栏宽度（右对齐状态栏宽度变化会使锚定位置错位）；
+        // 宽度不变的更新可即时同步，宽度变化的更新延迟到浮窗关闭后一次性生效。
+        let isPanelOpen = statusPanel.isShown
+        if isPanelOpen, let previousState = lastRenderState {
+            let previousWidth = MenuBarIconRenderer.measureLayout(for: previousState).totalWidth
+            let nextWidth = MenuBarIconRenderer.measureLayout(for: desiredState).totalWidth
+            if abs(previousWidth - nextWidth) > 0.5 || desiredState.indicator != previousState.indicator {
+                hasDeferredTitleUpdate = true
+                return
+            }
+        }
+
+        lastRenderState = desiredState
+        let image = MenuBarIconRenderer.renderImage(for: desiredState)
+        button.image = image
+        button.setAccessibilityValue(desiredState.percentageText)
+        if !isPanelOpen {
+            hasDeferredTitleUpdate = false
         }
     }
 
-    private static func menuBarIndicatorAttachment(
-        for indicator: SleepControlController.MenuBarIndicator,
-        font: NSFont
-    ) -> NSTextAttachment? {
-        let symbolName: String
-        let tintColor: NSColor?
-        switch indicator {
-        case .none:
-            return nil
-        case .keepAwake:
-            symbolName = "cup.and.saucer.fill"
-            tintColor = nil
-        case .closedLid:
-            symbolName = "laptopcomputer"
-            tintColor = .systemOrange
-        }
-
-        let baseConfig = NSImage.SymbolConfiguration(pointSize: max(11, font.pointSize - 1.5), weight: .semibold)
-        let config: NSImage.SymbolConfiguration = if let tintColor {
-            baseConfig.applying(NSImage.SymbolConfiguration(paletteColors: [tintColor]))
-        } else {
-            baseConfig
-        }
-        guard let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: menuBarToolTip(for: indicator))?
-            .withSymbolConfiguration(config) else {
-            return nil
-        }
-        image.isTemplate = (tintColor == nil)
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        let yOffset = (font.capHeight - image.size.height) / 2.0
-        attachment.bounds = CGRect(x: 0, y: yOffset, width: image.size.width, height: image.size.height)
-        return attachment
-    }
-
-    private static func menuBarToolTip(for indicator: SleepControlController.MenuBarIndicator) -> String? {
+    private static func menuBarIndicatorDescription(for indicator: SleepControlController.MenuBarIndicator) -> String? {
         switch indicator {
         case .none: return nil
         case .keepAwake: return "\(AppBrand.displayName) · 保持唤醒进行中"
-        case .closedLid: return "\(AppBrand.displayName) · 合盖继续运行中（请留意散热）"
+        case .closedLid: return "\(AppBrand.displayName) · 合盖不休眠运行中"
         }
+    }
+
+    private static func menuBarToolTip(
+        for indicator: SleepControlController.MenuBarIndicator,
+        session: SleepControlController.Session?,
+        uptime: TimeInterval,
+        nowDate: Date
+    ) -> String? {
+        if let session {
+            let timeDetail = session.detailedTimeLabel(at: uptime, nowDate: nowDate)
+            return "\(AppBrand.displayName) · \(session.activeModeTitle) · \(session.screenBehaviorLabel) · \(timeDetail)"
+        }
+        return menuBarIndicatorDescription(for: indicator)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -818,25 +899,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if let o = usageObserver { NotificationCenter.default.removeObserver(o) }
         if let o = timeZoneObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = clockDidChangeObserver { NotificationCenter.default.removeObserver(o) }
         clearMainWindowObservers()
-        clearAboutWindowObserver()
-    }
-}
-
-/// 将 Popover 内容严格锚定在窗口顶部（`alignment: .top`），避免 `NSPopover` 高度变化时
-/// AppKit 底部原点坐标变化导致顶栏与展开箭头垂直飞动。
-struct PopoverTopPinnedHost<Content: View>: View {
-    let content: Content
-    let onHeightChange: @MainActor (CGFloat) -> Void
-
-    var body: some View {
-        content
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minWidth: 312, maxWidth: 312, maxHeight: .infinity, alignment: .top)
-            .clipped()
-            .onPreferenceChange(PopoverContentHeightKey.self) { height in
-                guard height > 100 else { return }
-                onHeightChange(height)
-            }
+        statusPanel.invalidate()
+        mainWindow?.delegate = nil
+        mainWindow?.contentViewController = nil
+        mainWindow = nil
     }
 }

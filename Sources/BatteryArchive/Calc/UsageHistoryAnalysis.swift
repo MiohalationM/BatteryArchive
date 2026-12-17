@@ -55,6 +55,42 @@ struct UsagePlotPoint: Equatable, Sendable, Identifiable {
     var id: String { "\(segment):\(date.timeIntervalSince1970)" }
 }
 
+/// 单段休眠区间摘要（供电池页休眠区悬停与掉电展示）。
+/// `visibleStart...visibleEnd` 为裁剪到当天日界内的区间；`sleepStart...sleepEnd` 为跨午夜合并后的完整休眠区间。
+/// 仅在休眠起点前与终点后短时间内均存在真实电量读数时才提供前后电量，缺失时保持 `nil`，绝不估算。
+struct UsageSleepSummary: Equatable, Sendable, Identifiable {
+    let visibleStart: Date
+    let visibleEnd: Date
+    let sleepStart: Date
+    let sleepEnd: Date
+    let startLevel: Double?
+    let endLevel: Double?
+
+    var id: String { "\(visibleStart.timeIntervalSince1970)-\(visibleEnd.timeIntervalSince1970)" }
+    var visibleDuration: TimeInterval { max(0, visibleEnd.timeIntervalSince(visibleStart)) }
+    var fullDuration: TimeInterval { max(0, sleepEnd.timeIntervalSince(sleepStart)) }
+    var isCrossMidnight: Bool { sleepStart < visibleStart || sleepEnd > visibleEnd }
+    var startsBeforeDay: Bool { sleepStart < visibleStart }
+    var endsAfterDay: Bool { sleepEnd > visibleEnd }
+
+    var startPercent: Int? { startLevel.map(BatteryLevelPresentation.percent) }
+    var endPercent: Int? { endLevel.map(BatteryLevelPresentation.percent) }
+
+    /// 休眠期电量变化（百分点）：负值为掉电，0 为无掉电，正值为休眠期间插电充电。
+    var deltaPercent: Int? {
+        guard let start = startPercent, let end = endPercent else { return nil }
+        return end - start
+    }
+
+    /// 休眠净掉电速率（%/小时）：仅在完整休眠时长 ≥ 1 小时且真实掉电时给出，避免短休眠放大噪声。
+    var drainPercentPerHour: Double? {
+        guard let start = startLevel, let end = endLevel, fullDuration >= 3_600 else { return nil }
+        let drop = start - end
+        guard drop >= 0.5 else { return nil }
+        return drop / (fullDuration / 3_600)
+    }
+}
+
 struct UsageDayReview: Equatable, Sendable, Identifiable {
     var date: Date
     var end: Date
@@ -73,6 +109,7 @@ struct UsageDayReview: Equatable, Sendable, Identifiable {
     var hasDetailedRecords = true
     var levels: [UsagePlotPoint] = []
     var spans: [UsageSpan] = []
+    var sleepSummaries: [UsageSleepSummary] = []
     var sessions: [UsageSessionSummary] = []
     var detailsTruncated = false
     var id: Date { date }
@@ -83,6 +120,16 @@ struct UsageDayReview: Equatable, Sendable, Identifiable {
     var unrecordedSeconds: TimeInterval { max(0, unknownSeconds - readFailureSeconds - samplingGapSeconds) }
     var hasEvidence: Bool { knownSeconds > 0 }
     var powerCoverage: Double? { batterySeconds > 0 ? min(1, powerSeconds / batterySeconds) : nil }
+    /// 当天全部休眠段均具备前后电量且无休眠充电混入时，返回汇总休眠掉电百分点（0 表示无掉电）；否则返回 nil 避免误导。
+    var measuredSleepDropPercent: Int? {
+        guard !sleepSummaries.isEmpty else { return nil }
+        var totalDrop = 0
+        for summary in sleepSummaries {
+            guard let delta = summary.deltaPercent, delta <= 0 else { return nil }
+            totalDrop += -delta
+        }
+        return totalDrop
+    }
     var canRankSessions: Bool {
         let finished = sessions.filter { !$0.ongoing }
         return !finished.isEmpty && finished.allSatisfy {
@@ -136,6 +183,8 @@ enum UsageHistoryAnalysis {
             lastEnd = bucket.end
             return true
         }
+        let allSleepSpans = mergedSleepIntervals(from: unique)
+        let allLevels = uniqueLevels(unique.flatMap(\.levels))
         return dates.map { date in
             let start = calendar.startOfDay(for: date)
             let end = calendar.dateInterval(of: .day, for: start)?.end
@@ -159,9 +208,106 @@ enum UsageHistoryAnalysis {
             review.spans = mergedSpans(buckets.flatMap(\.spans))
             let levels = uniqueLevels(buckets.flatMap(\.levels))
             review.levels = plotPoints(levels)
+            review.sleepSummaries = sleepSummaries(
+                in: start..<end,
+                allSleepSpans: allSleepSpans,
+                allLevels: allLevels
+            )
             review.sessions = sessions(in: review.spans, levels: levels, buckets: buckets, now: now)
             return review
         }
+    }
+
+    /// 提取任意绝对时间区间内的已知休眠时段（供功耗页 1h/6h/24h 趋势图绘制休眠底色带与计算活跃覆盖率）。
+    /// 不按单一时区过滤，因为趋势图横轴为绝对时间戳；只来自成对观测的 `.sleep` 段，不臆测未记录缺口。
+    static func sleepSpans(
+        stored: [UsageBucket],
+        live: [UsageBucket],
+        in interval: DateInterval,
+        now: Date = Date()
+    ) -> [ChartSleepSpan] {
+        guard interval.duration > 0 else { return [] }
+        var byID: [String: UsageBucket] = [:]
+        for bucket in stored + live {
+            var validated = bucket
+            validated.isLive = false
+            guard validated.isValid, bucket.end <= now.addingTimeInterval(1) else { continue }
+            if let old = byID[bucket.id], old.end > bucket.end { continue }
+            byID[bucket.id] = bucket
+        }
+        let ordered = byID.values.sorted { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            if lhs.end != rhs.end { return lhs.end > rhs.end }
+            if lhs.isLive != rhs.isLive { return lhs.isLive }
+            return lhs.id < rhs.id
+        }
+        var lastEnd = Date.distantPast
+        let unique = ordered.filter { bucket in
+            guard bucket.start >= lastEnd else { return false }
+            lastEnd = bucket.end
+            return true
+        }
+        return mergedSleepIntervals(from: unique).compactMap { span in
+            let clippedStart = max(span.start, interval.start)
+            let clippedEnd = min(span.end, interval.end)
+            guard clippedEnd > clippedStart else { return nil }
+            return ChartSleepSpan(start: clippedStart, end: clippedEnd)
+        }
+    }
+
+    private static let sleepBoundaryLevelTolerance: TimeInterval = 300
+
+    private static func mergedSleepIntervals(from buckets: [UsageBucket]) -> [ChartSleepSpan] {
+        let raw = buckets
+            .flatMap(\.spans)
+            .filter { $0.activity == .sleep && $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+        var merged: [ChartSleepSpan] = []
+        for span in raw {
+            if let last = merged.last, span.start.timeIntervalSince(last.end) <= 1.0 {
+                merged[merged.count - 1] = ChartSleepSpan(start: last.start, end: max(last.end, span.end))
+            } else {
+                merged.append(ChartSleepSpan(start: span.start, end: span.end))
+            }
+        }
+        return merged
+    }
+
+    private static func sleepSummaries(
+        in dayRange: Range<Date>,
+        allSleepSpans: [ChartSleepSpan],
+        allLevels: [UsageLevelPoint]
+    ) -> [UsageSleepSummary] {
+        var result: [UsageSleepSummary] = []
+        for index in allSleepSpans.indices {
+            let span = allSleepSpans[index]
+            let visibleStart = max(span.start, dayRange.lowerBound)
+            let visibleEnd = min(span.end, dayRange.upperBound)
+            guard visibleEnd > visibleStart else { continue }
+
+            let previousSleepEnd = index > 0 ? allSleepSpans[index - 1].end : Date.distantPast
+            let nextSleepStart = (index + 1 < allSleepSpans.count) ? allSleepSpans[index + 1].start : Date.distantFuture
+
+            let preWindowStart = max(previousSleepEnd, span.start.addingTimeInterval(-sleepBoundaryLevelTolerance))
+            let startLevel = allLevels.last(where: {
+                $0.date >= preWindowStart && $0.date <= span.start
+            })?.level
+
+            let postWindowEnd = min(nextSleepStart, span.end.addingTimeInterval(sleepBoundaryLevelTolerance))
+            let endLevel = allLevels.first(where: {
+                $0.date >= span.end && $0.date <= postWindowEnd
+            })?.level
+
+            result.append(UsageSleepSummary(
+                visibleStart: visibleStart,
+                visibleEnd: visibleEnd,
+                sleepStart: span.start,
+                sleepEnd: span.end,
+                startLevel: startLevel,
+                endLevel: endLevel
+            ))
+        }
+        return result
     }
 
     private static func uniqueLevels(_ input: [UsageLevelPoint]) -> [UsageLevelPoint] {

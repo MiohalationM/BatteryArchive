@@ -83,8 +83,9 @@ enum ConfidenceBand: String, Equatable {
 /// - 融合：两路都有效时按各自 confidence 加权速率；速率相差 >2 倍时总置信度
 ///   打 0.6 折并扩大区间；总置信度 <0.4 不显示 App 估算。
 /// - 充电估算：仅 isCharging 且 externalConnected；最近 30 分钟 Theil–Sen 正斜率，
-///   跨度 ≥5 分钟且净增长 ≥1%；>80% 因涓流/优化充电降置信度；暂停/满电保持/
-///   上限无正增长不显示；异常速率直接拒绝，不再用 3–80%/h 夹值制造结果。
+///   跨度 ≥5 分钟且净增长 ≥1%，合法上限 120%/h（覆盖 70W–140W 快充）；历史斜率与功率证据
+///   统一使用 CC+CV 物理积分（80% 以下线性，80% 以上按恒压降功率对数积分，低倍率 ≤10%/h 自动退化为线性）；
+///   >80% 涓流/优化充电降置信度；暂停/满电保持/上限无正增长不显示；异常速率直接拒绝。
 enum RuntimeEstimator {
 
     /// 展示门槛：最终 confidence 低于该值的结果一律返回 nil，
@@ -92,6 +93,16 @@ enum RuntimeEstimator {
     static let minimumDisplayConfidence = 0.40
     /// 两路速率差异超过该倍数视为互相矛盾
     static let contradictionRatio = 2.0
+    /// 恒压（CV）阶段起点百分比（主流锂电/MacBook 约 80% 进入降功率阶段）。
+    static let cvKneePercent = 80.0
+    /// CV 阶段线性降功率斜率（80%→100% 从 1.0 线性降至 0.15，贴近苹果实测尾段涓流）。
+    static let cvTaperSlopePerPercent = 0.0425
+    /// CV 阶段相对恒流功率的最低比例下限（100% 末端约 15% 恒流功率）。
+    static let cvMinimumTaperFactor = 0.15
+    /// 物理 CV 涓流下限速率（%/h，约 0.10C）：低于该速率的慢充或重负载边充边用未触及电芯恒压限流，不额外折损。
+    static let cvFloorRatePercentPerHour = 10.0
+    /// 合法充电速率上限（%/h）：覆盖 MacBook 70W–140W 快充（~90–110%/h），同时拒绝 SMC 跳变异常值。
+    static let maximumValidChargeRatePercentPerHour = 120.0
 
     /// 单路/融合出口统一执行展示门槛：低于门槛视为数据不足。
     private static func gated(_ result: EstimationResult?) -> EstimationResult? {
@@ -329,8 +340,16 @@ enum RuntimeEstimator {
         // 充电是上升序列：direction -1 把成对斜率翻成正的充电速率
         let slopes = pairwiseSlopes(points: points, minimumPairInterval: 5 * 60, direction: -1)
         guard let median = median(of: slopes), median > 0 else { return nil }
-        // 异常速率直接拒绝，不做区间夹值
-        guard median <= 80 else { return nil }
+        // 异常速率直接拒绝，不做区间夹值；上限与功率路径统一为 120%/h，兼容 70W+ 快充。
+        guard median <= maximumValidChargeRatePercentPerHour else { return nil }
+
+        let observedLevel = Self.median(of: points.map(\.1)) ?? input.currentLevel
+        guard let hours = chargeHoursWithCCCV(
+            from: input.currentLevel,
+            to: goal,
+            observedRatePercentPerHour: median,
+            observedAtLevel: observedLevel
+        ), hours <= 72 else { return nil }
 
         let coverage = coveredFraction(points: points, span: span)
         // 覆盖率直接参与 min（与放电侧同规则）：首尾仅两点的「睡眠充电」场景
@@ -342,8 +361,8 @@ enum RuntimeEstimator {
         return gated(EstimationResult(
             confidence: clamp01(confidence),
             basis: .historicalSlope,
-            valueHours: (goal - input.currentLevel) / median,
-            ratePercentPerHour: median,
+            valueHours: hours,
+            ratePercentPerHour: (goal - input.currentLevel) / hours,
             evidenceDuration: span,
             coverage: coverage,
             goalPercent: goal,
@@ -418,32 +437,14 @@ enum RuntimeEstimator {
 
         guard chargeWatts.isFinite, chargeWatts > 1.0, chargeWatts < 250 else { return nil }
         let rawRate = chargeWatts * 100 / fullEnergyWh
-        guard rawRate.isFinite, (0.5...120).contains(rawRate) else { return nil }
+        guard rawRate.isFinite, (0.5...maximumValidChargeRatePercentPerHour).contains(rawRate) else { return nil }
 
-        let k = 0.0325
-        func taperFactor(_ soc: Double) -> Double {
-            soc <= 80 ? 1.0 : max(0.35, 1.0 - k * (soc - 80))
-        }
-
-        let start = input.currentLevel
-        let pCC = chargeWatts / taperFactor(start)
-        let ccHours: Double
-        if start < 80 {
-            let ccEnd = min(goal, 80)
-            ccHours = (fullEnergyWh * (ccEnd - start) / 100.0) / pCC
-        } else {
-            ccHours = 0
-        }
-        let cvHours: Double
-        if goal > 80 {
-            let cvStart = max(start, 80)
-            cvHours = (fullEnergyWh / (100.0 * pCC)) * (1.0 / k) * log(taperFactor(cvStart) / taperFactor(goal))
-        } else {
-            cvHours = 0
-        }
-
-        let hours = ccHours + cvHours
-        guard hours.isFinite, hours > 0, hours <= 72 else { return nil }
+        guard let hours = chargeHoursWithCCCV(
+            from: input.currentLevel,
+            to: goal,
+            observedRatePercentPerHour: rawRate,
+            observedAtLevel: input.currentLevel
+        ), hours <= 72 else { return nil }
 
         if input.fullChargeCapacityIsEstimated {
             confidence *= 0.90
@@ -462,6 +463,64 @@ enum RuntimeEstimator {
             goalPercent: goal,
             failureReason: input.currentLevel > 80 ? "涓流充电阶段" : nil
         ))
+    }
+
+    /// 统一 CC–CV 充电时长积分（小时）：
+    /// - 80% 以下按恒流（CC）线性积分；
+    /// - 80% 以上按锂电恒压（CV）降功率曲线精确对数积分，同时受物理涓流下限 `cvFloorRatePercentPerHour` 约束
+    ///   （当实测充电速率本身已 ≤10%/h 时退化为线性，符合低倍率充电不提前触发 CV 限流的物理特性）；
+    /// - `observedAtLevel` 为观测到 `observedRatePercentPerHour` 时的代表电量（实时功率取当前电量，历史斜率取窗口中位电量）。
+    static func chargeHoursWithCCCV(
+        from start: Double,
+        to goal: Double,
+        observedRatePercentPerHour observedRate: Double,
+        observedAtLevel: Double
+    ) -> Double? {
+        guard start.isFinite, goal.isFinite, observedRate.isFinite, observedAtLevel.isFinite,
+              goal > start, observedRate > 0 else { return nil }
+
+        if observedRate <= cvFloorRatePercentPerHour {
+            return (goal - start) / observedRate
+        }
+
+        let anchorLevel = min(max(0, observedAtLevel), start)
+        let anchorTaper = rawCVTaperFactor(at: anchorLevel)
+        let ccRate = observedRate / anchorTaper
+        guard ccRate.isFinite, ccRate > 0 else { return nil }
+
+        let floorRate = min(observedRate, cvFloorRatePercentPerHour)
+        let effectiveFloorFactor = max(cvMinimumTaperFactor, min(1.0, floorRate / ccRate))
+
+        var hours = 0.0
+        if start < cvKneePercent {
+            let ccEnd = min(goal, cvKneePercent)
+            hours += (ccEnd - start) / ccRate
+        }
+
+        if goal > cvKneePercent {
+            let cvStart = max(start, cvKneePercent)
+            let floorKnee = cvKneePercent + (1.0 - effectiveFloorFactor) / cvTaperSlopePerPercent
+            if cvStart < floorKnee {
+                let segEnd = min(goal, floorKnee)
+                let t0 = max(effectiveFloorFactor, 1.0 - cvTaperSlopePerPercent * (cvStart - cvKneePercent))
+                let t1 = max(effectiveFloorFactor, 1.0 - cvTaperSlopePerPercent * (segEnd - cvKneePercent))
+                if t0 > t1 {
+                    hours += (1.0 / (ccRate * cvTaperSlopePerPercent)) * log(t0 / t1)
+                }
+            }
+            if goal > floorKnee {
+                let segStart = max(cvStart, floorKnee)
+                hours += (goal - segStart) / (ccRate * effectiveFloorFactor)
+            }
+        }
+
+        return hours.isFinite && hours > 0 ? hours : nil
+    }
+
+    private static func rawCVTaperFactor(at soc: Double) -> Double {
+        soc <= cvKneePercent
+            ? 1.0
+            : max(cvMinimumTaperFactor, 1.0 - cvTaperSlopePerPercent * (soc - cvKneePercent))
     }
 
     /// IOPowerSources 系统充满剩余时间（独立证据，严格仅在目标为 100% 时启用，

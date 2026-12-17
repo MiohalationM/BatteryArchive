@@ -14,17 +14,17 @@ enum SleepControlMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .preventIdle: "防闲置休眠"
-        case .keepDisplayOn: "保持屏幕常亮"
-        case .keepAwakeClosedLid: "合盖继续运行"
+        case .preventIdle: "保持唤醒"
+        case .keepDisplayOn: "屏幕常亮"
+        case .keepAwakeClosedLid: "合盖不休眠"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .preventIdle: "防闲置"
+        case .preventIdle: "保持唤醒"
         case .keepDisplayOn: "屏幕常亮"
-        case .keepAwakeClosedLid: "合盖运行"
+        case .keepAwakeClosedLid: "合盖不休眠"
         }
     }
 
@@ -53,11 +53,11 @@ enum SleepControlMode: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .preventIdle:
-            "开盖防闲置休眠，屏幕可自动息屏；无外接屏合盖仍会休眠。"
+            "开盖防止休眠，屏幕可自动息屏"
         case .keepDisplayOn:
-            "开盖保持系统与屏幕常亮；无外接屏合盖仍会休眠。"
+            "开盖防止休眠，屏幕保持常亮"
         case .keepAwakeClosedLid:
-            "MacBook 专属；无论插电/离电、有无外接屏，合盖后系统继续运行不休眠（开盖期间同时防闲置休眠）。"
+            "插电或离电合盖均不休眠，屏幕按当前策略息屏或常亮"
         }
     }
 
@@ -87,6 +87,12 @@ enum QuickWakeMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String { sleepControlMode.title }
     var shortLabel: String { sleepControlMode.shortLabel }
+    var screenLabel: String {
+        switch self {
+        case .preventIdle: "允许息屏"
+        case .keepDisplayOn: "保持常亮"
+        }
+    }
     var symbolName: String { sleepControlMode.symbolName }
     var detail: String { sleepControlMode.detail }
 
@@ -99,33 +105,98 @@ enum QuickWakeMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 统一会话预设时长（0 表示持续开启）。
+/// 统一会话预设时长（0 表示持续开启；rawValue 为秒数，兼容既有 UserDefaults 键 `BatteryArchiveWakeDefaultDuration`）。
 enum WakeDuration: Int, CaseIterable, Identifiable, Sendable {
+    case indefinite = 0
+    case fifteenMinutes = 900
     case halfHour = 1800
     case oneHour = 3600
     case twoHours = 7200
     case fourHours = 14400
-    case indefinite = 0
+    case eightHours = 28800
+
+    /// Popover 3×2 网格中的 5 个固定快捷预设芯片（第 6 格为「自定义…」/ 当前自定义或到点目标）。
+    static let popoverPresets: [WakeDuration] = [.indefinite, .halfHour, .oneHour, .twoHours, .fourHours]
 
     var id: Self { self }
 
     var label: String {
         switch self {
+        case .indefinite: "持续开启"
+        case .fifteenMinutes: "15 分钟"
         case .halfHour: "30 分钟"
         case .oneHour: "1 小时"
         case .twoHours: "2 小时"
         case .fourHours: "4 小时"
-        case .indefinite: "持续开启"
+        case .eightHours: "8 小时"
         }
     }
 
     var shortLabel: String {
         switch self {
+        case .indefinite: "常开"
+        case .fifteenMinutes: "15分"
         case .halfHour: "30分"
         case .oneHour: "1小时"
         case .twoHours: "2小时"
         case .fourHours: "4小时"
-        case .indefinite: "常开"
+        case .eightHours: "8小时"
+        }
+    }
+}
+
+/// 休眠控制会话定时调度方案（双锚点时钟模型）：
+/// - `.indefinite`：持续开启，无到期时间；
+/// - `.duration(seconds:preset:)`：单调时钟（`systemUptime`）锚点，不受系统改时/NTP 校时影响；
+///   仅刚选中预设时 `preset` 非空，延长或自定义时长后 `preset` 为 `nil`；
+/// - `.until(targetDate:)`：墙钟（`Date`）目标时刻锚点，系统时钟或时区变更时自动重同步。
+enum WakeTimerSchedule: Equatable, Sendable {
+    case indefinite
+    case duration(seconds: Int, preset: WakeDuration?)
+    case until(targetDate: Date)
+
+    static func from(_ duration: WakeDuration) -> WakeTimerSchedule {
+        if duration == .indefinite {
+            return .indefinite
+        }
+        return .duration(seconds: duration.rawValue, preset: duration)
+    }
+
+    var isTimed: Bool {
+        switch self {
+        case .indefinite: false
+        case .duration, .until: true
+        }
+    }
+
+    var activePreset: WakeDuration? {
+        switch self {
+        case .indefinite:
+            return .indefinite
+        case .duration(_, let preset):
+            return preset
+        case .until:
+            return nil
+        }
+    }
+
+    var targetDate: Date? {
+        switch self {
+        case .until(let date): date
+        case .indefinite, .duration: nil
+        }
+    }
+
+    /// 是否为自定义时长、非 Popover 固定 5 预设时长（如 15 分 / 8 小时 / 延长后）或墙钟到点目标。
+    var isCustomOrClockTarget: Bool {
+        switch self {
+        case .indefinite:
+            return false
+        case .duration(_, let preset):
+            guard let preset else { return true }
+            return !WakeDuration.popoverPresets.contains(preset)
+        case .until:
+            return true
         }
     }
 }
@@ -196,9 +267,18 @@ final class SleepControlPreferences {
         didSet { defaults.set(defaultDuration.rawValue, forKey: Key.defaultDuration) }
     }
 
-    /// 合盖继续运行期间连着外接显示器时，是否在合盖瞬间自动息屏外接显示器（默认关闭：保持外接屏常亮）。
+    /// 合盖不休眠期间是否在合盖瞬间自动息屏（覆盖内置屏与外接显示器；默认随「允许息屏」开启）。
     var closedLidSleepExternalDisplay: Bool {
         didSet { defaults.set(closedLidSleepExternalDisplay, forKey: Key.closedLidSleepExternalDisplay) }
+    }
+
+    /// 统一的屏幕策略便捷读写：同步驱动开盖模式与合盖息屏/亮屏行为。
+    var keepDisplayOn: Bool {
+        get { defaultQuickMode == .keepDisplayOn }
+        set {
+            defaultQuickMode = newValue ? .keepDisplayOn : .preventIdle
+            closedLidSleepExternalDisplay = !newValue
+        }
     }
 
     /// 统一供电适用范围（默认：插电与离电，对全部 3 种模式生效）。
@@ -233,24 +313,30 @@ final class SleepControlPreferences {
     }
 
     func makeQuickSessionConfig(duration: WakeDuration? = nil) -> SleepControlSessionConfig {
+        makeQuickSessionConfig(schedule: .from(duration ?? defaultDuration))
+    }
+
+    func makeQuickSessionConfig(schedule: WakeTimerSchedule) -> SleepControlSessionConfig {
         SleepControlSessionConfig(
             mode: defaultQuickMode.sleepControlMode,
             closedLidSleepExternalDisplay: closedLidSleepExternalDisplay,
-            duration: duration ?? defaultDuration
+            schedule: schedule
         )
     }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
+        let resolvedQuickMode: QuickWakeMode
         if let rawQuick = defaults.string(forKey: Key.defaultQuickMode),
            let parsed = QuickWakeMode(rawValue: rawQuick) {
-            self.defaultQuickMode = parsed
+            resolvedQuickMode = parsed
         } else if defaults.string(forKey: Key.legacyDefaultMode) == "display" {
-            self.defaultQuickMode = .keepDisplayOn
+            resolvedQuickMode = .keepDisplayOn
         } else {
-            self.defaultQuickMode = .preventIdle
+            resolvedQuickMode = .preventIdle
         }
+        self.defaultQuickMode = resolvedQuickMode
 
         if defaults.object(forKey: Key.defaultDuration) != nil,
            let parsed = WakeDuration(rawValue: defaults.integer(forKey: Key.defaultDuration)) {
@@ -261,9 +347,11 @@ final class SleepControlPreferences {
 
         if defaults.object(forKey: Key.closedLidSleepExternalDisplay) != nil {
             self.closedLidSleepExternalDisplay = defaults.bool(forKey: Key.closedLidSleepExternalDisplay)
+        } else if let legacyDisplay = defaults.string(forKey: Key.legacyClosedLidDisplay) {
+            self.closedLidSleepExternalDisplay = (legacyDisplay == "sleepDisplays")
         } else {
-            self.closedLidSleepExternalDisplay =
-                defaults.string(forKey: Key.legacyClosedLidDisplay) == "sleepDisplays"
+            // 新安装默认与屏幕策略一致：允许息屏时合盖立即息屏，避免内置屏在合盖状态下继续亮屏发热耗电
+            self.closedLidSleepExternalDisplay = (resolvedQuickMode == .preventIdle)
         }
 
         if let rawScope = defaults.string(forKey: Key.powerScope),

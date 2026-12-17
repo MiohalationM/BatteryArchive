@@ -22,6 +22,15 @@ struct TrendPoint: Equatable, Sendable {
     }
 }
 
+/// 趋势图上的已知休眠区间（仅来自成对的 `willSleep -> didWake` 观测，绝不凭空把未知缺口当休眠）。
+struct ChartSleepSpan: Equatable, Sendable, Identifiable {
+    let start: Date
+    let end: Date
+
+    var id: Date { start }
+    var duration: TimeInterval { max(0, end.timeIntervalSince(start)) }
+}
+
 /// 为 Swift Charts 压缩长时间序列。按时间桶保留总功耗的局部最小值与最大值，
 /// 相比简单 stride 不会把短时峰值直接跳过，同时把 Chart marks 控制在固定上限。
 enum ChartDownsampler {

@@ -1,8 +1,7 @@
+import AppKit
 import SwiftUI
 
-/// 自定义关于面板。
-///
-/// 产品名称与功能说明、版本均由 AppBrand 集中提供。
+/// 紧凑版关于卡片（独立预览/兼容面板）：产品名称、版本与开源项目入口均由 `AppBrand` 集中提供。
 /// 无常驻定时器，不新增持续资源占用。
 struct AboutPanelView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -13,15 +12,15 @@ struct AboutPanelView: View {
         ZStack {
             AppBackdrop()
             BrandOrbit(tint: .bbBlue)
-                .offset(x: 12, y: -42)
+                .offset(x: 12, y: -56)
                 .opacity(0.85)
 
-            VStack(spacing: 12) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
+            VStack(spacing: 10) {
+                Image(nsImage: AppBrand.cachedAppIcon(pointSize: 76))
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: 84, height: 84)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .frame(width: 76, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .shadow(color: Color.bbBlue.opacity(0.22), radius: 12, y: 4)
                     .scaleEffect(shown ? 1 : 0.92)
 
@@ -31,16 +30,37 @@ struct AboutPanelView: View {
 
                 StatusPillBadge(text: AppBrand.tagline, tint: .bbBlue)
 
-                Text("版本 \(AppBrand.version) (\(AppBrand.build))")
+                Text("版本 v\(AppBrand.currentVersion) (\(AppBrand.currentBuild)) · \(AppBrand.licenseName)")
                     .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
+
+                HStack(spacing: 8) {
+                    Button {
+                        NSWorkspace.shared.open(AppBrand.repositoryURL)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("GitHub")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                    }
+                    .adaptiveGlassButton(tint: .bbBlue)
+                    .controlSize(.small)
+
+                    Button("Releases") {
+                        NSWorkspace.shared.open(AppBrand.releasesURL)
+                    }
+                    .adaptiveGlassButton()
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
             }
             .opacity(shown ? 1 : 0)
             .offset(y: shown ? 0 : 8)
-            .padding(28)
+            .padding(24)
         }
-        .frame(width: 380, height: 240)
+        .frame(width: 380, height: 272)
         .onAppear {
             guard !appeared else { return }
             withAnimation(reduceMotion ? nil : ProductMotion.reveal) {

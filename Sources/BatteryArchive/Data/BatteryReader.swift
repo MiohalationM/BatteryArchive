@@ -4,7 +4,7 @@ import IOKit
 import IOKit.ps
 import os
 
-private let batteryReaderLogger = Logger(subsystem: "com.batteryarchive", category: "BatteryReader")
+private let batteryReaderLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "BatteryReader")
 
 final class BatteryReader: @unchecked Sendable {
     struct PowerSourceInfo {
@@ -150,82 +150,91 @@ final class BatteryReader: @unchecked Sendable {
 
         // macOS 27+：顶层 DesignCapacity 已移除，改放到 BatteryData 嵌套字典里
         // 新系统把温度等 pack 级数据移到了 AppleSmartBatteryPack/BatteryData；
-        // 只匹配 AppleSmartBattery 会漏掉本机真实存在的传感器数据。
-        let packService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"))
+        // 按需惰性打开 packService，仅在 AppleSmartBattery/BatteryData 未命中时再跨 IOKit 查询。
+        var packService: io_registry_entry_t = 0
+        var didLookupPackService = false
+        var packBatteryData: [String: Any]?
+        var didLookupPackBatteryData = false
         defer { if packService != 0 { IOObjectRelease(packService) } }
-        // 同一轮只把大型嵌套字典从 IORegistry 复制一次；旧实现每取一个字段都会
-        // 再次跨 IOKit 边界创建整份 CFDictionary，是前台 1 秒轮询的主要分配热点。
+
+        func resolvedPackService() -> io_registry_entry_t {
+            if !didLookupPackService {
+                didLookupPackService = true
+                packService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBatteryPack"))
+            }
+            return packService
+        }
+
+        func resolvedPackBatteryData() -> [String: Any]? {
+            if !didLookupPackBatteryData {
+                didLookupPackBatteryData = true
+                packBatteryData = readDictionary(resolvedPackService(), "BatteryData")
+            }
+            return packBatteryData
+        }
+
+        // 同一轮只把大型嵌套字典从 IORegistry 复制一次；短接候选链避免构建临时数组与多余内核调用。
         let batteryData = readDictionary(service, "BatteryData")
-        let packBatteryData = readDictionary(packService, "BatteryData")
         let telemetryData = readDictionary(service, "PowerTelemetryData")
 
-        let designCap = Self.firstValidCapacity([
-            readInt(service, "DesignCapacity"),
-            dictionaryInt(batteryData, key: "DesignCapacity"),
-            dictionaryInt(packBatteryData, key: "DesignCapacity"),
-        ])
+        let designCap = Self.validCapacity(readInt(service, "DesignCapacity"))
+            ?? Self.validCapacity(dictionaryInt(batteryData, key: "DesignCapacity"))
+            ?? Self.validCapacity(dictionaryInt(resolvedPackBatteryData(), key: "DesignCapacity"))
+            ?? 0
         // 顶层 MaxCapacity 语义随系统版本变化：
         //   - 旧系统：mAh（>1000）
         //   - macOS 27+：健康度百分比（≤100）
         let maxCapRaw = readInt(service, "MaxCapacity")
         // 实际满充容量（mAh）：优先 BatteryData.FullChargeCapacity（macOS 27+），
         // 其次 FccComp1（部分旧系统），再退到旧版顶层 mAh 或百分比推算
-        let fcc = Self.firstValidCapacity([
-            dictionaryInt(batteryData, key: "FullChargeCapacity"),
-            dictionaryInt(batteryData, key: "FccComp1"),
-            dictionaryInt(packBatteryData, key: "FullChargeCapacity"),
-            dictionaryInt(packBatteryData, key: "FccComp1"),
-        ])
+        let fcc = Self.validCapacity(dictionaryInt(batteryData, key: "FullChargeCapacity"))
+            ?? Self.validCapacity(dictionaryInt(batteryData, key: "FccComp1"))
+            ?? Self.validCapacity(dictionaryInt(resolvedPackBatteryData(), key: "FullChargeCapacity"))
+            ?? Self.validCapacity(dictionaryInt(resolvedPackBatteryData(), key: "FccComp1"))
+            ?? 0
         let fullChargeCapInfo = Self.resolvedFullChargeCapacityInfo(fcc: fcc, rawMax: maxCapRaw, design: designCap)
         let actualMaxCap = fullChargeCapInfo.capacity
-        let nominalCap = Self.firstValidCapacity([
-            dictionaryInt(batteryData, key: "NominalChargeCapacity"),
-            dictionaryInt(packBatteryData, key: "NominalChargeCapacity"),
-            readInt(service, "NominalChargeCapacity"),
-        ])
+        let nominalCap = Self.validCapacity(dictionaryInt(batteryData, key: "NominalChargeCapacity"))
+            ?? Self.validCapacity(dictionaryInt(resolvedPackBatteryData(), key: "NominalChargeCapacity"))
+            ?? Self.validCapacity(readInt(service, "NominalChargeCapacity"))
+            ?? 0
 
-        let cycles = Self.firstValidCycleCount([
-            readInt(service, "CycleCount"),
-            dictionaryInt(packBatteryData, key: "CycleCount"),
-        ])
-        let designCycles = Self.firstValidCycleCount([
-            readInt(service, "DesignCycleCount9C"),
-            dictionaryInt(batteryData, key: "DesignCycleCount9C"),
-            dictionaryInt(packBatteryData, key: "DesignCycleCount9C"),
-        ])
-        let voltage = Self.firstValidDouble([
-            readDouble(service, "Voltage"),
-            dictionaryDouble(batteryData, key: "Voltage"),
-            dictionaryDouble(packBatteryData, key: "Voltage"),
-        ], normalize: Self.normalizedBatteryVoltage)
-        let amperageCandidates = [
-            readDouble(service, "InstantAmperage"),
-            readDouble(service, "Amperage"),
-            dictionaryDouble(batteryData, key: "InstantAmperage"),
-            dictionaryDouble(batteryData, key: "Amperage"),
-            dictionaryDouble(packBatteryData, key: "InstantAmperage"),
-            dictionaryDouble(packBatteryData, key: "Amperage"),
-        ].compactMap { $0 }
-        let amperage = amperageCandidates.first(where: {
-            $0.isFinite && abs($0) <= 30_000
-        }).map(Self.normalizedBatteryCurrent) ?? 0
+        let cycles = Self.validCycleCount(readInt(service, "CycleCount"))
+            ?? Self.validCycleCount(dictionaryInt(resolvedPackBatteryData(), key: "CycleCount"))
+            ?? 0
+        let designCycles = Self.validCycleCount(readInt(service, "DesignCycleCount9C"))
+            ?? Self.validCycleCount(dictionaryInt(batteryData, key: "DesignCycleCount9C"))
+            ?? Self.validCycleCount(dictionaryInt(resolvedPackBatteryData(), key: "DesignCycleCount9C"))
+            ?? 0
+        let voltage = Self.validVoltage(readDouble(service, "Voltage"))
+            ?? Self.validVoltage(dictionaryDouble(batteryData, key: "Voltage"))
+            ?? Self.validVoltage(dictionaryDouble(resolvedPackBatteryData(), key: "Voltage"))
+            ?? 0
+        let amperage = Self.validCurrent(readDouble(service, "InstantAmperage"))
+            ?? Self.validCurrent(readDouble(service, "Amperage"))
+            ?? Self.validCurrent(dictionaryDouble(batteryData, key: "InstantAmperage"))
+            ?? Self.validCurrent(dictionaryDouble(batteryData, key: "Amperage"))
+            ?? Self.validCurrent(dictionaryDouble(resolvedPackBatteryData(), key: "InstantAmperage"))
+            ?? Self.validCurrent(dictionaryDouble(resolvedPackBatteryData(), key: "Amperage"))
+            ?? 0
         // 温度来源必须如实区分 SmartBattery 与 Pack 节点；IORegistry 无硬件时间戳，
         // sourceSampleAt 恒为 nil（质量模型层面强制）。
-        let smartBatteryTemperatureCandidates: [Double?] = [
-            readDouble(service, "Temperature"),
-            dictionaryDouble(batteryData, key: "Temperature"),
-        ]
-        let packTemperatureCandidates: [Double?] = [
-            readDouble(packService, "Temperature"),
-            dictionaryDouble(packBatteryData, key: "Temperature"),
-            dictionaryDouble(packBatteryData, key: "VirtualTemperature"),
-        ]
-        let resolvedTemp = Self.resolveTemperature(
-            smartBatteryCandidates: smartBatteryTemperatureCandidates,
-            packCandidates: packTemperatureCandidates
-        )
-        let temperature = resolvedTemp.value
-        provenance.temperatureSource = resolvedTemp.source
+        let temperature: Double
+        if let smartTemp = Self.validIORegistryTemperature(readDouble(service, "Temperature"))
+            ?? Self.validIORegistryTemperature(dictionaryDouble(batteryData, key: "Temperature"))
+        {
+            temperature = smartTemp
+            provenance.temperatureSource = .smartBatteryTemperature
+        } else if let packTemp = Self.validIORegistryTemperature(readDouble(resolvedPackService(), "Temperature"))
+            ?? Self.validIORegistryTemperature(dictionaryDouble(resolvedPackBatteryData(), key: "Temperature"))
+            ?? Self.validIORegistryTemperature(dictionaryDouble(resolvedPackBatteryData(), key: "VirtualTemperature"))
+        {
+            temperature = packTemp
+            provenance.temperatureSource = .smartBatteryPackTemperature
+        } else {
+            temperature = 0
+            provenance.temperatureSource = nil
+        }
         let isCharging = readOptionalBool(service, "IsCharging") ?? powerSource?.isCharging ?? false
         let externalConnected = readOptionalBool(service, "ExternalConnected") ?? powerSource?.isPluggedIn ?? false
         // IOPS 公共描述缺键时保持未知；不从 IORegistry 私有原因位回推状态。
@@ -235,12 +244,11 @@ final class BatteryReader: @unchecked Sendable {
         // Double=0 同时表达两者。来源选择（优先级/0 立即胜出/坏值跳过/V×I 兜底）
         // 见 BatteryPowerSelection（纯逻辑选择规则）。兼容哨兵 0 只允许进入
         // BatterySnapshot 兼容字段，不得进入质量模型或分钟积分。
+        let directBatteryPower = Self.validDirectBatteryPowerRaw(dictionaryDouble(telemetryData, key: "BatteryPower"))
+            ?? Self.validDirectBatteryPowerRaw(dictionaryDouble(batteryData, key: "BatteryPower"))
+            ?? Self.validDirectBatteryPowerRaw(dictionaryDouble(resolvedPackBatteryData(), key: "BatteryPower"))
         let batteryPowerResult = BatteryPowerSelection.resolve(
-            directCandidates: [
-                (dictionaryDouble(telemetryData, key: "BatteryPower"), .batteryPowerTelemetry),
-                (dictionaryDouble(batteryData, key: "BatteryPower"), .batteryPowerTelemetry),
-                (dictionaryDouble(packBatteryData, key: "BatteryPower"), .batteryPowerTelemetry),
-            ],
+            directCandidates: [(directBatteryPower, .batteryPowerTelemetry)],
             voltage: voltage,
             amperage: amperage
         )
@@ -260,9 +268,6 @@ final class BatteryReader: @unchecked Sendable {
             dictionaryDouble(telemetryData, key: "SystemPowerIn")
         )
 
-        let legacySystemPower = Self.firstValidDouble([
-            dictionaryDouble(batteryData, key: "SystemPower"),
-        ], normalize: Self.normalizedTelemetryPower)
         let systemPower: Double
         let systemPowerAvailable: Bool
         let systemPowerIsEstimated: Bool
@@ -272,34 +277,39 @@ final class BatteryReader: @unchecked Sendable {
             systemPowerIsEstimated = false
             provenance.systemLoadSource = .telemetrySystemLoad
             provenance.systemLoadIsEstimated = false
-        } else if legacySystemPower > 0 {
-            systemPower = legacySystemPower
-            systemPowerAvailable = true
-            systemPowerIsEstimated = false
-            provenance.systemLoadSource = .batteryDataSystemPower
-            provenance.systemLoadIsEstimated = false
-        } else if !externalConnected {
-            // 离电时，电池包输出功率可作为整机负载的近似值（含转换损耗）；
-            // 不再使用离电后可能残留上次接电数值的 BatteryData.AdapterPower。
-            systemPower = batteryPower
-            systemPowerAvailable = batteryPower > 0
-            systemPowerIsEstimated = true
-            if systemPowerAvailable {
-                provenance.systemLoadSource = provenance.batteryPowerSource == .voltageCurrentDerived
-                    ? .voltageCurrentDerived
-                    : .batteryPowerTelemetry
+        } else {
+            let legacySystemPower = Self.normalizedTelemetryPower(
+                dictionaryDouble(batteryData, key: "SystemPower")
+            )
+            if legacySystemPower > 0 {
+                systemPower = legacySystemPower
+                systemPowerAvailable = true
+                systemPowerIsEstimated = false
+                provenance.systemLoadSource = .batteryDataSystemPower
+                provenance.systemLoadIsEstimated = false
+            } else if !externalConnected {
+                // 离电时，电池包输出功率可作为整机负载的近似值（含转换损耗）；
+                // 不再使用离电后可能残留上次接电数值的 BatteryData.AdapterPower。
+                systemPower = batteryPower
+                systemPowerAvailable = batteryPower > 0
+                systemPowerIsEstimated = true
+                if systemPowerAvailable {
+                    provenance.systemLoadSource = provenance.batteryPowerSource == .voltageCurrentDerived
+                        ? .voltageCurrentDerived
+                        : .batteryPowerTelemetry
+                } else {
+                    provenance.systemLoadSource = .unavailable
+                }
             } else {
+                // 接电时不能用电池充电功率代替整机负载；宁可明确不可用，也不显示假精度。
+                systemPower = 0
+                systemPowerAvailable = false
+                systemPowerIsEstimated = false
                 provenance.systemLoadSource = .unavailable
             }
-        } else {
-            // 接电时不能用电池充电功率代替整机负载；宁可明确不可用，也不显示假精度。
-            systemPower = 0
-            systemPowerAvailable = false
-            systemPowerIsEstimated = false
-            provenance.systemLoadSource = .unavailable
         }
 
-        let adapter = cachedAdapterInfo(isConnected: externalConnected)
+        let adapter = cachedAdapterInfo(isConnected: externalConnected, smartBatteryService: service)
 
         return (
             BatteryInfo(
@@ -402,31 +412,35 @@ final class BatteryReader: @unchecked Sendable {
         return raw
     }
 
-    private static func firstValidCapacity(_ candidates: [Int?]) -> Int {
-        for raw in candidates {
-            let value = normalizedCapacity(raw)
-            if value > 0 { return value }
-        }
-        return 0
+    private static func validCapacity(_ raw: Int?) -> Int? {
+        let value = normalizedCapacity(raw)
+        return value > 0 ? value : nil
     }
 
-    private static func firstValidCycleCount(_ candidates: [Int?]) -> Int {
-        for raw in candidates {
-            let value = normalizedCycleCount(raw)
-            if value > 0 { return value }
-        }
-        return 0
+    private static func validCycleCount(_ raw: Int?) -> Int? {
+        let value = normalizedCycleCount(raw)
+        return value > 0 ? value : nil
     }
 
-    private static func firstValidDouble(
-        _ candidates: [Double?],
-        normalize: (Double?) -> Double
-    ) -> Double {
-        for raw in candidates {
-            let value = normalize(raw)
-            if value > 0 { return value }
-        }
-        return 0
+    private static func validVoltage(_ raw: Double?) -> Double? {
+        let value = normalizedBatteryVoltage(raw)
+        return value > 0 ? value : nil
+    }
+
+    private static func validCurrent(_ raw: Double?) -> Double? {
+        guard let raw, raw.isFinite, abs(raw) <= 30_000 else { return nil }
+        return normalizedBatteryCurrent(raw)
+    }
+
+    private static func validIORegistryTemperature(_ raw: Double?) -> Double? {
+        let value = normalizedIORegistryTemperature(raw)
+        return abs(value) > 0.25 ? value : nil
+    }
+
+    private static func validDirectBatteryPowerRaw(_ raw: Double?) -> Double? {
+        guard let raw else { return nil }
+        if raw == 0 || normalizedBatteryPower(raw) > 0 { return raw }
+        return nil
     }
 
     /// 按既定来源优先级解析有效电池温度（允许 -20…100°C，含冬季负温；0 附近仍视作不可读哨兵）。
@@ -500,40 +514,39 @@ final class BatteryReader: @unchecked Sendable {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
 
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
             return nil
         }
 
         // 先并发读满管道，再等待退出（消除 write 阻塞死锁模式）
         let box = StdoutBox()
-        let readQueue = DispatchQueue(label: "bb.process.stdout-read")
         let group = DispatchGroup()
         group.enter()
-        readQueue.async {
+        DispatchQueue.global(qos: .utility).async {
             box.set(pipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
+        var timedOut = false
+        if exitSemaphore.wait(timeout: .now() + timeout) == .timedOut, process.isRunning {
+            timedOut = true
             process.terminate()
-            let killDeadline = ProcessInfo.processInfo.systemUptime + 2
-            while process.isRunning, ProcessInfo.processInfo.systemUptime < killDeadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning {
+            if exitSemaphore.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
         }
         process.waitUntilExit()
         _ = group.wait(timeout: .now() + 2)
 
+        guard !timedOut else { return nil }
         let captured = box.get()
         guard !captured.isEmpty else { return nil }
         return captured
@@ -551,12 +564,23 @@ final class BatteryReader: @unchecked Sendable {
     /// Apple Silicon 上 AppleSmartBattery 节点携带 AdapterDetails 字典
     /// （含 Watts/AdapterVoltage/Current）和 FedDetails（PD 协议版本）。
     func readAdapterInfo() -> AdapterInfo {
+        readAdapterInfo(smartBatteryService: 0, isConnected: nil)
+    }
+
+    private func readAdapterInfo(smartBatteryService: io_registry_entry_t, isConnected: Bool?) -> AdapterInfo {
         // 方式1: AppleSmartBattery（实测含 AdapterDetails 和 FedDetails；禁止扁平回退读取电池自身 Voltage/Amperage）
-        let smartBattery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        if smartBattery != 0 {
-            defer { IOObjectRelease(smartBattery) }
-            if let info = extractAdapterDetails(from: smartBattery, allowFlatFallback: false) {
+        // 复用调用方已打开的服务句柄，避免重复 IOServiceGetMatchingService。
+        if smartBatteryService != 0 {
+            if let info = extractAdapterDetails(from: smartBatteryService, allowFlatFallback: false) {
                 return info
+            }
+        } else {
+            let smartBattery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+            if smartBattery != 0 {
+                defer { IOObjectRelease(smartBattery) }
+                if let info = extractAdapterDetails(from: smartBattery, allowFlatFallback: false) {
+                    return info
+                }
             }
         }
 
@@ -579,14 +603,14 @@ final class BatteryReader: @unchecked Sendable {
         }
 
         // Fallback
-        let ps = readPowerSource()
+        let pluggedIn = isConnected ?? (readPowerSource()?.isPluggedIn == true)
         return AdapterInfo(
             watts: 0,
-            protocolName: ps?.isPluggedIn == true ? "未知" : "未连接"
+            protocolName: pluggedIn ? "未知" : "未连接"
         )
     }
 
-    private func cachedAdapterInfo(isConnected: Bool) -> AdapterInfo {
+    private func cachedAdapterInfo(isConnected: Bool, smartBatteryService: io_registry_entry_t) -> AdapterInfo {
         guard isConnected else {
             adapterCacheLock.lock()
             adapterCache = nil
@@ -604,7 +628,7 @@ final class BatteryReader: @unchecked Sendable {
             }
         }
 
-        let refreshed = readAdapterInfo()
+        let refreshed = readAdapterInfo(smartBatteryService: smartBatteryService, isConnected: isConnected)
         adapterCacheLock.lock()
         adapterCache = (refreshed, Date())
         adapterCacheLock.unlock()
@@ -725,15 +749,18 @@ final class BatteryReader: @unchecked Sendable {
     // MARK: - IORegistry helpers
 
     private func readInt(_ entry: io_registry_entry_t, _ key: String) -> Int? {
-        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
+        guard entry != 0 else { return nil }
+        return IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
     }
 
     private func readDouble(_ entry: io_registry_entry_t, _ key: String) -> Double? {
-        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Double
+        guard entry != 0 else { return nil }
+        return IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Double
     }
 
     private func readOptionalBool(_ entry: io_registry_entry_t, _ key: String) -> Bool? {
-        IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
+        guard entry != 0 else { return nil }
+        return IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
     }
 
     private func readDictionary(_ entry: io_registry_entry_t, _ key: String) -> [String: Any]? {

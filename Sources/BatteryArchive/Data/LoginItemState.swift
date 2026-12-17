@@ -4,7 +4,7 @@ import ServiceManagement
 
 /// SMAppService 登录项状态。requiresApproval 表示已请求但用户尚未在
 /// 系统设置中允许——此时不得假装已开启。
-enum LoginItemStatus: Equatable {
+enum LoginItemStatus: Equatable, Sendable {
     case enabled
     case notRegistered
     case requiresApproval
@@ -54,6 +54,8 @@ final class LoginItemState {
     private let controller: any LoginItemControlling
     private(set) var status: LoginItemStatus = .notRegistered
     private(set) var lastErrorMessage: String?
+    @ObservationIgnored private var stateGeneration: UInt64 = 0
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     init(controller: any LoginItemControlling = SystemLoginItemController()) {
         self.controller = controller
@@ -76,9 +78,41 @@ final class LoginItemState {
         }
     }
 
-    /// 从系统读取真实状态：页面重新出现、应用重新激活后都应调用
+    /// 从系统读取真实状态（同步）：兼容现有调用方与单元测试。
     func refresh() {
-        status = controller.currentStatus()
+        stateGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        let latest = controller.currentStatus()
+        if status != latest {
+            status = latest
+        }
+    }
+
+    /// 后台异步读取 `SMAppService.mainApp.status` 并回写主线程：
+    /// 并发调用自动去重，并受代际守卫保护，避免迟到结果覆盖新的开关操作。
+    @discardableResult
+    func refreshAsync() -> Task<Void, Never> {
+        if let existing = refreshTask {
+            return existing
+        }
+        let generation = stateGeneration
+        let controller = self.controller
+        let task = Task { @MainActor [weak self] in
+            let latest = await Task.detached(priority: .utility) {
+                controller.currentStatus()
+            }.value
+            guard let self else { return }
+            if self.stateGeneration == generation {
+                self.refreshTask = nil
+                guard !Task.isCancelled else { return }
+                if self.status != latest {
+                    self.status = latest
+                }
+            }
+        }
+        refreshTask = task
+        return task
     }
 
     /// 打开系统设置的登录项面板（requiresApproval 时引导用户允许）
@@ -90,6 +124,9 @@ final class LoginItemState {
     /// 可理解的错误文案；成功返回 nil。
     @discardableResult
     func setEnabled(_ target: Bool) -> String? {
+        stateGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
         defer { refresh() }
         do {
             if target {

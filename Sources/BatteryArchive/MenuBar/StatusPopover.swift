@@ -1,14 +1,15 @@
+import Observation
 import SwiftUI
 
-/// Popover 高度与抽屉展开共用的精确时序曲线：AppKit `NSAnimationContext` 与 SwiftUI `withAnimation`
-/// 使用同一时长与三次贝塞尔控制点，确保 `NSPopover` 底边与抽屉内容严格同频伸缩。
+/// 状态栏浮窗高度与抽屉展开共用的精确时序曲线：AppKit `NSAnimationContext` 与 SwiftUI `withAnimation`
+/// 使用同一时长与三次贝塞尔控制点，确保悬浮面板底边与抽屉内容严格同频伸缩。
 enum PopoverMotion {
     static let drawerDuration: Double = 0.20
     static let timingPoints: (Float, Float, Float, Float) = (0.22, 1.0, 0.36, 1.0)
     static let drawer = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: drawerDuration)
 }
 
-/// 将 `StatusPopover` 自然内容高度回传给 AppDelegate，用于以 `NSAnimationContext` 平滑驱动 `NSPopover.contentSize`。
+/// 将 `StatusPopover` 自然内容高度回传给状态栏浮窗控制器，用于以 `NSAnimationContext` 平滑驱动面板高度。
 struct PopoverContentHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -16,11 +17,33 @@ struct PopoverContentHeightKey: PreferenceKey {
     }
 }
 
+/// 菜单栏 Popover 局部展开状态：与 `NSHostingController` 暖复用解耦，
+/// 关闭弹窗后静默重置为折叠态，90 秒内重开可免重建视图树直接瞬显。
+@MainActor
+@Observable
+final class PopoverUIState {
+    var expanded = false
+    var customTimerExpanded = false
+
+    func resetCollapsed() {
+        if expanded { expanded = false }
+        if customTimerExpanded { customTimerExpanded = false }
+    }
+}
+
+/// 休眠控制自定义定时内联编辑页签。
+enum CustomTimerTab: String, CaseIterable, Identifiable, Hashable {
+    case duration = "按时长"
+    case clockTarget = "到时间"
+
+    var id: Self { self }
+}
+
 struct StatusPopover: View {
     let sampler: PowerSampler
     let sleepControl: SleepControlController
+    var uiState: PopoverUIState? = nil
     var requestOpenMainWindow: ((ProductDestination) -> Void)?
-    @Environment(UsageReportModel.self) private var reports
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -39,7 +62,7 @@ struct StatusPopover: View {
         VStack(alignment: .leading, spacing: 12) {
             // 1. 顶栏（直接排版于 Popover 原生半透明表面，无大卡片嵌套）
             HStack(spacing: 7) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
+                Image(nsImage: AppBrand.cachedAppIcon(pointSize: 17))
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 17, height: 17)
@@ -54,6 +77,8 @@ struct StatusPopover: View {
                     tint: badge.tint,
                     showDot: badge.icon == nil
                 )
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: badge.text)
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: badge.tint)
             }
 
             // 2. 电量与供电状态焦点区（原生无卡片通透排版）
@@ -114,61 +139,17 @@ struct StatusPopover: View {
 
             hairlineDivider
 
-            // 3. 原生菜单列表式遥测行（去卡片化，左标右值对齐易扫读，悬停可直达对应详情页）
-            VStack(spacing: 3) {
-                PopoverTelemetryRow(
-                    icon: "waveform.path.ecg",
-                    tint: .bbBlue,
-                    label: "整机功耗",
-                    value: known && sampler.currentPowerAvailable
-                        ? String(format: "%.1f", sampler.currentWattage) : "—",
-                    unit: known && sampler.currentPowerAvailable ? "W" : "",
-                    action: requestOpenMainWindow.map { open in { open(.energy) } }
-                )
-                if known && sampler.currentExternalConnected {
-                    PopoverTelemetryRow(
-                        icon: "bolt.fill",
-                        tint: .bbAmber,
-                        label: "电源输入",
-                        value: sampler.currentAdapterInputAvailable
-                            ? String(format: "%.1f", sampler.currentAdapterInputPower) : "—",
-                        unit: sampler.currentAdapterInputAvailable ? "W" : "",
-                        action: requestOpenMainWindow.map { open in { open(.energy) } }
-                    )
-                } else {
-                    PopoverTelemetryRow(
-                        icon: "battery.75percent",
-                        tint: .bbMint,
-                        label: known ? "电池放出" : "电池功率",
-                        value: known && sampler.currentBatteryPowerAvailable
-                            ? String(format: "%.1f", sampler.currentBatteryPower) : "—",
-                        unit: known && sampler.currentBatteryPowerAvailable ? "W" : "",
-                        action: requestOpenMainWindow.map { open in { open(.energy) } }
-                    )
-                }
-                PopoverTelemetryRow(
-                    icon: "thermometer.medium",
-                    tint: .bbAmber,
-                    label: "电池温度",
-                    value: sampler.currentTemperature.map { String(format: "%.1f", $0) } ?? "—",
-                    unit: sampler.currentTemperature == nil ? "" : "°C",
-                    action: requestOpenMainWindow.map { open in { open(.health) } }
-                )
-                PopoverTelemetryRow(
-                    icon: "clock.fill",
-                    tint: .bbMint,
-                    label: "今日离电",
-                    value: reports.displayTodayBatterySeconds.map { UsageTimeFormat.duration($0) } ?? "—",
-                    unit: "",
-                    action: requestOpenMainWindow.map { open in { open(.battery) } }
-                )
-            }
+            // 3. 独立遥测叶视图：隔离每 5 秒功耗/温度/今日离电变动，避免重绘顶栏、休眠控制与高度测量器。
+            PopoverTelemetrySection(
+                sampler: sampler,
+                requestOpenMainWindow: requestOpenMainWindow
+            )
 
-            SleepControlPopoverSection(sleepControl: sleepControl)
+            SleepControlPopoverSection(sleepControl: sleepControl, uiState: uiState)
 
             hairlineDivider
 
-            // 4. 轻量操作栏（NSPopover 自身已是原生玻璃浮层，内部不叠加 .glass，避免 Glass-on-Glass）
+            // 4. 轻量操作栏（悬浮面板自身已是原生玻璃浮层，内部不叠加 .glass，避免 Glass-on-Glass）
             HStack(spacing: 8) {
                 Button {
                     requestOpenMainWindow?(.overview)
@@ -230,6 +211,9 @@ struct StatusPopover: View {
     ) -> (text: String, icon: String?, tint: Color) {
         if presentation.mode == .battery, let level, BatteryLevelPresentation.percent(level) <= 20 {
             return ("低电量", "exclamationmark.triangle.fill", .red)
+        }
+        if sampler.thermalLevel.mayThrottle {
+            return (sampler.thermalLevel.compactPopoverBadge, sampler.thermalLevel.symbolName, sampler.thermalLevel.tint)
         }
         if let session = sleepControl.activeSession, session.isClosedLidActive {
             return (session.compactModeLabel, session.mode.symbolName, .bbAmber)
@@ -334,6 +318,72 @@ struct StatusPopover: View {
     }
 }
 
+/// 实时遥测四行独立叶视图：将高频功耗/温度/今日离电观察限定于此，
+/// 防止每 5 秒数值微抖带动顶栏、应用图标、休眠控制与 `PopoverContentHeightKey` 全树重建。
+private struct PopoverTelemetrySection: View {
+    let sampler: PowerSampler
+    var requestOpenMainWindow: ((ProductDestination) -> Void)?
+    @Environment(UsageReportModel.self) private var reports
+
+    var body: some View {
+        let known = sampler.currentSourceKnown
+        VStack(spacing: 3) {
+            PopoverTelemetryRow(
+                icon: "waveform.path.ecg",
+                tint: .bbBlue,
+                label: "整机功耗",
+                value: known && sampler.currentPowerAvailable
+                    ? String(format: "%.1f", sampler.currentWattage) : "—",
+                unit: known && sampler.currentPowerAvailable ? "W" : "",
+                action: requestOpenMainWindow.map { open in { open(.energy) } }
+            )
+            if known && sampler.currentExternalConnected {
+                PopoverTelemetryRow(
+                    icon: "bolt.fill",
+                    tint: .bbAmber,
+                    label: "电源输入",
+                    value: sampler.currentAdapterInputAvailable
+                        ? String(format: "%.1f", sampler.currentAdapterInputPower) : "—",
+                    unit: sampler.currentAdapterInputAvailable ? "W" : "",
+                    action: requestOpenMainWindow.map { open in { open(.energy) } }
+                )
+            } else {
+                PopoverTelemetryRow(
+                    icon: "battery.75percent",
+                    tint: .bbMint,
+                    label: known ? "电池放出" : "电池功率",
+                    value: known && sampler.currentBatteryPowerAvailable
+                        ? String(format: "%.1f", sampler.currentBatteryPower) : "—",
+                    unit: known && sampler.currentBatteryPowerAvailable ? "W" : "",
+                    action: requestOpenMainWindow.map { open in { open(.energy) } }
+                )
+            }
+            let thermal = sampler.thermalLevel
+            PopoverTelemetryRow(
+                icon: thermal.mayThrottle ? thermal.symbolName : "thermometer.medium",
+                tint: thermal.mayThrottle ? thermal.tint : .bbAmber,
+                label: "电池温度",
+                value: sampler.currentTemperature.map { String(format: "%.1f", $0) } ?? "—",
+                unit: sampler.currentTemperature == nil ? "" : "°C",
+                badge: (
+                    text: thermal.compactPopoverBadge,
+                    tint: thermal.tint,
+                    emphasized: thermal.isElevated
+                ),
+                action: requestOpenMainWindow.map { open in { open(.energy) } }
+            )
+            PopoverTelemetryRow(
+                icon: "clock.fill",
+                tint: .bbMint,
+                label: "今日离电",
+                value: reports.displayTodayBatterySeconds.map { UsageTimeFormat.duration($0) } ?? "—",
+                unit: "",
+                action: requestOpenMainWindow.map { open in { open(.battery) } }
+            )
+        }
+    }
+}
+
 /// 弹窗内可悬停直达详情页的遥测行：悬停微亮与轻推箭头。
 private struct PopoverTelemetryRow: View {
     let icon: String
@@ -341,6 +391,7 @@ private struct PopoverTelemetryRow: View {
     let label: String
     let value: String
     let unit: String
+    var badge: (text: String, tint: Color, emphasized: Bool)? = nil
     var action: (() -> Void)?
     var expanded: Bool? = nil
     @Environment(\.colorScheme) private var scheme
@@ -373,7 +424,32 @@ private struct PopoverTelemetryRow: View {
             Text(label)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(Color.bbInk.opacity(hovered ? 0.98 : 0.84))
-            Spacer(minLength: 8)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            if let badge {
+                HStack(spacing: 3.5) {
+                    if badge.emphasized {
+                        Circle()
+                            .fill(badge.tint)
+                            .frame(width: 4.5, height: 4.5)
+                    }
+                    Text(badge.text)
+                        .font(.system(size: 10, weight: badge.emphasized ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(badge.tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    badge.tint.opacity(
+                        badge.emphasized
+                            ? (scheme == .dark ? 0.20 : 0.12)
+                            : (scheme == .dark ? 0.14 : 0.085)
+                    ),
+                    in: Capsule()
+                )
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: badge.text)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 2.5) {
                 Text(value)
                     .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
@@ -384,6 +460,7 @@ private struct PopoverTelemetryRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .fixedSize()
             if action != nil {
                 Image(systemName: expanded == true ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
@@ -395,7 +472,7 @@ private struct PopoverTelemetryRow: View {
         .padding(.vertical, 4)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hovered ? Color.primary.opacity(scheme == .dark ? 0.09 : 0.055) : .clear)
+                .fill(hovered ? (scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.042)) : .clear)
         )
         .contentShape(Rectangle())
         .animation(reduceMotion ? nil : ProductMotion.hover, value: hovered)
@@ -405,20 +482,135 @@ private struct PopoverTelemetryRow: View {
 
 /// 休眠控制 Popover 区块（macOS Control Center 风格 · Option B 三选一互斥意图架构）：
 /// - 常驻单一紧凑卡片骨架：点击左侧主区或右侧开关 1-Click 即刻开启默认零特权模式或停止任意活动模式，0px 高度跳变；
-/// - 展开抽屉采用无位移直接呈现（消除 SwiftUI `.move(edge:)` 与 `NSPopover` 窗口高度缩放打架）；
+/// - 展开抽屉采用无位移直接呈现（消除 SwiftUI `.move(edge:)` 与悬浮面板高度缩放打架）；
 /// - 抽屉内“所点即生效”：3 选 1 互斥模式（桌面机型隐藏合盖）、实时环境一句话提示、按需外接屏合盖息屏开关、快捷定时芯片与实时保护摘要；
 /// - 零 `TimelineView` 1 秒刷新，仅响应 `sleepControl.displayClockTick` 分钟跳变。
 struct SleepControlPopoverSection: View {
     let sleepControl: SleepControlController
-    @State var expanded: Bool
+    private var uiState: PopoverUIState?
+    @State private var localExpanded: Bool
+    @State private var localCustomTimerExpanded: Bool
+    @State private var customTab: CustomTimerTab
+    @State private var customHours: Int
+    @State private var customMinutes: Int
+    @State private var customTargetTime: Date
     @State private var headerHovered = false
     @State private var chevronHovered = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(sleepControl: SleepControlController, expanded: Bool = false) {
+    init(
+        sleepControl: SleepControlController,
+        expanded: Bool = false,
+        customTimerExpanded: Bool = false,
+        initialCustomTab: CustomTimerTab = .duration,
+        uiState: PopoverUIState? = nil
+    ) {
         self.sleepControl = sleepControl
-        self._expanded = State(initialValue: expanded)
+        self.uiState = uiState
+        self._localExpanded = State(initialValue: expanded)
+        self._localCustomTimerExpanded = State(initialValue: customTimerExpanded)
+        self._customTab = State(initialValue: initialCustomTab)
+        let draft = Self.initialCustomDraft(for: sleepControl)
+        self._customHours = State(initialValue: draft.hours)
+        self._customMinutes = State(initialValue: draft.minutes)
+        self._customTargetTime = State(initialValue: draft.targetTime)
+    }
+
+    private var isExpanded: Bool {
+        uiState?.expanded ?? localExpanded
+    }
+
+    private func setExpanded(_ newValue: Bool) {
+        if let uiState {
+            uiState.expanded = newValue
+            if !newValue {
+                uiState.customTimerExpanded = false
+            }
+        } else {
+            localExpanded = newValue
+            if !newValue {
+                localCustomTimerExpanded = false
+            }
+        }
+    }
+
+    private var isCustomTimerExpanded: Bool {
+        uiState?.customTimerExpanded ?? localCustomTimerExpanded
+    }
+
+    private func setCustomTimerExpanded(_ newValue: Bool) {
+        if let uiState {
+            uiState.customTimerExpanded = newValue
+        } else {
+            localCustomTimerExpanded = newValue
+        }
+    }
+
+    private func collapseCustomTimerEditor() {
+        guard isCustomTimerExpanded else { return }
+        if reduceMotion {
+            setCustomTimerExpanded(false)
+        } else {
+            withAnimation(PopoverMotion.drawer) {
+                setCustomTimerExpanded(false)
+            }
+        }
+    }
+
+    private static func initialCustomDraft(
+        for sleepControl: SleepControlController
+    ) -> (hours: Int, minutes: Int, targetTime: Date) {
+        let now = sleepControl.currentDate
+        let defaultTarget = defaultClockTargetDate(from: now)
+        if let session = sleepControl.activeSession {
+            switch session.schedule {
+            case .until(let target):
+                return (1, 30, target)
+            case .duration(let seconds, _) where session.isCustomOrClockTarget:
+                let clamped = SleepControlPolicy.clampedTimerSeconds(seconds)
+                let roundedMinutes = min(24 * 60, max(5, Int((Double(clamped) / 300.0).rounded()) * 5))
+                return (roundedMinutes / 60, roundedMinutes % 60, defaultTarget)
+            default:
+                break
+            }
+        }
+        return (1, 30, defaultTarget)
+    }
+
+    private static func defaultClockTargetDate(from now: Date, calendar: Calendar = .current) -> Date {
+        let base = now.addingTimeInterval(3_600)
+        var comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: base)
+        let minute = comps.minute ?? 0
+        let roundedMinute = ((minute + 2) / 5) * 5
+        comps.minute = roundedMinute % 60
+        let baseDate = calendar.date(from: comps) ?? base
+        if roundedMinute >= 60 {
+            return calendar.date(byAdding: .hour, value: 1, to: baseDate) ?? base
+        }
+        return baseDate
+    }
+
+    private func syncCustomDraftFromSession() {
+        let now = sleepControl.currentDate
+        guard let session = sleepControl.activeSession else {
+            customTargetTime = Self.defaultClockTargetDate(from: now)
+            return
+        }
+        switch session.schedule {
+        case .until(let target):
+            customTab = .clockTarget
+            customTargetTime = target
+        case .duration(let seconds, _) where session.isCustomOrClockTarget:
+            let clamped = SleepControlPolicy.clampedTimerSeconds(seconds)
+            let roundedMinutes = min(24 * 60, max(5, Int((Double(clamped) / 300.0).rounded()) * 5))
+            customTab = .duration
+            customHours = roundedMinutes / 60
+            customMinutes = roundedMinutes % 60
+            customTargetTime = Self.defaultClockTargetDate(from: now)
+        default:
+            customTargetTime = Self.defaultClockTargetDate(from: now)
+        }
     }
 
     var body: some View {
@@ -434,6 +626,7 @@ struct SleepControlPopoverSection: View {
         VStack(alignment: .leading, spacing: 6) {
             if let notice = sleepControl.recoveryNotice {
                 noticeBanner(text: notice, tint: .bbMint, dismiss: { sleepControl.dismissRecoveryNotice() })
+                    .transition(.opacity)
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -446,7 +639,7 @@ struct SleepControlPopoverSection: View {
                     accent: accent
                 )
 
-                if let running, running.isClosedLidActive, !expanded {
+                if let running, running.isClosedLidActive, !isExpanded {
                     VStack(alignment: .leading, spacing: 3) {
                         if let displayStatus = sleepControl.displayStatus {
                             Text(displayStatus)
@@ -454,20 +647,22 @@ struct SleepControlPopoverSection: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text("合盖期间请留意散热；如需手动睡眠请先停止。")
+                        Text("合盖期间留意散热，手动睡眠前请先关闭")
                             .font(BBType.micro)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 7)
+                    .transition(.opacity)
                 }
 
                 if let inline = sleepControl.inlineNotice {
                     noticeBanner(text: inline, tint: .orange, dismiss: { sleepControl.dismissInlineNotice() })
                         .padding(.top, 7)
+                        .transition(.opacity)
                 }
 
-                if expanded {
+                if isExpanded {
                     VStack(alignment: .leading, spacing: 0) {
                         Divider()
                             .opacity(0.32)
@@ -485,10 +680,15 @@ struct SleepControlPopoverSection: View {
                 noticeBanner(
                     text: endedMessage,
                     tint: isUnconfirmed ? .orange : .secondary,
-                    dismiss: nil
+                    dismiss: isUnconfirmed ? nil : { sleepControl.dismissEndedNotice() }
                 )
+                .transition(.opacity)
             }
         }
+        .animation(reduceMotion ? nil : PopoverMotion.drawer, value: sleepControl.recoveryNotice != nil)
+        .animation(reduceMotion ? nil : PopoverMotion.drawer, value: sleepControl.inlineNotice != nil)
+        .animation(reduceMotion ? nil : PopoverMotion.drawer, value: endedMessage != nil)
+        .animation(reduceMotion ? nil : PopoverMotion.drawer, value: running?.isClosedLidActive == true)
     }
 
     private func headerAccent(
@@ -532,20 +732,26 @@ struct SleepControlPopoverSection: View {
         let iconTint: Color = running == nil && !isUnconfirmed ? .bbBlue : accent
         let primaryTitle: String = {
             if isUnconfirmed { return "休眠恢复未确认" }
-            guard let running else { return "休眠控制" }
+            guard let running else { return "保持唤醒" }
             return running.activeModeTitle
         }()
 
         let secondaryText: String = {
             if sleepControl.state == .starting || sleepControl.isClosedLidTransitionInFlight {
-                return "正在配置合盖继续运行…"
+                return "正在启用合盖不休眠…"
             }
             if sleepControl.state == .stopping { return "正在恢复默认休眠…" }
             if isUnconfirmed { return "后台服务将自动重试" }
             guard let running else {
-                return "\(prefs.defaultQuickMode.shortLabel) · \(prefs.defaultDuration.shortLabel)"
+                return "未开启"
             }
-            return running.remainingTimeLabel(at: tick)
+            if running.isTimed {
+                return running.remainingTimeLabel(at: tick, nowDate: sleepControl.currentDate)
+            }
+            if running.isClosedLidActive {
+                return "\(running.screenBehaviorLabel) · 持续开启"
+            }
+            return running.mode == .preventIdle ? "允许息屏 · 持续开启" : "持续开启"
         }()
 
         let toggleBinding = Binding<Bool>(
@@ -555,17 +761,32 @@ struct SleepControlPopoverSection: View {
             }
         )
 
+        let isHeaderHighlighted = headerHovered && !isBusy
+        let headerIconShape = RoundedRectangle(cornerRadius: 6.76, style: .continuous)
+
         return HStack(alignment: .center, spacing: 8) {
             Button {
                 guard !isBusy else { return }
                 handlePrimaryToggle(turnOn: running == nil, prefs: prefs)
             } label: {
                 HStack(alignment: .center, spacing: 8) {
-                    BrandSymbol(
-                        systemImage: headerSymbol(running: running, isUnconfirmed: isUnconfirmed),
-                        tint: iconTint,
-                        size: 26
-                    )
+                    Image(systemName: headerSymbol(running: running, isUnconfirmed: isUnconfirmed))
+                        .font(.system(size: 26 * 0.48, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(iconTint)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp.byLayer))
+                        .frame(width: 26, height: 26)
+                        .background(
+                            iconTint.opacity(
+                                isHeaderHighlighted
+                                    ? (scheme == .dark ? 0.25 : 0.17)
+                                    : (scheme == .dark ? 0.16 : 0.10)
+                            ),
+                            in: headerIconShape
+                        )
+                        .scaleEffect(isHeaderHighlighted && !reduceMotion ? 1.045 : 1.0)
+                        .accessibilityHidden(true)
+
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(primaryTitle)
                             .font(.system(size: 12.5, weight: .semibold))
@@ -573,20 +794,24 @@ struct SleepControlPopoverSection: View {
                             .lineLimit(1)
                         Text(secondaryText)
                             .font(BBType.caption.monospacedDigit())
-                            .foregroundStyle(running != nil ? accent : Color.secondary)
+                            .foregroundStyle(
+                                running != nil
+                                    ? accent
+                                    : Color.secondary.opacity(isHeaderHighlighted ? 1.0 : 0.86)
+                            )
                             .lineLimit(1)
+                            .minimumScaleFactor(0.92)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 1)
                 .padding(.trailing, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(headerHovered && !isBusy ? Color.primary.opacity(scheme == .dark ? 0.065 : 0.04) : .clear)
-                )
                 .contentShape(Rectangle())
+                .animation(reduceMotion ? nil : ProductMotion.hover, value: isHeaderHighlighted)
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: iconTint)
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: running != nil)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ProductPressStyle())
             .disabled(isBusy)
             .onHover { headerHovered = $0 }
             .accessibilityLabel(running == nil ? "开启休眠控制" : "停止休眠控制")
@@ -608,29 +833,44 @@ struct SleepControlPopoverSection: View {
             }
 
             Button {
+                let nextExpanded = !isExpanded
                 if reduceMotion {
-                    expanded.toggle()
+                    setExpanded(nextExpanded)
                 } else {
                     withAnimation(PopoverMotion.drawer) {
-                        expanded.toggle()
+                        setExpanded(nextExpanded)
                     }
                 }
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(chevronHovered || expanded ? Color.bbInk : Color.secondary)
-                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                    .foregroundStyle(chevronHovered || isExpanded ? Color.bbInk : Color.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
                     .frame(width: 22, height: 22)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(chevronHovered ? Color.primary.opacity(scheme == .dark ? 0.11 : 0.07) : .clear)
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .fill(
+                                chevronHovered
+                                    ? (scheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.72))
+                                    : .clear
+                            )
                     )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .strokeBorder(
+                                chevronHovered
+                                    ? (scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07))
+                                    : .clear,
+                                lineWidth: 0.5
+                            )
+                    }
                     .contentShape(Rectangle())
+                    .animation(reduceMotion ? nil : ProductMotion.hover, value: chevronHovered)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ProductPressStyle())
             .geometryGroup()
             .onHover { chevronHovered = $0 }
-            .accessibilityLabel(expanded ? "收起休眠控制选项" : "展开模式与定时选项")
+            .accessibilityLabel(isExpanded ? "收起休眠控制选项" : "展开模式与定时选项")
         }
         .geometryGroup()
     }
@@ -644,43 +884,58 @@ struct SleepControlPopoverSection: View {
         }
     }
 
-    private func selectMode(
-        _ mode: SleepControlMode,
+    private func setScreenKeepOn(
+        _ keepOn: Bool,
         prefs: SleepControlPreferences,
         runningSession: SleepControlController.Session?
     ) {
-        if let quickMode = mode.quickWakeMode {
-            prefs.defaultQuickMode = quickMode
-        }
-        if let running = runningSession {
-            guard running.mode != mode else { return }
-            let config = SleepControlSessionConfig(
-                mode: mode,
-                closedLidSleepExternalDisplay: prefs.closedLidSleepExternalDisplay,
-                duration: running.presetDuration
-            )
-            Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: true) }
-        } else {
-            let config = SleepControlSessionConfig(
-                mode: mode,
-                closedLidSleepExternalDisplay: prefs.closedLidSleepExternalDisplay,
-                duration: prefs.defaultDuration
-            )
-            Task { await sleepControl.start(config) }
-        }
+        prefs.keepDisplayOn = keepOn
+        guard let running = runningSession else { return }
+        let targetMode: SleepControlMode = running.isClosedLidActive
+            ? .keepAwakeClosedLid
+            : (keepOn ? .keepDisplayOn : .preventIdle)
+        let config = SleepControlSessionConfig(
+            mode: targetMode,
+            closedLidSleepExternalDisplay: !keepOn,
+            schedule: running.schedule
+        )
+        Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: true) }
     }
 
-    private func modeSubtitle(_ mode: SleepControlMode, closedLidBusy: Bool) -> String {
-        switch mode {
-        case .preventIdle:
-            return "开盖防休眠 · 屏幕可自动灭"
-        case .keepDisplayOn:
-            return "开盖防休眠 · 屏幕保持亮屏"
-        case .keepAwakeClosedLid:
-            if sleepControl.state == .stopping {
-                return "正在恢复默认休眠…"
+    private func setClosedLidEnabled(
+        _ enabled: Bool,
+        prefs: SleepControlPreferences,
+        runningSession: SleepControlController.Session?
+    ) {
+        let keepOn = runningSession?.isDisplayKeptOn ?? prefs.keepDisplayOn
+        let sleepDisplayWhenClosed = !keepOn
+        prefs.closedLidSleepExternalDisplay = sleepDisplayWhenClosed
+
+        if enabled {
+            if let running = runningSession {
+                guard !running.isClosedLidActive else { return }
+                let config = SleepControlSessionConfig(
+                    mode: .keepAwakeClosedLid,
+                    closedLidSleepExternalDisplay: sleepDisplayWhenClosed,
+                    schedule: running.schedule
+                )
+                Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: true) }
+            } else {
+                let config = SleepControlSessionConfig(
+                    mode: .keepAwakeClosedLid,
+                    closedLidSleepExternalDisplay: sleepDisplayWhenClosed,
+                    duration: prefs.defaultDuration
+                )
+                Task { await sleepControl.start(config) }
             }
-            return closedLidBusy ? "正在授权并配置后台辅助服务…" : "插电或离电合盖均不休眠"
+        } else {
+            guard let running = runningSession, running.isClosedLidActive else { return }
+            let config = SleepControlSessionConfig(
+                mode: keepOn ? .keepDisplayOn : .preventIdle,
+                closedLidSleepExternalDisplay: sleepDisplayWhenClosed,
+                schedule: running.schedule
+            )
+            Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: true) }
         }
     }
 
@@ -689,135 +944,156 @@ struct SleepControlPopoverSection: View {
         runningSession: SleepControlController.Session?,
         isBusy: Bool
     ) -> some View {
-        let availableModes = SleepControlMode.availableModes(for: sleepControl.capability)
         let closedLidBusy = sleepControl.isClosedLidTransitionInFlight
             || sleepControl.isHelperBusy
             || sleepControl.state == .starting
             || sleepControl.state == .stopping
-        let hintMode = runningSession?.mode ?? prefs.defaultQuickMode.sleepControlMode
-        let scenarioHint = sleepControl.scenarioHint(
-            for: hintMode,
-            isRunning: runningSession != nil
-        )
+        let isClosedLidRunning = runningSession?.isClosedLidActive == true
+        let keepDisplayOn = runningSession?.isDisplayKeptOn ?? prefs.keepDisplayOn
+        let activeTint: Color = isClosedLidRunning ? .bbAmber : .bbBlue
         // 页脚固定按当前机型能力展示统一保护策略，避免开关零特权模式时「或过热」来回闪动。
         let protectionSummary = sleepControl.protectionSummary(for: nil)
-        let isClosedLidRunning = runningSession?.isClosedLidActive == true
+
+        let closedLidSubtitle: String = {
+            if sleepControl.state == .stopping {
+                return "正在恢复默认休眠…"
+            }
+            if closedLidBusy {
+                return "正在配置后台服务…"
+            }
+            return keepDisplayOn ? "合盖保持亮屏，不进入休眠" : "合盖立即息屏，后台继续运行"
+        }()
+
+        let closedLidBinding = Binding<Bool>(
+            get: { isClosedLidRunning },
+            set: { newValue in
+                setClosedLidEnabled(newValue, prefs: prefs, runningSession: runningSession)
+            }
+        )
 
         return VStack(alignment: .leading, spacing: 8) {
-            // 1. 三选一互斥意图模式（桌面机型隐藏合盖继续运行）
-            VStack(spacing: 4) {
-                ForEach(availableModes) { mode in
-                    let isModeActive = runningSession?.mode == mode
-                    let isDefaultQuickWhenOff = runningSession == nil
-                        && mode == prefs.defaultQuickMode.sleepControlMode
-                    let isLoadingRow = mode.requiresClosedLidHelper && closedLidBusy
-
-                    SleepModeOptionRow(
-                        title: mode.title,
-                        subtitle: modeSubtitle(mode, closedLidBusy: closedLidBusy),
-                        symbolName: mode.symbolName,
-                        tint: mode.requiresClosedLidHelper ? .bbAmber : .bbBlue,
-                        isActive: isModeActive,
-                        isDefaultBadgeVisible: isDefaultQuickWhenOff,
-                        isLoading: isLoadingRow,
-                        isDisabled: isBusy || isLoadingRow
-                    ) {
-                        selectMode(mode, prefs: prefs, runningSession: runningSession)
-                    }
-                }
+            // 1. 屏幕策略：允许息屏 / 保持常亮（单滑块弹簧跟手滑移 + 悬停微反馈，与主窗口分段器动效统一）
+            HStack(alignment: .center, spacing: 8) {
+                Text("屏幕")
+                    .font(BBType.captionMedium)
+                    .foregroundStyle(Color.bbInk)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                PopoverSegmentedControl(
+                    selection: Binding(
+                        get: { keepDisplayOn },
+                        set: { setScreenKeepOn($0, prefs: prefs, runningSession: runningSession) }
+                    ),
+                    options: [
+                        ProductSegment(false, "允许息屏"),
+                        ProductSegment(true, "保持常亮"),
+                    ],
+                    selectedTint: activeTint,
+                    height: 22,
+                    horizontalPadding: 10,
+                    expandsEqually: false,
+                    disabled: isBusy
+                )
             }
 
-            // 2. 实时环境一句话提示（固定预留 2 行空间，消除开关或切模式时 1↔2 行换行跳高）
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 5) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isClosedLidRunning ? Color.bbAmber : .secondary)
-                        .padding(.top, 1.5)
-                    Text(scenarioHint)
-                        .font(BBType.micro)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2, reservesSpace: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 2)
-
-                // 仅在支持合盖且检测到外接显示器时常驻展示该开关（切模式/开关机 0px 跳动；无外接屏完全隐藏）。
-                if sleepControl.capability.supportsClosedLid && sleepControl.hasExternalDisplay {
-                    let sleepExternalBinding = Binding<Bool>(
-                        get: {
-                            if let running = runningSession, running.isClosedLidActive {
-                                return running.closedLidSleepExternalDisplay
-                            }
-                            return prefs.closedLidSleepExternalDisplay
-                        },
-                        set: { newValue in
-                            prefs.closedLidSleepExternalDisplay = newValue
-                            if let running = runningSession, running.isClosedLidActive {
-                                let config = SleepControlSessionConfig(
-                                    mode: .keepAwakeClosedLid,
-                                    closedLidSleepExternalDisplay: newValue,
-                                    duration: running.presetDuration
-                                )
-                                Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: true) }
-                            }
-                        }
-                    )
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("合盖时息屏外接屏")
-                            .font(BBType.captionMedium)
-                            .foregroundStyle(isClosedLidRunning ? Color.bbInk : Color.secondary)
+            // 2. 合盖不休眠独立开关（MacBook 常驻展示，有无外接屏均 0px 跳动，状态切换柔滑过渡）
+            if sleepControl.capability.supportsClosedLid {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isClosedLidRunning ? Color.bbAmber : Color.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            (isClosedLidRunning ? Color.bbAmber : Color.primary).opacity(
+                                isClosedLidRunning
+                                    ? (scheme == .dark ? 0.22 : 0.14)
+                                    : (scheme == .dark ? 0.08 : 0.055)
+                            ),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("合盖不休眠")
+                            .font(.system(size: 12, weight: isClosedLidRunning ? .semibold : .medium))
+                            .foregroundStyle(Color.bbInk)
                             .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Toggle("", isOn: sleepExternalBinding)
+                        Text(closedLidSubtitle)
+                            .font(BBType.micro)
+                            .foregroundStyle(isClosedLidRunning ? Color.bbAmber : Color.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    ZStack {
+                        Toggle("", isOn: closedLidBinding)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.small)
-                            .disabled(isBusy)
-                            .accessibilityLabel("合盖时息屏外接屏")
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(
-                                isClosedLidRunning
-                                    ? Color.bbAmber.opacity(scheme == .dark ? 0.11 : 0.065)
-                                    : Color.primary.opacity(scheme == .dark ? 0.04 : 0.03)
-                            )
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(
-                                isClosedLidRunning
-                                    ? Color.bbAmber.opacity(scheme == .dark ? 0.28 : 0.18)
-                                    : Color.primary.opacity(scheme == .dark ? 0.075 : 0.055),
-                                lineWidth: 0.6
-                            )
+                            .opacity(closedLidBusy ? 0 : 1)
+                            .allowsHitTesting(!closedLidBusy && !isBusy)
+                            .accessibilityLabel("合盖不休眠")
+                        if closedLidBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            isClosedLidRunning
+                                ? Color.bbAmber.opacity(scheme == .dark ? 0.14 : 0.08)
+                                : Color.primary.opacity(scheme == .dark ? 0.035 : 0.028)
+                        )
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isClosedLidRunning
+                                ? Color.bbAmber.opacity(scheme == .dark ? 0.34 : 0.24)
+                                : Color.primary.opacity(scheme == .dark ? 0.075 : 0.055),
+                            lineWidth: 0.65
+                        )
+                }
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: isClosedLidRunning)
             }
 
             Divider().opacity(0.32)
 
             // 3. 快捷定时芯片（不覆盖设置页的默认时长）
+            let chipTint: Color = activeTint
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
+                HStack(alignment: .center, spacing: 6) {
                     Text("定时")
                         .font(BBType.micro)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(
-                        runningSession == nil
-                            ? "点击直接开启"
-                            : (runningSession?.isTimed == true ? "点击切换定时或常开" : "当前常开，可快捷定时")
-                    )
-                    .font(BBType.micro)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let running = runningSession, running.isTimed {
+                        HStack(spacing: 4) {
+                            quickExtendPill(label: "+15分", seconds: 900, tint: chipTint, isBusy: isBusy)
+                            quickExtendPill(label: "+30分", seconds: 1800, tint: chipTint, isBusy: isBusy)
+                        }
+                    } else {
+                        Text(runningSession == nil ? "点击直接开启" : "当前常开")
+                            .font(BBType.micro)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
+                .frame(height: 20)
 
-                durationGrid(prefs: prefs, runningSession: runningSession, isBusy: isBusy)
+                durationGrid(prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+
+                if isCustomTimerExpanded {
+                    customTimerSubWell(
+                        prefs: prefs,
+                        runningSession: runningSession,
+                        isBusy: isBusy,
+                        chipTint: chipTint
+                    )
+                    .transition(.opacity)
+                }
             }
 
             Divider().opacity(0.28)
@@ -837,20 +1113,64 @@ struct SleepControlPopoverSection: View {
         }
     }
 
+    private func quickExtendPill(
+        label: String,
+        seconds: Int,
+        tint: Color,
+        isBusy: Bool
+    ) -> some View {
+        let disabled = isBusy || !sleepControl.canExtendRunningSession
+        return PopoverInteractivePill(
+            title: label,
+            font: .system(size: 10, weight: .semibold, design: .rounded).monospacedDigit(),
+            tint: tint,
+            style: .tintedAction,
+            height: 18,
+            cornerRadius: 6,
+            horizontalPadding: 7,
+            expandsHorizontally: false,
+            disabled: disabled
+        ) {
+            Task { await sleepControl.extendRunningSession(by: seconds) }
+        }
+        .accessibilityLabel("延长\(seconds / 60)分钟")
+    }
+
+    private func applySchedule(
+        _ schedule: WakeTimerSchedule,
+        prefs: SleepControlPreferences,
+        runningSession: SleepControlController.Session?
+    ) {
+        if let running = runningSession {
+            let config = SleepControlSessionConfig(
+                mode: running.mode,
+                closedLidSleepExternalDisplay: running.closedLidSleepExternalDisplay,
+                schedule: schedule
+            )
+            Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: false) }
+        } else {
+            let config = prefs.makeQuickSessionConfig(schedule: schedule)
+            Task { await sleepControl.start(config) }
+        }
+        collapseCustomTimerEditor()
+    }
+
     private func durationGrid(
         prefs: SleepControlPreferences,
         runningSession: SleepControlController.Session?,
-        isBusy: Bool
+        isBusy: Bool,
+        chipTint: Color
     ) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 5) {
-                durationChip(.indefinite, prefs: prefs, runningSession: runningSession, isBusy: isBusy)
-                durationChip(.halfHour, prefs: prefs, runningSession: runningSession, isBusy: isBusy)
-                durationChip(.oneHour, prefs: prefs, runningSession: runningSession, isBusy: isBusy)
+                durationChip(.indefinite, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                durationChip(.halfHour, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                durationChip(.oneHour, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
             }
             HStack(spacing: 5) {
-                durationChip(.twoHours, prefs: prefs, runningSession: runningSession, isBusy: isBusy)
-                durationChip(.fourHours, prefs: prefs, runningSession: runningSession, isBusy: isBusy)
+                durationChip(.twoHours, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                durationChip(.fourHours, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                customDurationChip(runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
             }
         }
     }
@@ -859,57 +1179,341 @@ struct SleepControlPopoverSection: View {
         _ duration: WakeDuration,
         prefs: SleepControlPreferences,
         runningSession: SleepControlController.Session?,
-        isBusy: Bool
+        isBusy: Bool,
+        chipTint: Color
     ) -> some View {
         let isActiveChip: Bool = if let running = runningSession {
-            running.presetDuration == duration
+            running.activePreset == duration
         } else {
             prefs.defaultDuration == duration
         }
-        let chipTint: Color = (runningSession?.isClosedLidActive == true) ? .bbAmber : .bbBlue
         let highlightFilled = runningSession != nil && isActiveChip
 
-        return Button {
+        return PopoverInteractivePill(
+            title: duration.label,
+            font: isActiveChip ? BBType.captionMedium : BBType.caption,
+            tint: chipTint,
+            style: highlightFilled ? .activeFilled : (isActiveChip ? .selectedOutline : .neutral),
+            height: 24,
+            cornerRadius: 7,
+            horizontalPadding: 4,
+            expandsHorizontally: true,
+            minimumScaleFactor: 0.84,
+            disabled: isBusy
+        ) {
             // 快捷定时直接作用于本次会话，不覆盖设置页的“默认常开”偏好。
-            if let running = runningSession {
-                let config = SleepControlSessionConfig(
-                    mode: running.mode,
-                    closedLidSleepExternalDisplay: running.closedLidSleepExternalDisplay,
-                    duration: duration
-                )
-                Task { await sleepControl.updateRunningSession(to: config, preserveDeadline: false) }
-            } else {
-                let config = prefs.makeQuickSessionConfig(duration: duration)
-                Task { await sleepControl.start(config) }
-            }
-        } label: {
-            Text(duration.label)
-                .font(isActiveChip ? BBType.captionMedium : BBType.caption)
-                .foregroundStyle(isActiveChip ? chipTint : Color.bbInk.opacity(0.86))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            highlightFilled
-                                ? chipTint.opacity(scheme == .dark ? 0.24 : 0.14)
-                                : Color.primary.opacity(scheme == .dark ? 0.065 : 0.045)
-                        )
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(
-                            isActiveChip
-                                ? chipTint.opacity(scheme == .dark ? 0.50 : 0.36)
-                                : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06),
-                            lineWidth: 0.65
-                        )
-                }
+            applySchedule(.from(duration), prefs: prefs, runningSession: runningSession)
         }
-        .buttonStyle(ProductPressStyle())
-        .disabled(isBusy)
         .accessibilityAddTraits(isActiveChip ? .isSelected : [])
         .accessibilityLabel(runningSession == nil ? "按\(duration.label)开启" : "切换为\(duration.label)")
+    }
+
+    private func customDurationChip(
+        runningSession: SleepControlController.Session?,
+        isBusy: Bool,
+        chipTint: Color
+    ) -> some View {
+        let activeCustomLabel = runningSession?.customChipLabel(nowDate: sleepControl.currentDate)
+        let title = activeCustomLabel ?? "自定义…"
+        let isCustomActive = activeCustomLabel != nil
+        let isHighlighted = isCustomActive || isCustomTimerExpanded
+
+        let pillStyle: PopoverInteractivePill.Style = if isCustomActive {
+            .activeFilled
+        } else if isCustomTimerExpanded {
+            .expandedSoft
+        } else {
+            .neutral
+        }
+
+        return PopoverInteractivePill(
+            title: title,
+            font: isHighlighted ? BBType.captionMedium.monospacedDigit() : BBType.caption,
+            tint: chipTint,
+            style: pillStyle,
+            height: 24,
+            cornerRadius: 7,
+            horizontalPadding: 4,
+            expandsHorizontally: true,
+            minimumScaleFactor: 0.82,
+            disabled: isBusy
+        ) {
+            let nextOpen = !isCustomTimerExpanded
+            if nextOpen {
+                syncCustomDraftFromSession()
+            }
+            if reduceMotion {
+                setCustomTimerExpanded(nextOpen)
+            } else {
+                withAnimation(PopoverMotion.drawer) {
+                    setCustomTimerExpanded(nextOpen)
+                }
+            }
+        }
+        .accessibilityAddTraits(isCustomActive ? .isSelected : [])
+        .accessibilityLabel(isCustomActive ? "自定义定时：\(title)" : "展开自定义定时")
+    }
+
+    private func customTimerSubWell(
+        prefs: SleepControlPreferences,
+        runningSession: SleepControlController.Session?,
+        isBusy: Bool,
+        chipTint: Color
+    ) -> some View {
+        let totalCustomSeconds = customHours * 3_600 + customMinutes * 60
+        let canApplyDuration = totalCustomSeconds >= SleepControlPolicy.validTimerSecondsRange.lowerBound
+            && totalCustomSeconds <= SleepControlPolicy.validTimerSecondsRange.upperBound
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // 紧凑双段切换：按时长 | 到时间（与上方屏幕分段器共享单滑块弹簧动效）
+            PopoverSegmentedControl(
+                selection: Binding(
+                    get: { customTab },
+                    set: { tab in
+                        if reduceMotion {
+                            customTab = tab
+                        } else {
+                            withAnimation(PopoverMotion.drawer) {
+                                customTab = tab
+                            }
+                        }
+                    }
+                ),
+                options: CustomTimerTab.allCases.map { ProductSegment($0, $0.rawValue) },
+                selectedTint: Color.bbInk,
+                height: 21,
+                horizontalPadding: 6,
+                expandsEqually: true,
+                disabled: false
+            )
+
+            if customTab == .duration {
+                VStack(alignment: .leading, spacing: 8) {
+                    // 快捷补充时长胶囊：15 分钟 & 8 小时
+                    HStack(spacing: 5) {
+                        Text("快捷")
+                            .font(BBType.micro)
+                            .foregroundStyle(.secondary)
+                        quickCustomPresetPill(.fifteenMinutes, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                        quickCustomPresetPill(.eightHours, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
+                        Spacer(minLength: 0)
+                    }
+
+                    // 小时（0–24）与分钟（0–55，步长 5）紧凑步进器 + 应用按钮
+                    HStack(spacing: 5) {
+                        compactStepper(
+                            valueText: "\(customHours) 时",
+                            canDecrement: customHours > 0,
+                            canIncrement: customHours < 24,
+                            decrement: {
+                                customHours = max(0, customHours - 1)
+                                if customHours == 0 && customMinutes == 0 {
+                                    customMinutes = 5
+                                }
+                            },
+                            increment: {
+                                customHours = min(24, customHours + 1)
+                                if customHours == 24 {
+                                    customMinutes = 0
+                                }
+                            },
+                            decrementLabel: "减少 1 小时",
+                            incrementLabel: "增加 1 小时"
+                        )
+
+                        compactStepper(
+                            valueText: "\(customMinutes) 分",
+                            canDecrement: customHours > 0 ? customMinutes > 0 : customMinutes > 5,
+                            canIncrement: customHours < 24 && customMinutes < 55,
+                            decrement: {
+                                let floorMinute = customHours == 0 ? 5 : 0
+                                customMinutes = max(floorMinute, customMinutes - 5)
+                            },
+                            increment: {
+                                guard customHours < 24 else { return }
+                                customMinutes = min(55, customMinutes + 5)
+                            },
+                            decrementLabel: "减少 5 分钟",
+                            incrementLabel: "增加 5 分钟"
+                        )
+
+                        Spacer(minLength: 2)
+
+                        applyCustomButton(tint: chipTint, disabled: isBusy || !canApplyDuration) {
+                            let clamped = SleepControlPolicy.clampedTimerSeconds(totalCustomSeconds)
+                            applySchedule(
+                                .duration(seconds: clamped, preset: nil),
+                                prefs: prefs,
+                                runningSession: runningSession
+                            )
+                        }
+                    }
+                }
+                .transition(.opacity)
+            } else {
+                let now = sleepControl.currentDate
+                let calendar = Calendar.current
+                let picked = calendar.dateComponents([.hour, .minute], from: customTargetTime)
+                let resolvedTarget = SleepControlPolicy.resolveNextClockTarget(
+                    hour: picked.hour ?? 0,
+                    minute: picked.minute ?? 0,
+                    now: now,
+                    calendar: calendar
+                )
+                let deltaSeconds = max(60, resolvedTarget.timeIntervalSince(now))
+                let rawClock = SleepControlPolicy.formattedClockTime(
+                    resolvedTarget,
+                    relativeTo: now,
+                    calendar: calendar,
+                    compact: false
+                )
+                let dayClockPrefix = calendar.isDate(resolvedTarget, inSameDayAs: now)
+                    ? "今天 \(rawClock)"
+                    : rawClock
+                let approxDuration = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: deltaSeconds)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("结束时间")
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        DatePicker(
+                            "",
+                            selection: $customTargetTime,
+                            displayedComponents: .hourAndMinute
+                        )
+                        .labelsHidden()
+                        .datePickerStyle(.stepperField)
+                        .controlSize(.small)
+                        .fixedSize()
+
+                        applyCustomButton(tint: chipTint, disabled: isBusy) {
+                            let commitNow = sleepControl.currentDate
+                            let commitPicked = calendar.dateComponents([.hour, .minute], from: customTargetTime)
+                            let targetDate = SleepControlPolicy.resolveNextClockTarget(
+                                hour: commitPicked.hour ?? 0,
+                                minute: commitPicked.minute ?? 0,
+                                now: commitNow,
+                                calendar: calendar
+                            )
+                            applySchedule(
+                                .until(targetDate: targetDate),
+                                prefs: prefs,
+                                runningSession: runningSession
+                            )
+                        }
+                    }
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(chipTint)
+                        Text("\(dayClockPrefix) · 约 \(approxDuration)")
+                            .font(BBType.micro.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.045 : 0.032))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    chipTint.opacity(scheme == .dark ? 0.24 : 0.16),
+                    lineWidth: 0.6
+                )
+        }
+    }
+
+    private func quickCustomPresetPill(
+        _ duration: WakeDuration,
+        prefs: SleepControlPreferences,
+        runningSession: SleepControlController.Session?,
+        isBusy: Bool,
+        chipTint: Color
+    ) -> some View {
+        let isActive = runningSession?.activePreset == duration
+        return PopoverInteractivePill(
+            title: duration.label,
+            font: .system(size: 10.5, weight: isActive ? .semibold : .medium),
+            tint: chipTint,
+            style: isActive ? .activeFilled : .neutral,
+            height: 20,
+            cornerRadius: 6.5,
+            horizontalPadding: 8,
+            expandsHorizontally: false,
+            disabled: isBusy
+        ) {
+            applySchedule(.from(duration), prefs: prefs, runningSession: runningSession)
+        }
+    }
+
+    private func compactStepper(
+        valueText: String,
+        canDecrement: Bool,
+        canIncrement: Bool,
+        decrement: @escaping () -> Void,
+        increment: @escaping () -> Void,
+        decrementLabel: String,
+        incrementLabel: String
+    ) -> some View {
+        HStack(spacing: 0) {
+            PopoverIconControlButton(
+                systemImage: "minus",
+                enabled: canDecrement,
+                accessibilityLabel: decrementLabel,
+                action: decrement
+            )
+
+            Text(valueText)
+                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(Color.bbInk)
+                .contentTransition(.numericText())
+                .frame(minWidth: 36)
+                .lineLimit(1)
+
+            PopoverIconControlButton(
+                systemImage: "plus",
+                enabled: canIncrement,
+                accessibilityLabel: incrementLabel,
+                action: increment
+            )
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.048))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.07), lineWidth: 0.6)
+        }
+    }
+
+    private func applyCustomButton(
+        tint: Color,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        PopoverInteractivePill(
+            title: "应用",
+            font: .system(size: 11, weight: .semibold),
+            tint: tint,
+            style: .tintedAction,
+            height: 22,
+            cornerRadius: 6.5,
+            horizontalPadding: 10,
+            expandsHorizontally: false,
+            disabled: disabled,
+            action: action
+        )
     }
 
     private func noticeBanner(text: String, tint: Color, dismiss: (() -> Void)?) -> some View {
@@ -924,126 +1528,289 @@ struct SleepControlPopoverSection: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             if let dismiss {
-                Button(action: dismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭提示")
+                PopoverIconControlButton(
+                    systemImage: "xmark",
+                    iconSize: 9,
+                    frameSize: CGSize(width: 18, height: 18),
+                    cornerRadius: 5,
+                    enabled: true,
+                    accessibilityLabel: "关闭提示",
+                    action: dismiss
+                )
             }
         }
         .productWell(tint: tint, padding: 8)
     }
 }
 
-/// 抽屉内单条互斥意图模式选择行（原生 Control Center 列表质感，清晰区分运行中 / 悬停 / 默认快启 / 授权加载态）。
-private struct SleepModeOptionRow: View {
-    let title: String
-    let subtitle: String
-    let symbolName: String
-    let tint: Color
-    let isActive: Bool
-    let isDefaultBadgeVisible: Bool
-    let isLoading: Bool
-    let isDisabled: Bool
-    let action: () -> Void
+// MARK: - 浮窗统一微交互原语（与主窗口 ProductMotion / ProductSegmentedControl 动效打通）
 
-    @State private var hovered = false
+private struct PopoverSegmentBoundsKey<Value: Hashable>: PreferenceKey {
+    static var defaultValue: [Value: Anchor<CGRect>] { [:] }
+    static func reduce(
+        value: inout [Value: Anchor<CGRect>],
+        nextValue: () -> [Value: Anchor<CGRect>]
+    ) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 浮窗紧凑分段控制器：单实例滑块随 `ProductMotion.pillGlide` 顺滑跟手滑移 + 悬停微光 + 按压反馈。
+private struct PopoverSegmentedControl<Value: Hashable>: View {
+    @Binding var selection: Value
+    let options: [ProductSegment<Value>]
+    var selectedTint: Color
+    var height: CGFloat
+    var horizontalPadding: CGFloat
+    var expandsEqually: Bool
+    var disabled: Bool
+
+    private final class LayoutGate {
+        var settled = false
+    }
+
+    @State private var hoveredOption: Value?
+    @State private var layoutGate = LayoutGate()
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let fill: Color = if isActive {
-            tint.opacity(scheme == .dark ? 0.18 : 0.10)
-        } else if isLoading {
-            tint.opacity(scheme == .dark ? 0.12 : 0.07)
-        } else if hovered && !isDisabled {
-            Color.primary.opacity(scheme == .dark ? 0.08 : 0.05)
-        } else {
-            Color.primary.opacity(scheme == .dark ? 0.03 : 0.024)
-        }
-
-        let border: Color = if isActive {
-            tint.opacity(scheme == .dark ? 0.44 : 0.30)
-        } else if isLoading {
-            tint.opacity(scheme == .dark ? 0.30 : 0.20)
-        } else if hovered && !isDisabled {
-            Color.primary.opacity(scheme == .dark ? 0.14 : 0.095)
-        } else {
-            Color.primary.opacity(scheme == .dark ? 0.065 : 0.048)
-        }
-
-        Button {
-            guard !isDisabled, !isLoading else { return }
-            action()
-        } label: {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: symbolName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isActive || isLoading || hovered ? tint : tint.opacity(0.84))
-                    .frame(width: 22, height: 22)
-                    .background(
-                        tint.opacity(
-                            isActive
-                                ? (scheme == .dark ? 0.26 : 0.16)
-                                : (scheme == .dark ? 0.14 : 0.095)
-                        ),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(Color.bbInk)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(BBType.micro)
-                        .foregroundStyle(isActive ? Color.bbInk.opacity(0.68) : Color.secondary)
-                        .lineLimit(1)
+        HStack(spacing: 2) {
+            ForEach(options) { option in
+                let isSelected = selection == option.value
+                let isHovered = hoveredOption == option.value && !isSelected && !disabled
+                Button {
+                    guard !disabled, selection != option.value else { return }
+                    withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
+                        selection = option.value
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(
+                            isSelected
+                                ? selectedTint
+                                : (isHovered ? Color.bbInk.opacity(0.84) : Color.secondary)
+                        )
+                        .padding(.horizontal, horizontalPadding)
+                        .frame(
+                            maxWidth: expandsEqually ? .infinity : nil,
+                            minHeight: height,
+                            maxHeight: height
+                        )
+                        .contentShape(Rectangle())
+                        .animation(reduceMotion ? nil : ProductMotion.selection, value: isSelected)
+                        .animation(reduceMotion ? nil : ProductMotion.selection, value: selectedTint)
+                        .animation(reduceMotion ? nil : ProductMotion.hover, value: isHovered)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(ProductPressStyle())
+                .disabled(disabled)
+                .anchorPreference(key: PopoverSegmentBoundsKey<Value>.self, value: .bounds) { [option.value: $0] }
+                .onHover { hoveredOption = $0 ? option.value : (hoveredOption == option.value ? nil : hoveredOption) }
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .backgroundPreferenceValue(PopoverSegmentBoundsKey<Value>.self) { anchors in
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    if let hovered = hoveredOption, hovered != selection, !disabled, let anchor = anchors[hovered] {
+                        let rect = proxy[anchor]
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(scheme == .dark ? Color.white.opacity(0.065) : Color.white.opacity(0.55))
+                            .frame(width: rect.width, height: rect.height)
+                            .offset(x: rect.minX, y: rect.minY)
+                            .transition(.opacity)
+                    }
 
-                // 固定右侧标识槽宽高，避免「默认」胶囊 / 勾选图标 / 加载转圈切换时推动文案或微变行高。
-                ZStack(alignment: .trailing) {
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(width: 16, height: 16)
-                    } else if isActive {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(tint)
-                    } else if isDefaultBadgeVisible {
-                        Text("默认")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 2)
-                            .background(
-                                Color.primary.opacity(scheme == .dark ? 0.085 : 0.055),
-                                in: Capsule()
+                    if let anchor = anchors[selection] {
+                        let rect = proxy[anchor]
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(scheme == .dark ? Color(red: 0.24, green: 0.25, blue: 0.28) : Color.white)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(
+                                        scheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.055),
+                                        lineWidth: 0.5
+                                    )
+                            }
+                            .shadow(
+                                color: Color.black.opacity(scheme == .dark ? 0.20 : 0.07),
+                                radius: 1.5,
+                                y: 0.5
                             )
+                            .frame(width: rect.width, height: rect.height)
+                            .offset(x: rect.minX, y: rect.minY)
                     }
                 }
-                .frame(width: 34, height: 18, alignment: .trailing)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .animation(reduceMotion ? nil : ProductMotion.pillGlide, value: selection)
+                .animation(reduceMotion ? nil : ProductMotion.hover, value: hoveredOption)
+                .transaction { txn in
+                    if !layoutGate.settled {
+                        txn.animation = nil
+                    }
+                }
             }
-            .frame(minHeight: 30)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 6)
-            .background(fill, in: shape)
-            .overlay {
-                shape.strokeBorder(border, lineWidth: isActive ? 0.75 : 0.6)
+        }
+        .onAppear {
+            guard !layoutGate.settled else { return }
+            let gate = layoutGate
+            DispatchQueue.main.async {
+                gate.settled = true
             }
-            .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : ProductMotion.hover, value: hovered)
+        }
+        .padding(2)
+        .background(
+            scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        )
+    }
+}
+
+/// 浮窗统一芯片/胶囊按钮：悬停微提亮（浅色清透提亮而非发灰变暗）+ 选中态平滑过渡 + 清脆按压回弹。
+private struct PopoverInteractivePill: View {
+    enum Style: Equatable {
+        case neutral
+        case selectedOutline
+        case expandedSoft
+        case activeFilled
+        case tintedAction
+    }
+
+    let title: String
+    let font: Font
+    let tint: Color
+    let style: Style
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let horizontalPadding: CGFloat
+    let expandsHorizontally: Bool
+    var minimumScaleFactor: CGFloat = 1.0
+    let disabled: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let hovered = isHovered && !disabled
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Button(action: action) {
+            Text(title)
+                .font(font)
+                .foregroundStyle(foregroundColor(hovered: hovered))
+                .lineLimit(1)
+                .minimumScaleFactor(minimumScaleFactor)
+                .padding(.horizontal, horizontalPadding)
+                .frame(
+                    maxWidth: expandsHorizontally ? .infinity : nil,
+                    minHeight: height,
+                    maxHeight: height
+                )
+                .background(shape.fill(fillColor(hovered: hovered)))
+                .overlay {
+                    shape.strokeBorder(borderColor(hovered: hovered), lineWidth: 0.65)
+                }
+                .contentShape(shape)
+                .animation(reduceMotion ? nil : ProductMotion.hover, value: hovered)
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: style)
+                .animation(reduceMotion ? nil : ProductMotion.selection, value: tint)
         }
         .buttonStyle(ProductPressStyle())
-        .disabled(isDisabled && !isLoading)
-        .onHover { hovered = $0 && !isDisabled && !isLoading }
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-        .accessibilityLabel(title)
-        .accessibilityHint(subtitle)
+        .disabled(disabled)
+        .onHover { isHovered = $0 }
+    }
+
+    private func foregroundColor(hovered: Bool) -> Color {
+        if disabled && style == .tintedAction {
+            return Color.secondary.opacity(0.6)
+        }
+        switch style {
+        case .neutral:
+            return Color.bbInk.opacity(hovered ? 0.98 : 0.86)
+        case .selectedOutline, .expandedSoft, .activeFilled, .tintedAction:
+            return tint
+        }
+    }
+
+    private func fillColor(hovered: Bool) -> Color {
+        switch style {
+        case .neutral:
+            if hovered {
+                return scheme == .dark ? Color.white.opacity(0.115) : Color.white.opacity(0.76)
+            }
+            return Color.primary.opacity(scheme == .dark ? 0.065 : 0.045)
+        case .selectedOutline:
+            if hovered {
+                return tint.opacity(scheme == .dark ? 0.14 : 0.085)
+            }
+            return Color.primary.opacity(scheme == .dark ? 0.065 : 0.045)
+        case .expandedSoft:
+            return tint.opacity(hovered ? (scheme == .dark ? 0.19 : 0.12) : (scheme == .dark ? 0.13 : 0.08))
+        case .activeFilled:
+            return tint.opacity(hovered ? (scheme == .dark ? 0.30 : 0.19) : (scheme == .dark ? 0.24 : 0.14))
+        case .tintedAction:
+            return tint.opacity(hovered ? (scheme == .dark ? 0.28 : 0.19) : (scheme == .dark ? 0.20 : 0.12))
+        }
+    }
+
+    private func borderColor(hovered: Bool) -> Color {
+        switch style {
+        case .neutral:
+            if hovered {
+                return scheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.11)
+            }
+            return Color.primary.opacity(scheme == .dark ? 0.08 : 0.06)
+        case .selectedOutline, .expandedSoft, .activeFilled:
+            return tint.opacity(hovered ? (scheme == .dark ? 0.62 : 0.48) : (scheme == .dark ? 0.50 : 0.36))
+        case .tintedAction:
+            return tint.opacity(hovered ? (scheme == .dark ? 0.52 : 0.38) : (scheme == .dark ? 0.40 : 0.28))
+        }
+    }
+}
+
+/// 步进器与轻提示关闭按钮的统一悬停/按压原语。
+private struct PopoverIconControlButton: View {
+    let systemImage: String
+    var iconSize: CGFloat = 9
+    var frameSize: CGSize = CGSize(width: 20, height: 22)
+    var cornerRadius: CGFloat = 5.5
+    let enabled: Bool
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let hovered = isHovered && enabled
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(
+                    enabled
+                        ? (hovered ? Color.bbInk : Color.bbInk.opacity(0.84))
+                        : Color.secondary.opacity(0.35)
+                )
+                .frame(width: frameSize.width, height: frameSize.height)
+                .background(
+                    shape.fill(
+                        hovered
+                            ? (scheme == .dark ? Color.white.opacity(0.10) : Color.white.opacity(0.68))
+                            : .clear
+                    )
+                )
+                .contentShape(Rectangle())
+                .animation(reduceMotion ? nil : ProductMotion.hover, value: hovered)
+        }
+        .buttonStyle(ProductPressStyle())
+        .disabled(!enabled)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(accessibilityLabel)
     }
 }

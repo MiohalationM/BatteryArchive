@@ -286,4 +286,29 @@ import Testing
         #expect(sampler.isForegroundReadingActive)
         #expect(!sampler.isComponentPowerPollingActive)
     }
+
+    @Test func surfaceRefreshDecisionDefersFreshReadingsDedupsHandoffAndSamplesStaleOrUnknownImmediately() {
+        // Unknown power source always samples immediately regardless of sample age
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: false, lastSampleAge: nil) == .sampleImmediately)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: false, lastSampleAge: 0.2) == .sampleImmediately)
+
+        // Missing, negative, or non-finite age samples immediately
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: nil) == .sampleImmediately)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: -0.5) == .sampleImmediately)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: .nan) == .sampleImmediately)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: .infinity) == .sampleImmediately)
+
+        // Ultra-recent reading (< 1.5s, e.g. Popover -> MainWindow handoff) skips duplicate sample
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 0.0) == .skipDuplicate)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 1.49) == .skipDuplicate)
+
+        // Fresh reading (1.5s ..< 20s) defers async so frame 0 renders immediately
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 1.5) == .deferAsync)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 10.0) == .deferAsync)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 19.99) == .deferAsync)
+
+        // Stale reading (>= 20s) samples immediately
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 20.0) == .sampleImmediately)
+        #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 45.0) == .sampleImmediately)
+    }
 }

@@ -4,7 +4,7 @@ import IOKit.ps
 import TelemetryCore
 
 final class SleepOverrideService: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.batteryarchive.helper.sleep-override")
+    private let queue = DispatchQueue(label: "io.github.miohalationm.batteryarchive.helper.sleep-override")
     private let store: SleepOverrideRecordStore
     private var session: SleepOverrideSession
     private var timer: DispatchSourceTimer?
@@ -156,7 +156,7 @@ final class SleepOverrideService: @unchecked Sendable {
             let current = readSleepDisabled()
             return disabled ? (current == true) : (current != true)
         }
-        for _ in 0..<10 {
+        for _ in 0..<30 {
             if isApplied() { return true }
             Thread.sleep(forTimeInterval: 0.05)
         }

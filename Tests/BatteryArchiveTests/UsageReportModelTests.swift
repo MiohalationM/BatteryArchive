@@ -173,6 +173,175 @@ import Testing
         #expect(reports.cachedTodayBatterySeconds == nil)
         #expect(reports.displayTodayBatterySeconds == nil)
     }
+
+    @Test func refreshTodayTotalOnlyMatchesFullRefreshWithoutReadingDetailedHistory() async throws {
+        let epoch = UUID()
+        let day1Start = date(1, hour: 9)
+        var storedBucketA = UsageBucket(
+            measurementEpoch: epoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: day1Start,
+            end: day1Start.addingTimeInterval(300)
+        )
+        storedBucketA.screenOnSeconds = 240
+        storedBucketA.screenOffSeconds = 60
+
+        var storedBucketB = UsageBucket(
+            measurementEpoch: epoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: day1Start.addingTimeInterval(300),
+            end: day1Start.addingTimeInterval(600)
+        )
+        storedBucketB.screenOnSeconds = 180
+        storedBucketB.onPowerSeconds = 120
+
+        var day1Summary = UsageDailySummary(bucket: storedBucketA)
+        let includedDay1A = day1Summary.include(storedBucketA)
+        let includedDay1B = day1Summary.include(storedBucketB)
+        #expect(includedDay1A)
+        #expect(includedDay1B)
+
+        // Include other-timezone and other-day summaries to verify strict filtering
+        let shanghaiSummary = summary(at: date(1, hour: 10), zone: "Asia/Shanghai", onPowerSeconds: 240)
+        var day2Bucket = UsageBucket(
+            measurementEpoch: epoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: date(2, hour: 10),
+            end: date(2, hour: 10).addingTimeInterval(300)
+        )
+        day2Bucket.screenOnSeconds = 300
+        var day2Summary = UsageDailySummary(bucket: day2Bucket)
+        let includedDay2 = day2Summary.include(day2Bucket)
+        #expect(includedDay2)
+
+        let stored = [day1Summary, shanghaiSummary, day2Summary]
+
+        var liveBucket = UsageBucket(
+            measurementEpoch: epoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: date(1, hour: 14),
+            end: date(1, hour: 14).addingTimeInterval(240)
+        )
+        liveBucket.screenOnSeconds = 180
+        liveBucket.screenOffSeconds = 60
+        liveBucket.isLive = true
+        let live = [liveBucket]
+        let nowDay1 = date(1, hour: 15)
+
+        let fastHistoryCalls = HistoryReadCount()
+        let fastModel = UsageReportModel(
+            synchronousSummaries: { stored },
+            loadHistory: { _, _ in
+                await fastHistoryCalls.record()
+                return UsageHistoryPage()
+            }
+        )
+        fastModel.timeZoneID = "GMT"
+
+        let fullHistoryCalls = HistoryReadCount()
+        let fullModel = UsageReportModel(
+            synchronousSummaries: { stored },
+            loadHistory: { _, _ in
+                await fullHistoryCalls.record()
+                return UsageHistoryPage()
+            }
+        )
+        fullModel.timeZoneID = "GMT"
+
+        // Fast Popover path computes today's battery seconds synchronously with zero detailed bucket reads
+        fastModel.refreshTodayTotalOnly(live: live, now: nowDay1)
+        await fullModel.refresh(live: live, now: nowDay1)
+
+        #expect(await fastHistoryCalls.count == 0)
+        #expect(await fullHistoryCalls.count == 1)
+        #expect(fastModel.today == nil)
+        #expect(fastModel.summaries.isEmpty)
+        #expect(fastModel.displayTodayBatterySeconds == 720)
+        #expect(fastModel.todayBatterySeconds == 720)
+        #expect(fastModel.displayTodayBatterySeconds == fullModel.displayTodayBatterySeconds)
+
+        // On-power-only evidence publishes exact 0s (not nil), matching full refresh
+        let powerOnlyStored = [summary(at: date(1, hour: 8), zone: "GMT", onPowerSeconds: 240)]
+        let fastPowerOnly = UsageReportModel(
+            synchronousSummaries: { powerOnlyStored },
+            loadHistory: { _, _ in
+                await fastHistoryCalls.record()
+                return UsageHistoryPage()
+            }
+        )
+        fastPowerOnly.timeZoneID = "GMT"
+        let fullPowerOnly = UsageReportModel(
+            synchronousSummaries: { powerOnlyStored },
+            loadHistory: { _, _ in UsageHistoryPage() }
+        )
+        fullPowerOnly.timeZoneID = "GMT"
+
+        fastPowerOnly.refreshTodayTotalOnly(live: [], now: nowDay1)
+        await fullPowerOnly.refresh(live: [], now: nowDay1)
+        #expect(await fastHistoryCalls.count == 0)
+        #expect(fastPowerOnly.displayTodayBatterySeconds == 0)
+        #expect(fastPowerOnly.displayTodayBatterySeconds == fullPowerOnly.displayTodayBatterySeconds)
+
+        // Day rollover clears stale day-1 total and reflects day-2 stored summary
+        fastModel.refreshTodayTotalOnly(live: [], now: date(2, hour: 12))
+        await fullModel.refresh(live: [], now: date(2, hour: 12))
+        #expect(await fastHistoryCalls.count == 0)
+        #expect(fastModel.displayTodayBatterySeconds == 300)
+        #expect(fastModel.displayTodayBatterySeconds == fullModel.displayTodayBatterySeconds)
+
+        // Day with no evidence returns nil
+        fastModel.refreshTodayTotalOnly(live: [], now: date(3, hour: 12))
+        await fullModel.refresh(live: [], now: date(3, hour: 12))
+        #expect(fastModel.displayTodayBatterySeconds == nil)
+        #expect(fastModel.displayTodayBatterySeconds == fullModel.displayTodayBatterySeconds)
+
+        // DataStore-backed path parity (in-memory daily summaries + live buckets within 30d retention window)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UsageReportFastPath-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = DataStore(directory: dir)
+        let storeDayStart = utc.startOfDay(for: Date().addingTimeInterval(-86_400))
+        let storeNow = storeDayStart.addingTimeInterval(15 * 3_600)
+        var diskBucket = UsageBucket(
+            measurementEpoch: store.usageMeasurementEpoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: storeDayStart.addingTimeInterval(10 * 3_600),
+            end: storeDayStart.addingTimeInterval(10 * 3_600 + 300)
+        )
+        diskBucket.screenOnSeconds = 240
+        diskBucket.screenOffSeconds = 60
+        #expect(diskBucket.isValid)
+        store.saveUsageBuckets([diskBucket])
+        store.flushPendingWritesForTesting()
+
+        var storeLiveBucket = UsageBucket(
+            measurementEpoch: store.usageMeasurementEpoch,
+            runID: UUID(),
+            timeZoneID: "GMT",
+            start: storeDayStart.addingTimeInterval(14 * 3_600),
+            end: storeDayStart.addingTimeInterval(14 * 3_600 + 240)
+        )
+        storeLiveBucket.screenOnSeconds = 180
+        storeLiveBucket.screenOffSeconds = 60
+        storeLiveBucket.isLive = true
+
+        let storeFast = UsageReportModel(dataStore: store)
+        storeFast.timeZoneID = "GMT"
+        let storeFull = UsageReportModel(dataStore: store)
+        storeFull.timeZoneID = "GMT"
+
+        storeFast.refreshTodayTotalOnly(live: [storeLiveBucket], now: storeNow)
+        await storeFull.refresh(live: [storeLiveBucket], now: storeNow)
+        #expect(storeFast.displayTodayBatterySeconds == 540)
+        #expect(storeFast.displayTodayBatterySeconds == storeFull.displayTodayBatterySeconds)
+    }
 }
 
 private actor HistoryReadCount {

@@ -250,6 +250,65 @@ import Testing
         }
     }
 
+    private final class DateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _now: Date
+        init(_ initial: Date = SleepControlTests.utcDate(hour: 1, minute: 36)) {
+            self._now = initial
+        }
+        var now: Date {
+            get { lock.withLock { _now } }
+            set { lock.withLock { _now = newValue } }
+        }
+    }
+
+    private final class StubNotificationAuthorizer: NotificationAuthorizing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _status: NotificationAuthorization
+        private var _requestCount = 0
+
+        init(status: NotificationAuthorization) {
+            self._status = status
+        }
+
+        var status: NotificationAuthorization {
+            get { lock.withLock { _status } }
+            set { lock.withLock { _status = newValue } }
+        }
+        var requestCount: Int { lock.withLock { _requestCount } }
+
+        func currentAuthorization() async -> NotificationAuthorization {
+            lock.withLock { _status }
+        }
+
+        func requestAuthorization() async -> Bool {
+            lock.withLock {
+                _requestCount += 1
+                return _status == .authorized || _status == .provisional || _status == .ephemeral
+            }
+        }
+    }
+
+    private static var utcCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "GMT")!
+        return cal
+    }
+
+    private static func utcDate(
+        year: Int = 2026,
+        month: Int = 12,
+        day: Int = 8,
+        hour: Int,
+        minute: Int,
+        second: Int = 0
+    ) -> Date {
+        utcCalendar.date(from: DateComponents(
+            year: year, month: month, day: day,
+            hour: hour, minute: minute, second: second
+        ))!
+    }
+
     private final class TelemetryBox: @unchecked Sendable {
         private let lock = NSLock()
         private var _value: PowerTelemetryInput
@@ -262,7 +321,7 @@ import Testing
 
     @MainActor
     private func makePreferences() -> (SleepControlPreferences, UserDefaults, String) {
-        let suite = "com.batteryarchive.tests.sleepcontrol.\(UUID().uuidString)"
+        let suite = "io.github.miohalationm.batteryarchive.tests.sleepcontrol.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         return (SleepControlPreferences(defaults: defaults), defaults, suite)
@@ -309,10 +368,11 @@ import Testing
         let (prefs, defaults, suite) = makePreferences()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        // 初装默认值（默认持续开启 / 常开、插电与离电、统一 20% 保护、外接屏默认不息屏）
+        // 初装默认值（默认持续开启 / 常开、插电与离电、统一 20% 保护、默认允许息屏且合盖立即息屏）
         #expect(prefs.defaultQuickMode == .preventIdle)
         #expect(prefs.defaultDuration == .indefinite)
-        #expect(prefs.closedLidSleepExternalDisplay == false)
+        #expect(prefs.closedLidSleepExternalDisplay == true)
+        #expect(prefs.keepDisplayOn == false)
         #expect(prefs.powerScope == .batteryAndAC)
         #expect(prefs.isACOnly == false)
         #expect(prefs.lowBatteryThreshold == 20)
@@ -320,12 +380,14 @@ import Testing
         #expect(prefs.currentClosedLidPolicy == SleepOverridePolicy(acOnly: false, lowBatteryPercent: 20))
         #expect(prefs.makeQuickSessionConfig() == SleepControlSessionConfig(
             mode: .preventIdle,
-            closedLidSleepExternalDisplay: false,
+            closedLidSleepExternalDisplay: true,
             duration: .indefinite
         ))
 
-        // 修改并验证统一低电量保护上下限钳制（15...30%，不可关闭）
-        prefs.defaultQuickMode = .keepDisplayOn
+        // 修改并验证统一低电量保护上下限钳制（15...30%，不可关闭）及 keepDisplayOn 联动
+        prefs.keepDisplayOn = true
+        #expect(prefs.defaultQuickMode == .keepDisplayOn)
+        #expect(prefs.closedLidSleepExternalDisplay == false)
         prefs.defaultDuration = .twoHours
         prefs.closedLidSleepExternalDisplay = true
         prefs.powerScope = .acOnly
@@ -359,7 +421,7 @@ import Testing
     @Test func legacyUserDefaultsMigrateCleanlyAndYieldToNewKeys() {
         // Case A: legacy WakeACOnly + ClosedLidLowBatteryThreshold + sleepDisplays + display mode
         do {
-            let suite = "com.batteryarchive.tests.migration.a.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.a.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -379,7 +441,7 @@ import Testing
 
         // Case B: legacy ClosedLidACOnly (wakeACOnly=false) + out-of-range ClosedLid threshold + non-sleep display mode
         do {
-            let suite = "com.batteryarchive.tests.migration.b.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.b.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -399,7 +461,7 @@ import Testing
 
         // Case C: only legacyWakeLowBatteryThreshold present (0 -> default 20; 28 -> 28; 10 -> clamped 15)
         do {
-            let suite = "com.batteryarchive.tests.migration.c1.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.c1.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -410,7 +472,7 @@ import Testing
             #expect(prefs.powerScope == .batteryAndAC)
         }
         do {
-            let suite = "com.batteryarchive.tests.migration.c2.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.c2.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -420,7 +482,7 @@ import Testing
             #expect(prefs.lowBatteryThreshold == 28)
         }
         do {
-            let suite = "com.batteryarchive.tests.migration.c3.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.c3.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -432,7 +494,7 @@ import Testing
 
         // Case D: new keys always take precedence over legacy keys
         do {
-            let suite = "com.batteryarchive.tests.migration.d.\(UUID().uuidString)"
+            let suite = "io.github.miohalationm.batteryarchive.tests.migration.d.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -486,20 +548,23 @@ import Testing
             }
         }
 
-        // 合盖继续运行：仅在「合盖 + 已连外接屏 + 未开启合盖息屏外接屏」时持有 Display 断言
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, snapshot: openNoExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, snapshot: closedNoExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, snapshot: openWithExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, snapshot: closedExtAwake) == .preventUserIdleDisplaySleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, snapshot: closedExtAsleep) == .preventUserIdleDisplaySleep)
+        // 合盖不休眠：屏幕策略「保持常亮」（closedLidSleepExternalDisplay == false）始终持有 Display 断言；
+        // 「允许息屏」（closedLidSleepExternalDisplay == true）始终持有 System 断言（绝不阻止息屏）
+        for snapshot in [openNoExt, closedNoExt, openWithExt, closedExtAwake, closedExtAsleep, closedInternalOnlyHypothetical] {
+            #expect(SleepControlPolicy.effectiveAssertionKind(
+                mode: .keepAwakeClosedLid,
+                closedLidSleepExternalDisplay: false,
+                snapshot: snapshot
+            ) == .preventUserIdleDisplaySleep)
 
-        // 开启「合盖时息屏外接屏」后，合盖继续运行始终持有 System 断言（绝不阻止息屏）
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, snapshot: openNoExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, snapshot: closedNoExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, snapshot: openWithExt) == .preventUserIdleSystemSleep)
-        #expect(SleepControlPolicy.effectiveAssertionKind(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, snapshot: closedExtAwake) == .preventUserIdleSystemSleep)
+            #expect(SleepControlPolicy.effectiveAssertionKind(
+                mode: .keepAwakeClosedLid,
+                closedLidSleepExternalDisplay: true,
+                snapshot: snapshot
+            ) == .preventUserIdleSystemSleep)
+        }
 
-        // 3. 外接屏息屏边沿检测：开 -> 合且有亮着的外接屏仅触发一次；手动唤醒不打断；重开再合才再次触发
+        // 3. 息屏边沿检测（外接屏）：开 -> 合且有亮着的外接屏仅触发一次；手动唤醒不打断；重开再合才再次触发
         var edge = ClosedLidDisplayEdgeTracker()
         #expect(edge.shouldTriggerDisplaySleep(for: openWithExt) == false)
         #expect(edge.shouldTriggerDisplaySleep(for: closedExtAwake) == true)
@@ -508,13 +573,17 @@ import Testing
         #expect(edge.shouldTriggerDisplaySleep(for: openWithExt) == false)
         #expect(edge.shouldTriggerDisplaySleep(for: closedExtAwake) == true)
 
-        // 4. 无外接显示器（无论是 0 在线屏还是假设的仅内屏在线）永不触发息屏
+        // 4. 无外接显示器：若硬件已切断显示器（onlineDisplayCount == 0）不重复息屏；
+        //    若 Apple Silicon 合盖后内置屏仍亮（internalAvailable == true && !displaysAsleep），必须在合盖边沿单次息屏
         var noDisplayEdge = ClosedLidDisplayEdgeTracker()
         #expect(noDisplayEdge.shouldTriggerDisplaySleep(for: openNoExt) == false)
         #expect(noDisplayEdge.shouldTriggerDisplaySleep(for: closedNoExt) == false)
         var internalOnlyEdge = ClosedLidDisplayEdgeTracker()
         #expect(internalOnlyEdge.shouldTriggerDisplaySleep(for: openNoExt) == false)
+        #expect(internalOnlyEdge.shouldTriggerDisplaySleep(for: closedInternalOnlyHypothetical) == true)
         #expect(internalOnlyEdge.shouldTriggerDisplaySleep(for: closedInternalOnlyHypothetical) == false)
+        #expect(internalOnlyEdge.shouldTriggerDisplaySleep(for: openNoExt) == false)
+        #expect(internalOnlyEdge.shouldTriggerDisplaySleep(for: closedInternalOnlyHypothetical) == true)
 
         // 5. 机盖状态未知时不触发
         var unknownLidEdge = ClosedLidDisplayEdgeTracker()
@@ -565,20 +634,21 @@ import Testing
                     #expect(displayHint.contains("离电"))
                 }
 
-                // 合盖继续运行 + 无外接屏：灭内屏、后台运行（运行中提醒散热）
-                let closedLidHint = SleepControlPolicy.scenarioHint(
+                // 合盖不休眠：直白区分「合盖息屏」与「合盖亮屏」（无括号解释）
+                let closedLidSleepHint = SleepControlPolicy.scenarioHint(
+                    mode: .keepAwakeClosedLid, isRunning: running, capability: macBook,
+                    power: power, externalDisplayConnected: false, closedLidSleepExternalDisplay: true
+                )
+                let closedLidKeepOnHint = SleepControlPolicy.scenarioHint(
                     mode: .keepAwakeClosedLid, isRunning: running, capability: macBook,
                     power: power, externalDisplayConnected: false, closedLidSleepExternalDisplay: false
                 )
-                #expect(closedLidHint.contains("灭内屏"))
-                #expect(closedLidHint.contains("后台"))
-                if running {
-                    #expect(closedLidHint.contains("散热"))
-                }
+                #expect(closedLidSleepHint.contains("息屏") && !closedLidSleepHint.contains("（"))
+                #expect(closedLidKeepOnHint.contains("亮屏") && !closedLidKeepOnHint.contains("（"))
             }
         }
 
-        // 3. MacBook 插电 + 外接屏：零特权诚实提示系统原生合盖模式；合盖模式按外接屏息屏开关准确区分
+        // 3. MacBook 插电 + 外接屏：零特权诚实提示系统原生合盖模式；合盖模式按屏幕策略直白区分
         for running in [false, true] {
             let acExtIdle = SleepControlPolicy.scenarioHint(
                 mode: .preventIdle, isRunning: running, capability: macBook,
@@ -600,11 +670,11 @@ import Testing
                 mode: .keepAwakeClosedLid, isRunning: running, capability: macBook,
                 power: acPower, externalDisplayConnected: true, closedLidSleepExternalDisplay: true
             )
-            #expect(acExtClosedKeepOn.contains("外接屏") && acExtClosedKeepOn.contains("常亮"))
-            #expect(acExtClosedSleep.contains("息屏外接屏"))
+            #expect(acExtClosedKeepOn.contains("亮屏"))
+            #expect(acExtClosedSleep.contains("息屏"))
         }
 
-        // 4. MacBook 离电 + 外接屏：零特权明确提示离电合盖仍会休眠并引导「合盖运行」；合盖模式区分常亮与息屏
+        // 4. MacBook 离电 + 外接屏：零特权明确提示离电合盖仍会休眠；合盖模式区分亮屏与息屏
         for running in [false, true] {
             let batExtIdle = SleepControlPolicy.scenarioHint(
                 mode: .preventIdle, isRunning: running, capability: macBook,
@@ -627,8 +697,8 @@ import Testing
                 mode: .keepAwakeClosedLid, isRunning: running, capability: macBook,
                 power: batteryPower, externalDisplayConnected: true, closedLidSleepExternalDisplay: true
             )
-            #expect(batExtClosedKeepOn.contains("离电") && batExtClosedKeepOn.contains("外接屏常亮"))
-            #expect(batExtClosedSleep.contains("离电") && batExtClosedSleep.contains("息屏外接屏"))
+            #expect(batExtClosedKeepOn.contains("亮屏"))
+            #expect(batExtClosedSleep.contains("息屏"))
         }
 
         // 5. 电源状态未知兜底：全部模式与外接屏组合均返回清晰非空中文文案
@@ -898,7 +968,7 @@ import Testing
         #expect(controller.menuBarIndicator == .closedLid)
         #expect(controller.activeSession?.deadlineUptime == originalDeadline)
         #expect(prefs.hadActiveClosedLidSession == true)
-        #expect(assertions.activeKinds == [.preventUserIdleSystemSleep])
+        #expect(assertions.activeKinds == [.preventUserIdleDisplaySleep])
         #expect(assertions.activeNames == ["Closed-Lid Mode"])
         #expect(transport.sessions.count == 1)
         #expect(transport.sessions[0].requests.first?.0 == .start)
@@ -1259,10 +1329,10 @@ import Testing
         #expect(controller.hasExternalDisplay == true)
         #expect(controller.scenarioHint(for: .preventIdle).contains("原生合盖模式"))
 
-        // 1. 有外接屏 + closedLidSleepExternalDisplay == false：
-        //    开盖持有 System 断言；合盖切换为 Display 断言保持外接屏常亮，且绝不调用 pmset displaysleepnow
+        // 1. 屏幕策略「保持常亮」（closedLidSleepExternalDisplay == false）：
+        //    开盖与合盖均持有 Display 断言保持屏幕常亮，且绝不调用 pmset displaysleepnow
         await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: false, duration: .oneHour))
-        #expect(assertions.activeKinds == [.preventUserIdleSystemSleep])
+        #expect(assertions.activeKinds == [.preventUserIdleDisplaySleep])
         #expect(sleepTrigger.triggerCount == 0)
 
         monitor.push(closedExtAwake)
@@ -1272,10 +1342,10 @@ import Testing
 
         monitor.push(openWithExt)
         await controller.waitForPendingTasks()
-        #expect(assertions.activeKinds == [.preventUserIdleSystemSleep])
+        #expect(assertions.activeKinds == [.preventUserIdleDisplaySleep])
         await controller.stop(reason: .manual)
 
-        // 2. 有外接屏 + closedLidSleepExternalDisplay == true：
+        // 2. 屏幕策略「允许息屏」（closedLidSleepExternalDisplay == true）+ 外接屏：
         //    开盖 -> 合盖单次触发息屏；合盖期间手动唤醒外接屏不重复息屏；修改无关保护阈值也不重置边沿；重新开盖再合盖才再触发一次
         prefs.closedLidSleepExternalDisplay = true
         await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, duration: .oneHour))
@@ -1305,15 +1375,32 @@ import Testing
         #expect(sleepTrigger.triggerCount == 2)
         await controller.stop(reason: .manual)
 
-        // 3. 无外接屏 + closedLidSleepExternalDisplay == true：
-        //    合盖后 onlineDisplayCount == 0，绝不调用 pmset displaysleepnow
-        let countBeforeNoExt = sleepTrigger.triggerCount
+        // 3. 无外接屏 Apple Silicon 实机场景（合盖后内置屏仍亮）：必须在合盖瞬间触发息屏；
+        //    若硬件已切断全部在线屏（onlineDisplayCount == 0）则不重复调用
+        let closedInternalAwake = ClosedLidDisplaySnapshot(
+            lidClosed: true,
+            internalAvailable: true,
+            externalAvailable: false,
+            onlineDisplayCount: 1,
+            displaysAsleep: false
+        )
+        let countBeforeInternal = sleepTrigger.triggerCount
         monitor.snapshot = openNoExt
         await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, duration: .oneHour))
-        monitor.push(closedNoExt)
+        monitor.push(closedInternalAwake)
         await controller.waitForPendingTasks()
         #expect(assertions.activeKinds == [.preventUserIdleSystemSleep])
-        #expect(sleepTrigger.triggerCount == countBeforeNoExt)
+        #expect(sleepTrigger.triggerCount == countBeforeInternal + 1)
+
+        // 保持合盖期间不再重复触发，重新开盖再合盖后若硬件已灭屏（onlineDisplayCount == 0）则不触发
+        monitor.push(closedInternalAwake)
+        await controller.waitForPendingTasks()
+        #expect(sleepTrigger.triggerCount == countBeforeInternal + 1)
+
+        monitor.push(openNoExt)
+        monitor.push(closedNoExt)
+        await controller.waitForPendingTasks()
+        #expect(sleepTrigger.triggerCount == countBeforeInternal + 1)
         await controller.stop(reason: .manual)
     }
 
@@ -1618,6 +1705,677 @@ import Testing
         #expect(prefs.hadActiveClosedLidSession == false)
     }
 
+    // MARK: - 5B. 休眠控制定时 Tier 2（7 预设、双锚点调度、ETA 文案、快捷延长、改时重同步、过期提醒）
+
+    @MainActor
+    @Test func wakeDurationSevenPresetsPersistenceAndMigrationCompatibility() {
+        #expect(WakeDuration.allCases == [
+            .indefinite, .fifteenMinutes, .halfHour, .oneHour, .twoHours, .fourHours, .eightHours
+        ])
+        #expect(WakeDuration.popoverPresets == [.indefinite, .halfHour, .oneHour, .twoHours, .fourHours])
+
+        #expect(WakeDuration.fifteenMinutes.rawValue == 900)
+        #expect(WakeDuration.fifteenMinutes.label == "15 分钟")
+        #expect(WakeDuration.fifteenMinutes.shortLabel == "15分")
+
+        #expect(WakeDuration.eightHours.rawValue == 28_800)
+        #expect(WakeDuration.eightHours.label == "8 小时")
+        #expect(WakeDuration.eightHours.shortLabel == "8小时")
+
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 15 分钟与 8 小时均可正常持久化并跨重启恢复
+        prefs.defaultDuration = .fifteenMinutes
+        #expect(defaults.integer(forKey: SleepControlPreferences.Key.defaultDuration) == 900)
+        #expect(SleepControlPreferences(defaults: defaults).defaultDuration == .fifteenMinutes)
+
+        prefs.defaultDuration = .eightHours
+        #expect(defaults.integer(forKey: SleepControlPreferences.Key.defaultDuration) == 28_800)
+        #expect(SleepControlPreferences(defaults: defaults).defaultDuration == .eightHours)
+
+        // 既有预设 rawValue 保持 100% 向后兼容；未知 rawValue 安全回退为 .indefinite
+        for (raw, expected) in [
+            (0, WakeDuration.indefinite),
+            (900, .fifteenMinutes),
+            (1_800, .halfHour),
+            (3_600, .oneHour),
+            (7_200, .twoHours),
+            (14_400, .fourHours),
+            (28_800, .eightHours),
+            (12_345, .indefinite),
+        ] {
+            defaults.set(raw, forKey: SleepControlPreferences.Key.defaultDuration)
+            #expect(SleepControlPreferences(defaults: defaults).defaultDuration == expected)
+        }
+
+        // makeQuickSessionConfig(schedule:) 完整保留自定义时长与到点目标
+        let target = Self.utcDate(hour: 18, minute: 0)
+        let customConfig = prefs.makeQuickSessionConfig(schedule: .duration(seconds: 2_700, preset: nil))
+        #expect(customConfig.schedule == .duration(seconds: 2_700, preset: nil))
+        let untilConfig = prefs.makeQuickSessionConfig(schedule: .until(targetDate: target))
+        #expect(untilConfig.schedule == .until(targetDate: target))
+    }
+
+    @Test func wakeTimerScheduleAndResolveNextClockTargetRules() throws {
+        // WakeTimerSchedule 元数据与 Popover 第 6 格判定
+        let indefinite = WakeTimerSchedule.from(.indefinite)
+        #expect(indefinite == .indefinite)
+        #expect(indefinite.isTimed == false)
+        #expect(indefinite.activePreset == .indefinite)
+        #expect(indefinite.targetDate == nil)
+        #expect(indefinite.isCustomOrClockTarget == false)
+
+        for preset in [WakeDuration.halfHour, .oneHour, .twoHours, .fourHours] {
+            let s = WakeTimerSchedule.from(preset)
+            #expect(s.isTimed == true)
+            #expect(s.activePreset == preset)
+            #expect(s.targetDate == nil)
+            #expect(s.isCustomOrClockTarget == false)
+        }
+        for extraPreset in [WakeDuration.fifteenMinutes, .eightHours] {
+            let s = WakeTimerSchedule.from(extraPreset)
+            #expect(s.isTimed == true)
+            #expect(s.activePreset == extraPreset)
+            #expect(s.isCustomOrClockTarget == true)
+        }
+
+        let customDuration = WakeTimerSchedule.duration(seconds: 2_700, preset: nil)
+        #expect(customDuration.isTimed == true)
+        #expect(customDuration.activePreset == nil)
+        #expect(customDuration.isCustomOrClockTarget == true)
+
+        let clockTarget = Self.utcDate(hour: 18, minute: 30)
+        let untilSchedule = WakeTimerSchedule.until(targetDate: clockTarget)
+        #expect(untilSchedule.isTimed == true)
+        #expect(untilSchedule.activePreset == nil)
+        #expect(untilSchedule.targetDate == clockTarget)
+        #expect(untilSchedule.isCustomOrClockTarget == true)
+
+        // 合法定时范围与钳制（1 分钟...24 小时，严格落在 Helper v7.0 60...604_800 内）
+        #expect(SleepControlPolicy.validTimerSecondsRange == 60...86_400)
+        #expect(SleepControlPolicy.clampedTimerSeconds(0) == 60)
+        #expect(SleepControlPolicy.clampedTimerSeconds(59) == 60)
+        #expect(SleepControlPolicy.clampedTimerSeconds(60) == 60)
+        #expect(SleepControlPolicy.clampedTimerSeconds(3_600) == 3_600)
+        #expect(SleepControlPolicy.clampedTimerSeconds(86_400) == 86_400)
+        #expect(SleepControlPolicy.clampedTimerSeconds(200_000) == 86_400)
+
+        let cal = Self.utcCalendar
+        let now1400 = Self.utcDate(day: 8, hour: 14, minute: 0, second: 0)
+
+        // 1. 当日未来时刻 -> 命中当日
+        let sameDayFuture = SleepControlPolicy.resolveNextClockTarget(hour: 18, minute: 30, now: now1400, calendar: cal)
+        #expect(sameDayFuture == Self.utcDate(day: 8, hour: 18, minute: 30, second: 0))
+
+        // 2. 恰好距 now 60 秒 -> 命中当日
+        let exactOneMinute = SleepControlPolicy.resolveNextClockTarget(hour: 14, minute: 1, now: now1400, calendar: cal)
+        #expect(exactOneMinute == Self.utcDate(day: 8, hour: 14, minute: 1, second: 0))
+
+        // 3. 当日已过时刻 -> 自动顺延至次日
+        let pastTime = SleepControlPolicy.resolveNextClockTarget(hour: 8, minute: 0, now: now1400, calendar: cal)
+        #expect(pastTime == Self.utcDate(day: 9, hour: 8, minute: 0, second: 0))
+
+        // 4. 距 now 不足 60 秒 -> 顺延至次日，并严格受 24 小时上限钳制
+        let now140030 = Self.utcDate(day: 8, hour: 14, minute: 0, second: 30)
+        let underOneMinute = SleepControlPolicy.resolveNextClockTarget(hour: 14, minute: 1, now: now140030, calendar: cal)
+        #expect(!cal.isDate(underOneMinute, inSameDayAs: now140030))
+        #expect(underOneMinute == now140030.addingTimeInterval(86_400))
+
+        // 5. 同分同秒 -> 顺延次日恰好 24 小时
+        let exactSameTime = SleepControlPolicy.resolveNextClockTarget(hour: 14, minute: 0, now: now1400, calendar: cal)
+        #expect(exactSameTime == Self.utcDate(day: 9, hour: 14, minute: 0, second: 0))
+        #expect(exactSameTime.timeIntervalSince(now1400) == 86_400)
+
+        // 6. 夏令时回拨 25 小时日也严格钳制在 ≤ 24 小时
+        var laCal = Calendar(identifier: .gregorian)
+        laCal.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let dstDayNow = try #require(laCal.date(from: DateComponents(
+            year: 2026, month: 11, day: 1, hour: 0, minute: 30, second: 0
+        )))
+        let dstTarget = SleepControlPolicy.resolveNextClockTarget(hour: 0, minute: 25, now: dstDayNow, calendar: laCal)
+        #expect(dstTarget.timeIntervalSince(dstDayNow) >= 60)
+        #expect(dstTarget.timeIntervalSince(dstDayNow) <= 86_400)
+    }
+
+    @Test func etaFormattingCoversSubMinuteSameDayAndNextDay() {
+        let cal = Self.utcCalendar
+
+        // 1. formattedRemainingDuration & formattedCompactRemaining
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 1) == "不足 1 分钟")
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 59.9) == "不足 1 分钟")
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 60) == "1 分钟")
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 42 * 60) == "42 分钟")
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 75 * 60) == "1 小时 15 分钟")
+        #expect(SleepControlPolicy.formattedRemainingDuration(remainingSeconds: 8 * 3_600) == "8 小时")
+
+        #expect(SleepControlPolicy.formattedCompactRemaining(remainingSeconds: 30) == "不足 1 分钟")
+        #expect(SleepControlPolicy.formattedCompactRemaining(remainingSeconds: 59.9) == "不足 1 分钟")
+        #expect(SleepControlPolicy.formattedCompactRemaining(remainingSeconds: 42 * 60) == "42 分钟")
+        #expect(SleepControlPolicy.formattedCompactRemaining(remainingSeconds: 75 * 60) == "1小时15分")
+        #expect(SleepControlPolicy.formattedCompactRemaining(remainingSeconds: 8 * 3_600) == "8 小时")
+
+        // 2. formattedClockTime（同日 / 次日 compact 与详版）
+        let nowSameDay = Self.utcDate(day: 8, hour: 1, minute: 36)
+        let target0218 = Self.utcDate(day: 8, hour: 2, minute: 18)
+        let targetNextDay0800 = Self.utcDate(day: 9, hour: 8, minute: 0)
+
+        #expect(SleepControlPolicy.formattedClockTime(target0218, relativeTo: nowSameDay, calendar: cal, compact: true) == "02:18")
+        #expect(SleepControlPolicy.formattedClockTime(target0218, relativeTo: nowSameDay, calendar: cal, compact: false) == "02:18")
+        #expect(SleepControlPolicy.formattedClockTime(targetNextDay0800, relativeTo: nowSameDay, calendar: cal, compact: true) == "明 08:00")
+        #expect(SleepControlPolicy.formattedClockTime(targetNextDay0800, relativeTo: nowSameDay, calendar: cal, compact: false) == "明天 08:00")
+
+        // 3. Session ETA 文案（常开 / 同日 42 分 / 同日不足 1 分钟 / 同日 1小时15分 / 跨日）
+        let indefiniteSession = SleepControlController.Session(
+            mode: .preventIdle,
+            closedLidSleepExternalDisplay: false,
+            schedule: .indefinite,
+            deadlineUptime: nil,
+            sessionID: UUID()
+        )
+        #expect(indefiniteSession.remainingTimeLabel(at: 1_000, nowDate: nowSameDay, calendar: cal) == "持续开启")
+        #expect(indefiniteSession.detailedTimeLabel(at: 1_000, nowDate: nowSameDay, calendar: cal) == "持续开启")
+        #expect(indefiniteSession.customChipLabel(nowDate: nowSameDay, calendar: cal) == nil)
+
+        let sameDay42m = SleepControlController.Session(
+            mode: .preventIdle,
+            closedLidSleepExternalDisplay: false,
+            schedule: .from(.oneHour),
+            deadlineUptime: 1_000 + 42 * 60,
+            sessionID: UUID()
+        )
+        #expect(sameDay42m.remainingTimeLabel(at: 1_000, nowDate: nowSameDay, calendar: cal) == "剩 42 分钟 · 02:18")
+        #expect(sameDay42m.detailedTimeLabel(at: 1_000, nowDate: nowSameDay, calendar: cal) == "剩 42 分钟 · 预计 02:18 结束")
+        #expect(sameDay42m.customChipLabel(nowDate: nowSameDay, calendar: cal) == nil)
+
+        let subMinuteNow = Self.utcDate(day: 8, hour: 2, minute: 17, second: 30)
+        let subMinuteSession = SleepControlController.Session(
+            mode: .preventIdle,
+            closedLidSleepExternalDisplay: false,
+            schedule: .duration(seconds: 900, preset: .fifteenMinutes),
+            deadlineUptime: 1_000 + 30,
+            sessionID: UUID()
+        )
+        #expect(subMinuteSession.remainingTimeLabel(at: 1_000, nowDate: subMinuteNow, calendar: cal) == "不足 1 分钟 · 02:18")
+        #expect(subMinuteSession.detailedTimeLabel(at: 1_000, nowDate: subMinuteNow, calendar: cal) == "不足 1 分钟 · 预计 02:18 结束")
+        #expect(subMinuteSession.customChipLabel(nowDate: subMinuteNow, calendar: cal) == "15 分钟")
+
+        let now0103 = Self.utcDate(day: 8, hour: 1, minute: 3)
+        let oneHourFifteen = SleepControlController.Session(
+            mode: .keepDisplayOn,
+            closedLidSleepExternalDisplay: false,
+            schedule: .duration(seconds: 4_500, preset: nil),
+            deadlineUptime: 1_000 + 4_500,
+            sessionID: UUID()
+        )
+        #expect(oneHourFifteen.remainingTimeLabel(at: 1_000, nowDate: now0103, calendar: cal) == "剩 1小时15分 · 02:18")
+        #expect(oneHourFifteen.detailedTimeLabel(at: 1_000, nowDate: now0103, calendar: cal) == "剩 1 小时 15 分钟 · 预计 02:18 结束")
+        #expect(oneHourFifteen.customChipLabel(nowDate: now0103, calendar: cal) == "1小时15分")
+
+        let nowNight = Self.utcDate(day: 8, hour: 23, minute: 0)
+        let nextDayUntil0800 = SleepControlController.Session(
+            mode: .keepAwakeClosedLid,
+            closedLidSleepExternalDisplay: false,
+            schedule: .until(targetDate: targetNextDay0800),
+            deadlineUptime: 1_000 + 9 * 3_600,
+            sessionID: UUID()
+        )
+        #expect(nextDayUntil0800.remainingTimeLabel(at: 1_000, nowDate: nowNight, calendar: cal) == "剩 9 小时 · 明 08:00")
+        #expect(nextDayUntil0800.detailedTimeLabel(at: 1_000, nowDate: nowNight, calendar: cal) == "剩 9 小时 · 预计明天 08:00 结束")
+        #expect(nextDayUntil0800.customChipLabel(nowDate: nowNight, calendar: cal) == "至 明 08:00")
+
+        let sameDayUntil1800 = SleepControlController.Session(
+            mode: .preventIdle,
+            closedLidSleepExternalDisplay: false,
+            schedule: .until(targetDate: Self.utcDate(day: 8, hour: 18, minute: 0)),
+            deadlineUptime: 1_000 + 4 * 3_600,
+            sessionID: UUID()
+        )
+        #expect(sameDayUntil1800.customChipLabel(nowDate: nowSameDay, calendar: cal) == "至 18:00")
+    }
+
+    @MainActor
+    @Test func extendRunningSessionUpdatesDeadlineHelperAssertionClearsPresetShiftsUntilAndClamps24h() async throws {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let assertions = FakeWakeAssertions()
+        let transport = FakeTransport()
+        let clock = ClockBox()
+        let baseDate = Self.utcDate(day: 8, hour: 10, minute: 0)
+        let dateBox = DateBox(baseDate)
+
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport,
+            assertions: assertions,
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 90, externalConnected: true, isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in },
+            uptimeProvider: { clock.now },
+            dateProvider: { dateBox.now }
+        )
+
+        // 1. 零特权预设 .halfHour 延长 +15 分钟：更新 deadline、强制重建 IOPMAssertion、清除 activePreset
+        await controller.start(mode: .preventIdle, duration: .halfHour)
+        let initialZeroPrivID = try #require(assertions.created.last?.id)
+        #expect(controller.activeSession?.activePreset == .halfHour)
+        #expect(controller.canExtendRunningSession == true)
+
+        clock.now += 300
+        dateBox.now = baseDate.addingTimeInterval(300)
+        await controller.extendRunningSession(by: 900)
+
+        let extendedZeroPriv = try #require(controller.activeSession)
+        #expect(extendedZeroPriv.deadlineUptime == clock.now + 2_400)
+        #expect(extendedZeroPriv.activePreset == nil)
+        #expect(extendedZeroPriv.schedule == .duration(seconds: 2_400, preset: nil))
+        #expect(extendedZeroPriv.isCustomOrClockTarget == true)
+        #expect(!assertions.activeIDs.contains(initialZeroPrivID))
+        #expect(assertions.activeIDs.count == 1)
+        let recreatedZeroPriv = try #require(assertions.created.last)
+        #expect(recreatedZeroPriv.id != initialZeroPrivID)
+        #expect(recreatedZeroPriv.timeoutSeconds == 2_400)
+        await controller.stop(reason: .manual)
+
+        // 2. 合盖继续运行延长 +30 分钟：同步 Helper .updatePolicy(seconds:) 且强制重建 IOPMAssertion
+        await controller.start(mode: .keepAwakeClosedLid, duration: .oneHour)
+        let initialClosedLidID = try #require(assertions.created.last?.id)
+        clock.now += 600
+        dateBox.now = dateBox.now.addingTimeInterval(600)
+        await controller.extendRunningSession(by: 1_800)
+
+        let lastHelperReq = try #require(transport.sessions.last?.requests.last)
+        #expect(lastHelperReq.0 == .updatePolicy)
+        #expect(lastHelperReq.2 == 4_800)
+        #expect(!assertions.activeIDs.contains(initialClosedLidID))
+        #expect(assertions.activeIDs.count == 1)
+        #expect(assertions.created.last?.timeoutSeconds == 4_800)
+        #expect(controller.activeSession?.activePreset == nil)
+        #expect(controller.activeSession?.deadlineUptime == clock.now + 4_800)
+        await controller.stop(reason: .manual)
+
+        // 3. .until(targetDate) 延长 +15 分钟：顺延 targetDate 并强制重建断言
+        let untilStart = dateBox.now
+        let originalTarget = untilStart.addingTimeInterval(3_600)
+        await controller.start(mode: .keepDisplayOn, schedule: .until(targetDate: originalTarget))
+        let untilInitialID = try #require(assertions.created.last?.id)
+        clock.now += 600
+        dateBox.now = untilStart.addingTimeInterval(600)
+        await controller.extendRunningSession(by: 900)
+
+        let extendedUntil = try #require(controller.activeSession)
+        #expect(extendedUntil.targetDate == originalTarget.addingTimeInterval(900))
+        #expect(extendedUntil.schedule == .until(targetDate: originalTarget.addingTimeInterval(900)))
+        #expect(extendedUntil.activePreset == nil)
+        #expect(!assertions.activeIDs.contains(untilInitialID))
+        #expect(assertions.created.last?.timeoutSeconds == 3_900)
+        await controller.stop(reason: .manual)
+
+        // 4. 接近 24 小时上限时延长：严格钳制在 validTimerSecondsRange.upperBound（86_400），绝不向 Helper 发越界秒数
+        await controller.start(mode: .keepAwakeClosedLid, schedule: .duration(seconds: 86_000, preset: nil))
+        #expect(controller.canExtendRunningSession == true)
+        await controller.extendRunningSession(by: 1_800)
+
+        let clampedHelperReq = try #require(transport.sessions.last?.requests.last)
+        #expect(clampedHelperReq.0 == .updatePolicy)
+        #expect(clampedHelperReq.2 == SleepControlPolicy.validTimerSecondsRange.upperBound)
+        #expect(SleepControlPolicy.validTimerSecondsRange.contains(clampedHelperReq.2))
+        #expect(assertions.created.last?.timeoutSeconds == SleepControlPolicy.validTimerSecondsRange.upperBound)
+        #expect(controller.canExtendRunningSession == false)
+        await controller.stop(reason: .manual)
+
+        // 5. 常开会话不可延长（无副作用）
+        await controller.start(mode: .preventIdle, duration: .indefinite)
+        let indefiniteCreatedCount = assertions.created.count
+        #expect(controller.canExtendRunningSession == false)
+        await controller.extendRunningSession(by: 900)
+        #expect(assertions.created.count == indefiniteCreatedCount)
+        #expect(controller.activeSession?.schedule == .indefinite)
+        await controller.stop(reason: .manual)
+    }
+
+    @MainActor
+    @Test func wallClockOrTimeZoneChangeResyncsUntilExpiresPastTargetAndPreservesMonotonicDuration() async throws {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let assertions = FakeWakeAssertions()
+        let transport = FakeTransport()
+        let clock = ClockBox()
+        let baseDate = Self.utcDate(day: 8, hour: 12, minute: 0)
+        let dateBox = DateBox(baseDate)
+
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport,
+            assertions: assertions,
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 90, externalConnected: true, isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in },
+            uptimeProvider: { clock.now },
+            dateProvider: { dateBox.now }
+        )
+
+        // 1. 合盖模式 .until(targetDate)：墙钟回拨 30 分钟 -> 重同步 deadlineUptime、强制重建断言并更新 Helper
+        let targetDate = baseDate.addingTimeInterval(3_600)
+        await controller.start(mode: .keepAwakeClosedLid, schedule: .until(targetDate: targetDate))
+        let initialID = try #require(assertions.created.last?.id)
+
+        dateBox.now = baseDate.addingTimeInterval(-1_800)
+        await controller.handleWallClockOrTimeZoneDidChange()
+
+        #expect(controller.activeSession?.deadlineUptime == clock.now + 5_400)
+        #expect(!assertions.activeIDs.contains(initialID))
+        #expect(assertions.created.last?.timeoutSeconds == 5_400)
+        #expect(transport.sessions.last?.requests.last?.0 == .updatePolicy)
+        #expect(transport.sessions.last?.requests.last?.2 == 5_400)
+
+        // 2. 墙钟前跳 60 分钟（距目标剩 30 分钟） -> 重同步缩短 deadline、重建断言并更新 Helper
+        let afterBackJumpID = try #require(assertions.created.last?.id)
+        dateBox.now = baseDate.addingTimeInterval(1_800)
+        await controller.handleWallClockOrTimeZoneDidChange()
+
+        #expect(controller.activeSession?.deadlineUptime == clock.now + 1_800)
+        #expect(!assertions.activeIDs.contains(afterBackJumpID))
+        #expect(assertions.created.last?.timeoutSeconds == 1_800)
+        #expect(transport.sessions.last?.requests.last?.0 == .updatePolicy)
+        #expect(transport.sessions.last?.requests.last?.2 == 1_800)
+
+        // 3. 墙钟直接跳越目标时刻 -> 干净以 .expired 停止并释放断言与 Helper 租约
+        dateBox.now = targetDate.addingTimeInterval(120)
+        await controller.handleWallClockOrTimeZoneDidChange()
+
+        #expect(controller.state == .ended(.expired))
+        #expect(assertions.activeIDs.isEmpty)
+        #expect(prefs.hadActiveClosedLidSession == false)
+        #expect(transport.sessions.last?.requests.last?.0 == .stop)
+
+        // 4. .duration 单调时钟会话在墙钟剧烈跳变后保持 deadlineUptime 不变，不重建断言
+        dateBox.now = baseDate
+        await controller.start(mode: .preventIdle, duration: .oneHour)
+        let monotonicDeadline = try #require(controller.activeSession?.deadlineUptime)
+        let assertionCountBefore = assertions.created.count
+
+        clock.now += 15
+        dateBox.now = baseDate.addingTimeInterval(7_200) // 墙钟快进 2 小时，单调时钟仅过 15 秒
+        await controller.handleWallClockOrTimeZoneDidChange()
+
+        #expect(controller.isActive == true)
+        #expect(controller.activeSession?.deadlineUptime == monotonicDeadline)
+        #expect(assertions.created.count == assertionCountBefore)
+        #expect(controller.displayClockTick == clock.now)
+        await controller.stop(reason: .manual)
+    }
+
+    @MainActor
+    @Test func updateRunningSessionReReadsClockAcrossAuthAwaitAndExpiresIfElapsed() async throws {
+        final class AuthGatedHelperOps: HelperLifecycleOps, @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Bool, Never>?
+            private func hasContinuation() -> Bool { lock.withLock { continuation != nil } }
+
+            func installOrUpdate() async -> Bool { await installForClosedLid() }
+            func installForClosedLid() async -> Bool {
+                await withCheckedContinuation { cont in
+                    lock.withLock { continuation = cont }
+                }
+            }
+            func uninstall() async -> Bool { true }
+            func installedHelperState() async -> InstalledHelperState { .needsUpdate }
+            func waitUntilPrompting() async {
+                while !hasContinuation() { await Task.yield() }
+            }
+            func finishAuthorization(_ ok: Bool) {
+                let cont = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(returning: ok)
+            }
+        }
+
+        // Case A: 授权等待期间耗时 10 分钟 -> 必须使用 await 后最新剩余秒数（1200s 而非陈旧 1800s）
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let gatedOps = AuthGatedHelperOps()
+            let transport = FakeTransport()
+            let assertions = FakeWakeAssertions()
+            let clock = ClockBox()
+            let dateBox = DateBox(Self.utcDate(hour: 10, minute: 0))
+
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: gatedOps),
+                transport: transport,
+                assertions: assertions,
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { _, _, _ in },
+                uptimeProvider: { clock.now },
+                dateProvider: { dateBox.now }
+            )
+
+            await controller.start(mode: .keepDisplayOn, duration: .halfHour)
+            let originalDeadline = try #require(controller.activeSession?.deadlineUptime)
+
+            let switchTask = Task { @MainActor in
+                await controller.updateRunningSession(
+                    to: .init(mode: .keepAwakeClosedLid, duration: .halfHour),
+                    preserveDeadline: true
+                )
+            }
+            await gatedOps.waitUntilPrompting()
+
+            // 模拟管理员授权弹窗耗时 600 秒
+            clock.now += 600
+            dateBox.now = dateBox.now.addingTimeInterval(600)
+            gatedOps.finishAuthorization(true)
+            await switchTask.value
+
+            #expect(controller.activeSession?.mode == .keepAwakeClosedLid)
+            #expect(controller.activeSession?.deadlineUptime == originalDeadline)
+            let startReq = try #require(transport.sessions.first?.requests.first)
+            #expect(startReq.0 == .start)
+            #expect(startReq.2 == 1_200)
+            #expect(assertions.created.last?.timeoutSeconds == 1_200)
+            await controller.stop(reason: .manual)
+        }
+
+        // Case B: 授权等待期间原定时已彻底到期 -> 不得创建陈旧 Helper 租约，干净转入 .ended(.expired)
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let gatedOps = AuthGatedHelperOps()
+            let transport = FakeTransport()
+            let assertions = FakeWakeAssertions()
+            let clock = ClockBox()
+            let dateBox = DateBox(Self.utcDate(hour: 10, minute: 0))
+
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: gatedOps),
+                transport: transport,
+                assertions: assertions,
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { _, _, _ in },
+                uptimeProvider: { clock.now },
+                dateProvider: { dateBox.now }
+            )
+
+            await controller.start(mode: .keepDisplayOn, duration: .fifteenMinutes)
+            let switchTask = Task { @MainActor in
+                await controller.updateRunningSession(
+                    to: .init(mode: .keepAwakeClosedLid, duration: .fifteenMinutes),
+                    preserveDeadline: true
+                )
+            }
+            await gatedOps.waitUntilPrompting()
+
+            clock.now += 1_000
+            dateBox.now = dateBox.now.addingTimeInterval(1_000)
+            gatedOps.finishAuthorization(true)
+            await switchTask.value
+
+            #expect(transport.sessions.isEmpty)
+            #expect(controller.state == .ended(.expired))
+            #expect(assertions.activeIDs.isEmpty)
+            #expect(prefs.hadActiveClosedLidSession == false)
+        }
+    }
+
+    @MainActor
+    @Test func dismissEndedNoticeClearsEndedButNeverClearsRestorationUnconfirmed() async {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let clock = ClockBox()
+        let transport = FakeTransport()
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport,
+            assertions: FakeWakeAssertions(),
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in },
+            uptimeProvider: { clock.now },
+            helperDiskPresenceChecker: { true }
+        )
+
+        // 1. 普通到期条幅（.ended(.expired)）可被关闭并回到 .off
+        await controller.start(mode: .preventIdle, duration: .fifteenMinutes)
+        clock.now += 900
+        await controller.refresh()
+        #expect(controller.state == .ended(.expired))
+
+        controller.dismissEndedNotice()
+        #expect(controller.state == .off)
+
+        // 2. 安全告警（.restorationUnconfirmed）绝不可被 dismissEndedNotice() 隐藏
+        prefs.hadActiveClosedLidSession = true
+        transport.statusReply = SleepOverrideReply(status: .restoreFailed, sleepDisabled: true, needsRecovery: true)
+        await controller.checkPreviousSessionRecoveryOnLaunch()
+        #expect(controller.state == .restorationUnconfirmed)
+
+        controller.dismissEndedNotice()
+        #expect(controller.state == .restorationUnconfirmed)
+    }
+
+    @MainActor
+    @Test func optionalExpiryNotificationDeliversOnlyWhenEnabled() async {
+        // 1. 关闭状态（默认）：定时到期完全静默
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let clock = ClockBox()
+            var notices: [(String, String, String)] = []
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+                transport: FakeTransport(),
+                assertions: FakeWakeAssertions(),
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { notices.append(($0, $1, $2)) },
+                shouldNotifyOnExpiry: { false },
+                uptimeProvider: { clock.now }
+            )
+
+            await controller.start(mode: .preventIdle, duration: .fifteenMinutes)
+            clock.now += 900
+            await controller.refresh()
+            #expect(controller.state == .ended(.expired))
+            #expect(notices.isEmpty)
+        }
+
+        // 2. 开启状态：定时到期投递明确中文提醒
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let clock = ClockBox()
+            var notices: [(String, String, String)] = []
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+                transport: FakeTransport(),
+                assertions: FakeWakeAssertions(),
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { notices.append(($0, $1, $2)) },
+                shouldNotifyOnExpiry: { true },
+                uptimeProvider: { clock.now }
+            )
+
+            await controller.start(mode: .preventIdle, duration: .fifteenMinutes)
+            clock.now += 900
+            await controller.refresh()
+            #expect(controller.state == .ended(.expired))
+            #expect(notices.count == 1)
+            #expect(notices.first?.0 == "休眠控制定时已到期")
+            #expect(notices.first?.1 == "已按计划自动恢复系统默认休眠。")
+            #expect(notices.first?.2 == "sleep-control-timer-expired")
+        }
+
+        // 3. NotificationManager.sleepTimerExpiredEnabled 默认关闭、启动不索权、持久化与拒权恢复
+        do {
+            let suite = "io.github.miohalationm.batteryarchive.tests.notif.timer.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defaults.removePersistentDomain(forName: suite)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let authorizer = StubNotificationAuthorizer(status: .authorized)
+            let manager = NotificationManager(
+                authorizer: authorizer,
+                defaults: defaults,
+                deliverer: { _ in true }
+            )
+            await manager.start()
+            #expect(manager.sleepTimerExpiredEnabled == false)
+            #expect(authorizer.requestCount == 0)
+
+            await manager.setSleepTimerExpiredEnabled(true)
+            #expect(manager.sleepTimerExpiredEnabled == true)
+            let reloaded = NotificationManager(authorizer: authorizer, defaults: defaults, deliverer: { _ in true })
+            #expect(reloaded.sleepTimerExpiredEnabled == true)
+
+            authorizer.status = .denied
+            await manager.setSleepTimerExpiredEnabled(true)
+            #expect(manager.sleepTimerExpiredEnabled == false)
+            #expect(manager.lastErrorMessage != nil)
+        }
+    }
+
     // MARK: - 6. 默认 312pt Popover 布局回归与 Option B 视觉 QA 渲染
 
     @MainActor
@@ -1626,6 +2384,8 @@ import Testing
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let clock = ClockBox()
+        let baseDate = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 15, minute: 0))!
+        let dateBox = DateBox(baseDate)
         let monitor = FakeLidDisplayMonitor()
         monitor.snapshot = ClosedLidDisplaySnapshot(
             lidClosed: false,
@@ -1645,7 +2405,8 @@ import Testing
             lidDisplayMonitor: monitor,
             telemetryProvider: { .init(sourceKnown: true, batteryPercent: 88, externalConnected: true, isCharging: false, thermal: .nominal) },
             noticeSender: { _, _, _ in },
-            uptimeProvider: { clock.now }
+            uptimeProvider: { clock.now },
+            dateProvider: { dateBox.now }
         )
 
         @discardableResult
@@ -1670,7 +2431,7 @@ import Testing
             await controller.stop(reason: .manual)
         }
 
-        // 2. 无外接屏展开态：OFF / 防闲置 / 屏幕常亮 / 合盖继续运行（含常开与定时）必须 0px 高度完全一致
+        // 2. 无外接屏展开态：OFF / 常开 / 定时（显示固定 20pt 行的 +15分/+30分 胶囊）/ 延长后 / .until 同日与跨日自定义芯片 全部 < 0.5pt 高度一致
         for (mode, duration) in [
             (SleepControlMode.preventIdle, WakeDuration.indefinite),
             (.keepDisplayOn, .indefinite),
@@ -1683,13 +2444,46 @@ import Testing
             await controller.stop(reason: .manual)
         }
 
+        // 延长后（自定义剩余芯片 + +15分/+30分 胶囊）同样保持 < 0.5pt 高度一致
+        await controller.start(mode: .preventIdle, duration: .halfHour)
+        await controller.extendRunningSession(by: 900)
+        let expandedExtendedSize = verifySize(SleepControlPopoverSection(sleepControl: controller, expanded: true).padding(.horizontal, 14).frame(width: 312))
+        #expect(abs(expandedExtendedSize.height - expandedNoExtOffSize.height) < 0.5)
+        await controller.stop(reason: .manual)
+
+        // .until(targetDate) 同日（「至 18:00」）与跨日（「至 明 08:00」）自定义芯片同样保持 < 0.5pt 高度一致
+        for targetDate in [
+            SleepControlPolicy.resolveNextClockTarget(hour: 18, minute: 0, now: baseDate),
+            SleepControlPolicy.resolveNextClockTarget(hour: 8, minute: 0, now: baseDate),
+        ] {
+            await controller.start(mode: .preventIdle, schedule: .until(targetDate: targetDate))
+            let expandedUntilSize = verifySize(SleepControlPopoverSection(sleepControl: controller, expanded: true).padding(.horizontal, 14).frame(width: 312))
+            #expect(abs(expandedUntilSize.height - expandedNoExtOffSize.height) < 0.5)
+            await controller.stop(reason: .manual)
+        }
+
+        // 2B. 内联「自定义…」子面板（按时长 & 到时间）严格贴合 312pt 宽度无横向溢出
+        for tab in [CustomTimerTab.duration, .clockTarget] {
+            let customSubWellSize = verifySize(
+                SleepControlPopoverSection(
+                    sleepControl: controller,
+                    expanded: true,
+                    customTimerExpanded: true,
+                    initialCustomTab: tab
+                )
+                .padding(.horizontal, 14)
+                .frame(width: 312)
+            )
+            #expect(customSubWellSize.height > expandedNoExtOffSize.height)
+        }
+
         // 合盖折叠态仍精确贴合 312pt
         await controller.start(mode: .keepAwakeClosedLid, duration: .fourHours)
         verifySize(SleepControlPopoverSection(sleepControl: controller, expanded: false).padding(.horizontal, 14).frame(width: 312))
         await controller.stop(reason: .manual)
 
-        // 3. 连接外接屏展开态：弹窗打开前同步 refreshEnvironment()，稳定呈现「合盖时息屏外接屏」开关（高度 > 无外接屏），
-        // 且 OFF 与 3 模式间同样 0px 跳变
+        // 3. 连接外接屏展开态：MacBook 统一常驻「合盖不休眠」开关，与无外接屏展开高度完全一致（0px 跳变），
+        // 且 OFF 与全部运行态间同样 0px 跳变
         monitor.push(ClosedLidDisplaySnapshot(
             lidClosed: false,
             internalAvailable: true,
@@ -1699,7 +2493,7 @@ import Testing
         ))
         controller.refreshEnvironment()
         let expandedWithExtOffSize = verifySize(SleepControlPopoverSection(sleepControl: controller, expanded: true).padding(.horizontal, 14).frame(width: 312))
-        #expect(expandedWithExtOffSize.height > expandedNoExtOffSize.height)
+        #expect(abs(expandedWithExtOffSize.height - expandedNoExtOffSize.height) < 0.5)
 
         for mode in SleepControlMode.allCases {
             await controller.start(mode: mode, duration: .oneHour)
@@ -1755,6 +2549,48 @@ import Testing
     }
 
     @MainActor
+    @Test func popoverTopPinnedHostKeepsTopContentAnchoredWhenTallerThanContainer() {
+        final class YTracker {
+            var topMinY: CGFloat = .nan
+        }
+
+        let tracker = YTracker()
+        let tallContent = VStack(spacing: 0) {
+            Color.clear
+                .frame(width: 312, height: 24)
+                .background(GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { tracker.topMinY = proxy.frame(in: .global).minY }
+                        .onChange(of: proxy.frame(in: .global).minY) { _, newY in
+                            tracker.topMinY = newY
+                        }
+                })
+            Color.clear.frame(width: 312, height: 576)
+        }
+        .frame(width: 312, alignment: .top)
+
+        // 模拟展开瞬间：内容已长至 600pt，而宿主窗口尚在 360pt；顶栏必须严格贴顶（minY == 0），绝不可上跳至 -120pt。
+        let hosting = NSHostingView(rootView: PopoverTopPinnedHost(content: tallContent) { _ in })
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 312, height: 360),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        hosting.frame = NSRect(x: 0, y: 0, width: 312, height: 360)
+        window.contentView = hosting
+        defer { window.close() }
+
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        #expect(tracker.topMinY.isFinite)
+        #expect(abs(tracker.topMinY) < 0.5)
+    }
+
+    @MainActor
     @Test func processActivityAndUIMinuteTickRunStrictlyOnDemand() async {
         let (prefs, defaults, suite) = makePreferences()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1775,10 +2611,15 @@ import Testing
             uptimeProvider: { clock.now }
         )
 
-        // 1. 零特权常开：不持有 App Nap 豁免，也不启动 UI 分钟刷新
+        // 1. 零特权常开：不持有 App Nap 豁免，也不启动 UI 分钟刷新；打开界面绝不无故改写 displayClockTick
         await controller.start(mode: .preventIdle, duration: .indefinite)
+        let tickAtIndefiniteStart = controller.displayClockTick
+        clock.now += 50
+        controller.setUISurfaceVisible(.statusPopover, visible: true)
+        #expect(controller.displayClockTick == tickAtIndefiniteStart)
         #expect(activity.activeCount == 0)
         #expect(controller.isUIMinuteTickRunning == false)
+        controller.setUISurfaceVisible(.statusPopover, visible: false)
 
         // 2. 切换为定时 1 小时：开始持有 App Nap 豁免以保护到期定时，但后台无可见 UI 时仍不启动每分钟 UI 刷新
         await controller.updateRunningSession(
@@ -1925,6 +2766,149 @@ import Testing
             try render(runningExpanded, scheme: scheme, to: output.appendingPathComponent("expanded-closed-lid-external-\(suffix).png"))
         }
         await controller.stop(reason: .manual)
+    }
+
+    @MainActor
+    @Test func stopRetriesOnFreshConnectionAndAutoClearsRestorationUnconfirmedOnRefresh() async {
+        final class ScriptedSession: SleepOverrideClientSession, @unchecked Sendable {
+            var onDisconnect: (@Sendable () -> Void)?
+            private let handler: @Sendable (SleepOverrideAction) throws -> SleepOverrideReply
+            private(set) var receivedActions: [SleepOverrideAction] = []
+
+            init(handler: @escaping @Sendable (SleepOverrideAction) throws -> SleepOverrideReply) {
+                self.handler = handler
+            }
+
+            func request(
+                _ action: SleepOverrideAction,
+                token: UUID,
+                seconds: Int,
+                policy: SleepOverridePolicy
+            ) async throws -> SleepOverrideReply {
+                receivedActions.append(action)
+                return try handler(action)
+            }
+
+            func invalidate() {}
+        }
+
+        final class ScriptedTransport: SleepOverrideTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var sessionHandlers: [@Sendable (SleepOverrideAction) throws -> SleepOverrideReply] = []
+            var statusReply: Result<SleepOverrideReply, Error> = .success(
+                SleepOverrideReply(status: .stopped, sleepDisabled: false, needsRecovery: false)
+            )
+            private(set) var createdSessions: [ScriptedSession] = []
+
+            func makeLeaseSession() -> any SleepOverrideClientSession {
+                lock.withLock {
+                    let fallback: @Sendable (SleepOverrideAction) throws -> SleepOverrideReply = { @Sendable _ in
+                        SleepOverrideReply(status: .stopped, sleepDisabled: false, needsRecovery: false)
+                    }
+                    let handler = sessionHandlers.isEmpty ? fallback : sessionHandlers.removeFirst()
+                    let session = ScriptedSession(handler: handler)
+                    createdSessions.append(session)
+                    return session
+                }
+            }
+
+            func readSleepOverrideStatus(token: UUID) async throws -> SleepOverrideReply {
+                try lock.withLock { try statusReply.get() }
+            }
+        }
+
+        // Case 1: 旧长连接在关闭瞬间返回 disconnected，但新建连接补发 .stop 成功 -> 直接干净结束，绝不误报「休眠恢复未确认」
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let transport = ScriptedTransport()
+            transport.sessionHandlers = [
+                { action in
+                    switch action {
+                    case .start:
+                        return SleepOverrideReply(status: .active, sleepDisabled: true, needsRecovery: true)
+                    case .stop:
+                        throw HelperClientError.disconnected
+                    default:
+                        return SleepOverrideReply(status: .active, sleepDisabled: true, needsRecovery: true)
+                    }
+                },
+                { action in
+                    #expect(action == .stop)
+                    return SleepOverrideReply(status: .stopped, sleepDisabled: false, needsRecovery: false)
+                },
+            ]
+
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+                transport: transport,
+                assertions: FakeWakeAssertions(),
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { _, _, _ in }
+            )
+
+            await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, duration: .indefinite))
+            #expect(controller.isClosedLidActive == true)
+
+            await controller.stop(reason: .manual)
+            #expect(controller.state == .off)
+            #expect(prefs.hadActiveClosedLidSession == false)
+            #expect(transport.createdSessions.count == 2)
+        }
+
+        // Case 2: 两次 .stop 均未确认恢复进入 .restorationUnconfirmed 后，Helper 稍后完成恢复 -> refresh() 自动清除告警回到 .off
+        do {
+            let (prefs, defaults, suite) = makePreferences()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let transport = ScriptedTransport()
+            transport.sessionHandlers = [
+                { action in
+                    if action == .start {
+                        return SleepOverrideReply(status: .active, sleepDisabled: true, needsRecovery: true)
+                    }
+                    return SleepOverrideReply(status: .restoreFailed, sleepDisabled: true, needsRecovery: true)
+                },
+                { _ in
+                    SleepOverrideReply(status: .restoreFailed, sleepDisabled: true, needsRecovery: true)
+                },
+            ]
+            transport.statusReply = .success(
+                SleepOverrideReply(status: .restoreFailed, sleepDisabled: true, needsRecovery: true)
+            )
+
+            let controller = SleepControlController(
+                preferences: prefs,
+                capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+                helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+                transport: transport,
+                assertions: FakeWakeAssertions(),
+                activityManager: FakeProcessActivity(),
+                displaySleepTrigger: FakeDisplaySleepTrigger(),
+                lidDisplayMonitor: FakeLidDisplayMonitor(),
+                telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+                noticeSender: { _, _, _ in }
+            )
+
+            await controller.start(.init(mode: .keepAwakeClosedLid, closedLidSleepExternalDisplay: true, duration: .indefinite))
+            await controller.stop(reason: .manual)
+            #expect(controller.state == .restorationUnconfirmed)
+
+            // 模拟后台 Helper 5 秒后自动恢复成功
+            transport.statusReply = .success(
+                SleepOverrideReply(status: .stopped, sleepDisabled: false, needsRecovery: false)
+            )
+            await controller.refresh(refreshEnvironment: false)
+            #expect(controller.state == .off)
+            #expect(prefs.hadActiveClosedLidSession == false)
+            #expect(controller.recoveryNotice != nil)
+        }
     }
 
     @MainActor

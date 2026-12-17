@@ -12,28 +12,36 @@ private struct PowerRangeStats: Sendable {
 private struct PowerRangeComputed: Sendable {
     var loadPoints: [TrendPoint]
     var temperaturePoints: [TrendPoint]
+    var sleepSpans: [ChartSleepSpan]
     var rangeTemperaturePeak: Double?
     var legacyLoadSnapshots: [BatterySnapshot]
     var rangeStats: PowerRangeStats
     var rangeOverallCoverage: Double
+    var rangeSleepSeconds: TimeInterval
+    var rangeActiveCoverage: Double
 }
 
-/// 功耗页信息架构：整机功耗 → 分项功耗 → 功耗趋势 / 温度趋势 → 电源诊断 → 高级采样。
+/// 功耗页信息架构：整机功耗 → 分项功耗 → 高耗电应用 → 功耗趋势 / 温度与热状态 → 电源诊断（高级采样配置统一收口在「设置」页）。
 ///
 /// 失效边界：页面根视图只持有历史状态（快照、时间范围等低频字段），
-/// 每秒变化的整机功耗/电池功率/温度/组件读数全部收进独立叶视图，历史 Chart 经
+/// 每秒变化的整机功耗/电池功率/温度/组件读数/热状态与按需进程归因全部收进独立叶视图，历史 Chart 经
 /// EquatableView 与输入绑定，不被实时值带着重建。
 struct PowerAnalysisView: View {
     @Environment(PowerSampler.self) private var sampler
+    @Environment(ProductNavigation.self) private var navigation
     @Environment(\.isSectionActive) private var isSectionActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var snapshots: [BatterySnapshot] = []
+    @State private var usageBuckets: [UsageBucket] = []
     @State private var loadPoints: [TrendPoint] = []
     @State private var temperaturePoints: [TrendPoint] = []
+    @State private var sleepSpans: [ChartSleepSpan] = []
     @State private var rangeTemperaturePeak: Double?
     @State private var legacyLoadSnapshots: [BatterySnapshot] = []
     @State private var rangeStats = PowerRangeStats()
     @State private var rangeOverallCoverage: Double = 0
+    @State private var rangeSleepSeconds: TimeInterval = 0
+    @State private var rangeActiveCoverage: Double = 0
     @State private var timeRange: TimeRange = .hour1
     @State private var needsSnapshotReload = true
     @State private var computeGeneration: UInt64 = 0
@@ -50,11 +58,13 @@ struct PowerAnalysisView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
                     PowerLoadHero(sampler: sampler)
-                    ComponentBreakdownCard(sampler: sampler)
+                    ComponentBreakdownCard(sampler: sampler) {
+                        navigation.openAdvancedSamplingSettings()
+                    }
+                    ProcessAttributionCard(monitor: sampler.processEnergyMonitor)
                     historyCard
                     temperatureCard
                     PowerDiagnosticsSection(sampler: sampler)
-                    AdvancedSamplingCard(sampler: sampler)
                     dataSourceFootnote
                 }
                 .padding(.horizontal, BBDesign.pagePadding)
@@ -73,6 +83,13 @@ struct PowerAnalysisView: View {
                     needsSnapshotReload = true
                 }
             }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                if isSectionActive {
+                    Task { await reloadSnapshotsAsync() }
+                } else {
+                    needsSnapshotReload = true
+                }
+            }
             .onChange(of: isSectionActive) { _, active in
                 if active && needsSnapshotReload {
                     Task { await reloadSnapshotsAsync() }
@@ -80,12 +97,19 @@ struct PowerAnalysisView: View {
             }
             .onChange(of: timeRange) {
                 let source = snapshots
+                let storedUsage = usageBuckets
+                let liveUsage = sampler.liveUsageBuckets()
                 let range = timeRange
                 computeGeneration &+= 1
                 let gen = computeGeneration
                 Task {
                     let computed = await Task.detached(priority: .userInitiated) {
-                        Self.computeRangeData(from: source, timeRange: range)
+                        Self.computeRangeData(
+                            from: source,
+                            usageBuckets: storedUsage,
+                            liveUsageBuckets: liveUsage,
+                            timeRange: range
+                        )
                     }.value
                     guard gen == computeGeneration else { return }
                     applyComputed(computed, animated: true)
@@ -100,13 +124,28 @@ struct PowerAnalysisView: View {
         computeGeneration &+= 1
         let gen = computeGeneration
         let range = timeRange
-        let (loaded, computed) = await Task.detached(priority: .userInitiated) {
+        let liveUsage = sampler.liveUsageBuckets()
+        let (loaded, storedUsage, computed) = await Task.detached(priority: .userInitiated) {
+            let now = Date()
             let loaded = DataStore.shared.localSnapshots()
-            let computed = Self.computeRangeData(from: loaded, timeRange: range)
-            return (loaded, computed)
+            let maxRangeHours = TimeRange.allCases.map(\.hours).max() ?? 24
+            let usageInterval = DateInterval(
+                start: now.addingTimeInterval(-maxRangeHours * 3_600),
+                end: now
+            )
+            let storedUsage = DataStore.shared.usageHistory(in: usageInterval, now: now).buckets
+            let computed = Self.computeRangeData(
+                from: loaded,
+                usageBuckets: storedUsage,
+                liveUsageBuckets: liveUsage,
+                timeRange: range,
+                now: now
+            )
+            return (loaded, storedUsage, computed)
         }.value
         guard !Task.isCancelled, gen == computeGeneration else { return }
         snapshots = loaded
+        usageBuckets = storedUsage
         applyComputed(computed, animated: false)
     }
 
@@ -115,10 +154,13 @@ struct PowerAnalysisView: View {
         let update = {
             loadPoints = computed.loadPoints
             temperaturePoints = computed.temperaturePoints
+            sleepSpans = computed.sleepSpans
             rangeTemperaturePeak = computed.rangeTemperaturePeak
             legacyLoadSnapshots = computed.legacyLoadSnapshots
             rangeStats = computed.rangeStats
             rangeOverallCoverage = computed.rangeOverallCoverage
+            rangeSleepSeconds = computed.rangeSleepSeconds
+            rangeActiveCoverage = computed.rangeActiveCoverage
         }
         if animated, !reduceMotion {
             withAnimation(ProductMotion.reading) { update() }
@@ -127,39 +169,84 @@ struct PowerAnalysisView: View {
         }
     }
 
-    // MARK: - 范围数据重建（纯计算，可在后台执行）
+    // MARK: - 范围数据重建（纯计算，单趟扫描，可在后台执行）
 
     nonisolated private static func computeRangeData(
         from source: [BatterySnapshot],
-        timeRange: TimeRange
+        usageBuckets: [UsageBucket],
+        liveUsageBuckets: [UsageBucket],
+        timeRange: TimeRange,
+        now: Date = Date()
     ) -> PowerRangeComputed {
-        let now = Date()
         let cutoff = now.addingTimeInterval(-timeRange.hours * 3600)
-        // 与 RangeStatistics 同口径：按 aggregateWindowStart 限窗并去重；系统与温度分别按各自覆盖率优选，避免丢弃同分钟温度样本。
+        // 单趟扫描同时完成：折线系统/温度去重、总覆盖率统计、达标聚合摘要与旧快照回退筛选，
+        // 口径与 RangeStatistics.systemPowerSummary / overallSystemCoverage 保持严格一致。
         var uniqueSystemByWindow: [Date: BatterySnapshot] = [:]
         var uniqueTempByWindow: [Date: BatterySnapshot] = [:]
+        var bestUsableSystemByWindow: [Date: BatterySnapshot] = [:]
+        var bestCoverageByWindow: [Date: Double] = [:]
+        var legacyCandidates: [BatterySnapshot] = []
+        var hasAggregates = false
+
         for snap in source {
-            guard let windowStart = snap.aggregateWindowStart,
-                  windowStart >= cutoff, windowStart < now else { continue }
-            if let existing = uniqueSystemByWindow[windowStart] {
-                let newCov = snap.systemCoverage ?? 0
-                let oldCov = existing.systemCoverage ?? 0
-                if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
+            if let windowStart = snap.aggregateWindowStart,
+               windowStart >= cutoff, windowStart < now
+            {
+                hasAggregates = true
+
+                if let existing = uniqueSystemByWindow[windowStart] {
+                    let newCov = snap.systemCoverage ?? 0
+                    let oldCov = existing.systemCoverage ?? 0
+                    if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
+                        uniqueSystemByWindow[windowStart] = snap
+                    }
+                } else {
                     uniqueSystemByWindow[windowStart] = snap
                 }
-            } else {
-                uniqueSystemByWindow[windowStart] = snap
-            }
-            if let existing = uniqueTempByWindow[windowStart] {
-                let newCov = snap.temperatureCoverage ?? 0
-                let oldCov = existing.temperatureCoverage ?? 0
-                if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
+
+                if let existing = uniqueTempByWindow[windowStart] {
+                    let newCov = snap.temperatureCoverage ?? 0
+                    let oldCov = existing.temperatureCoverage ?? 0
+                    if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
+                        uniqueTempByWindow[windowStart] = snap
+                    }
+                } else {
                     uniqueTempByWindow[windowStart] = snap
                 }
-            } else {
-                uniqueTempByWindow[windowStart] = snap
+
+                let rawCov = snap.systemCoverage ?? 0
+                let clampedCov = rawCov.isFinite ? min(1, max(0, rawCov)) : 0
+                if let existingCov = bestCoverageByWindow[windowStart] {
+                    if clampedCov > existingCov {
+                        bestCoverageByWindow[windowStart] = clampedCov
+                    }
+                } else {
+                    bestCoverageByWindow[windowStart] = clampedCov
+                }
+
+                if let coverage = snap.systemCoverage, coverage.isFinite, coverage >= 0.8,
+                   let avg = snap.systemPowerAverage, avg.isFinite,
+                   let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
+                {
+                    if let existing = bestUsableSystemByWindow[windowStart] {
+                        let existingCov = existing.systemCoverage ?? 0
+                        if coverage > existingCov || (coverage == existingCov && snap.timestamp >= existing.timestamp) {
+                            bestUsableSystemByWindow[windowStart] = snap
+                        }
+                    } else {
+                        bestUsableSystemByWindow[windowStart] = snap
+                    }
+                }
+            }
+
+            if !hasAggregates,
+               snap.timestamp >= cutoff, snap.timestamp <= now,
+               snap.trustedSystemLoad != nil
+            {
+                legacyCandidates.append(snap)
             }
         }
+
         let inRange = uniqueSystemByWindow.values.sorted {
             ($0.aggregateWindowStart ?? $0.timestamp) < ($1.aggregateWindowStart ?? $1.timestamp)
         }
@@ -188,20 +275,94 @@ struct PowerAnalysisView: View {
             return nil
         }.max()
 
-        let rangeOverallCoverage = RangeStatistics.overallSystemCoverage(
-            snapshots: source, rangeStart: cutoff, rangeEnd: now
+        let sleepSpans = UsageHistoryAnalysis.sleepSpans(
+            stored: usageBuckets,
+            live: liveUsageBuckets,
+            in: DateInterval(start: cutoff, end: now),
+            now: now
         )
+        let totalRangeSeconds = now.timeIntervalSince(cutoff)
+        let rangeSleepSeconds = min(totalRangeSeconds, sleepSpans.reduce(0.0) { $0 + $1.duration })
+        let coveredSeconds = bestCoverageByWindow.values.reduce(0.0) { $0 + $1 * 60 }
+        let rangeOverallCoverage: Double
+        let rangeActiveCoverage: Double
+        if totalRangeSeconds > 0 {
+            rangeOverallCoverage = min(1, max(0, coveredSeconds / totalRangeSeconds))
+            let activeSeconds = max(0, totalRangeSeconds - rangeSleepSeconds)
+            rangeActiveCoverage = activeSeconds > 0
+                ? min(1, max(0, coveredSeconds / activeSeconds))
+                : 1.0
+        } else {
+            rangeOverallCoverage = 0
+            rangeActiveCoverage = 0
+        }
 
-        let (legacySnapshots, legacyStats) = computeLegacyStats(from: source, cutoff: cutoff, now: now)
-        let stats = computeAggregateStats(from: source, rangeStart: cutoff, rangeEnd: now) ?? legacyStats
+        let aggregateStats: PowerRangeStats? = {
+            guard !bestUsableSystemByWindow.isEmpty else { return nil }
+            var totalEnergy = 0.0
+            var effectiveSeconds = 0.0
+            var maxPeak = 0.0
+            var minAvg: Double?
+            for snap in bestUsableSystemByWindow.values {
+                let cov = min(1, max(0, snap.systemCoverage ?? 0))
+                totalEnergy += snap.systemEnergyWh ?? 0
+                effectiveSeconds += cov * 60
+                if let peak = snap.systemPowerPeak, peak.isFinite {
+                    maxPeak = max(maxPeak, peak)
+                }
+                if let avg = snap.systemPowerAverage, avg.isFinite {
+                    minAvg = minAvg.map { min($0, avg) } ?? avg
+                }
+            }
+            let effectiveHours = effectiveSeconds / 3600
+            guard effectiveHours > 0 else { return nil }
+            let averageWatts = totalEnergy / effectiveHours
+            return PowerRangeStats(
+                average: averageWatts,
+                peak: max(maxPeak, averageWatts),
+                low: minAvg,
+                sampleCount: bestUsableSystemByWindow.count,
+                coverage: effectiveSeconds
+            )
+        }()
+
+        let legacySnapshots: [BatterySnapshot]
+        let legacyStats: PowerRangeStats
+        if hasAggregates {
+            legacySnapshots = []
+            legacyStats = PowerRangeStats()
+        } else {
+            let sortedLegacy = legacyCandidates.sorted { $0.timestamp < $1.timestamp }
+            var count = 0
+            var sum = 0.0
+            var peak = 0.0
+            var low: Double?
+            for snap in sortedLegacy where snap.wattage > 0.05 {
+                count += 1
+                sum += snap.wattage
+                peak = max(peak, snap.wattage)
+                low = low.map { min($0, snap.wattage) } ?? snap.wattage
+            }
+            legacySnapshots = sortedLegacy
+            legacyStats = PowerRangeStats(
+                average: count > 0 ? sum / Double(count) : 0,
+                peak: count > 0 ? peak : 0,
+                low: low,
+                sampleCount: sortedLegacy.count,
+                coverage: max(0, (sortedLegacy.last?.timestamp.timeIntervalSince(sortedLegacy.first?.timestamp ?? now)) ?? 0)
+            )
+        }
 
         return PowerRangeComputed(
             loadPoints: loadPoints,
             temperaturePoints: temperaturePoints,
+            sleepSpans: sleepSpans,
             rangeTemperaturePeak: rangeTemperaturePeak,
             legacyLoadSnapshots: legacySnapshots,
-            rangeStats: stats,
-            rangeOverallCoverage: rangeOverallCoverage
+            rangeStats: aggregateStats ?? legacyStats,
+            rangeOverallCoverage: rangeOverallCoverage,
+            rangeSleepSeconds: rangeSleepSeconds,
+            rangeActiveCoverage: rangeActiveCoverage
         )
     }
 
@@ -230,26 +391,6 @@ struct PowerAnalysisView: View {
         return ChartDownsampler.downsampleTrendPoints(points, maxPoints: 240)
     }
 
-    nonisolated private static func computeAggregateStats(
-        from source: [BatterySnapshot],
-        rangeStart: Date,
-        rangeEnd: Date
-    ) -> PowerRangeStats? {
-        guard let summary = RangeStatistics.systemPowerSummary(
-            snapshots: source,
-            rangeStart: rangeStart,
-            rangeEnd: rangeEnd
-        ) else { return nil }
-
-        return PowerRangeStats(
-            average: summary.averageWatts,
-            peak: summary.peakWatts,
-            low: summary.lowWatts,
-            sampleCount: summary.usableMinuteCount,
-            coverage: summary.effectiveSeconds
-        )
-    }
-
     private static func legacyPoints(_ snaps: [BatterySnapshot]) -> [TrendPoint] {
         var points: [TrendPoint] = []
         var previousTime: Date?
@@ -260,43 +401,6 @@ struct PowerAnalysisView: View {
         }
         // 在原始连续序列上标记真实缺口后再抽稀，避免 6h/24h 抽稀后点距 >90s 把整条曲线拆碎。
         return ChartDownsampler.downsampleTrendPoints(points, maxPoints: 240)
-    }
-
-    nonisolated private static func computeLegacyStats(
-        from source: [BatterySnapshot],
-        cutoff: Date,
-        now: Date
-    ) -> ([BatterySnapshot], PowerRangeStats) {
-        let hasAggregates = source.contains {
-            guard let windowStart = $0.aggregateWindowStart else { return false }
-            return windowStart >= cutoff && windowStart < now
-        }
-        if hasAggregates {
-            return ([], PowerRangeStats())
-        }
-        let filtered = source
-            .filter { $0.timestamp >= cutoff && $0.timestamp <= now }
-            .filter { $0.trustedSystemLoad != nil }
-            .sorted { $0.timestamp < $1.timestamp }
-
-        var count = 0
-        var sum = 0.0
-        var peak = 0.0
-        var low: Double?
-        for snap in filtered where snap.wattage > 0.05 {
-            count += 1
-            sum += snap.wattage
-            peak = max(peak, snap.wattage)
-            low = low.map { min($0, snap.wattage) } ?? snap.wattage
-        }
-        let stats = PowerRangeStats(
-            average: count > 0 ? sum / Double(count) : 0,
-            peak: count > 0 ? peak : 0,
-            low: low,
-            sampleCount: filtered.count,
-            coverage: max(0, (filtered.last?.timestamp.timeIntervalSince(filtered.first?.timestamp ?? now)) ?? 0)
-        )
-        return (filtered, stats)
     }
 
     private var hasRangeStats: Bool {
@@ -325,25 +429,41 @@ struct PowerAnalysisView: View {
                     color: .bbAmber,
                     value: currentLoadText
                 )
+                if rangeSleepSeconds >= 60 {
+                    ChartLegendItem(
+                        label: "休眠",
+                        color: .bbPurple,
+                        value: UsageTimeFormat.duration(rangeSleepSeconds)
+                    )
+                }
                 Spacer()
-                StatusPillBadge(text: coverageText, tint: .bbBlue)
+                StatusPillBadge(text: coverageText, tint: coverageTint)
             }
 
             if loadPoints.isEmpty && legacyLoadSnapshots.isEmpty {
                 EmptyChartState(
-                    title: "正在建立功耗趋势",
-                    detail: "有可用功耗数据后这里会持续更新",
-                    systemImage: "bolt.slash"
+                    title: rangeSleepSeconds >= 60 ? "最近 \(timeRange.rawValue) 主要处于休眠" : "正在建立功耗趋势",
+                    detail: rangeSleepSeconds >= 60
+                        ? "休眠期间不采集瞬时功耗，唤醒后将继续绘制曲线"
+                        : "有可用功耗数据后这里会持续更新",
+                    systemImage: rangeSleepSeconds >= 60 ? "moon.zzz.fill" : "bolt.slash"
                 )
             } else if !loadPoints.isEmpty {
-                TrendChartPlot(points: loadPoints, timeRange: timeRange, unit: "W", tintColor: .bbAmber)
-                    .equatable()
+                TrendChartPlot(
+                    points: loadPoints,
+                    timeRange: timeRange,
+                    unit: "W",
+                    tintColor: .bbAmber,
+                    sleepSpans: sleepSpans
+                )
+                .equatable()
             } else {
                 TrendChartPlot(
                     points: Self.legacyPoints(legacyLoadSnapshots),
                     timeRange: timeRange,
                     unit: "W",
-                    tintColor: .bbAmber
+                    tintColor: .bbAmber,
+                    sleepSpans: sleepSpans
                 )
                 .equatable()
             }
@@ -383,29 +503,44 @@ struct PowerAnalysisView: View {
         return legacyLoadSnapshots.last.map { String(format: "%.1f W", $0.wattage) }
     }
 
-    /// 温度趋势：v5 时长加权平均，顶部摘要胶囊经叶视图隔离实时温度。
+    /// 温度与热状态：展示实时热压力与降频风险 + 电池温度 v5 时长加权趋势。
     private var temperatureCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "电池温度趋势", systemImage: "thermometer.medium", tint: .orange) {
+            SectionHeader(title: "温度与热状态", systemImage: "thermometer.medium", tint: .orange) {
                 TemperatureSummaryChips(
                     sampler: sampler,
                     peakTemperature: rangeTemperaturePeak,
                     timeRange: timeRange
                 )
             }
+            ThermalPressureBanner(sampler: sampler)
             if temperaturePoints.isEmpty {
                 EmptyChartState(
-                    title: "正在建立温度趋势",
-                    detail: "持续运行几分钟后会自动绘制电池温度曲线",
-                    systemImage: "thermometer"
+                    title: rangeSleepSeconds >= 60 ? "最近 \(timeRange.rawValue) 主要处于休眠" : "正在建立温度趋势",
+                    detail: rangeSleepSeconds >= 60
+                        ? "休眠期间不采集电池温度，唤醒后将继续绘制曲线"
+                        : "持续运行几分钟后会自动绘制电池温度曲线",
+                    systemImage: rangeSleepSeconds >= 60 ? "moon.zzz.fill" : "thermometer"
                 )
             } else {
+                if rangeSleepSeconds >= 60 {
+                    HStack(spacing: 12) {
+                        ChartLegendItem(label: "电池温度", color: .orange, value: nil)
+                        ChartLegendItem(
+                            label: "休眠",
+                            color: .bbPurple,
+                            value: UsageTimeFormat.duration(rangeSleepSeconds)
+                        )
+                        Spacer()
+                    }
+                }
                 TrendChartPlot(
                     points: temperaturePoints,
                     timeRange: timeRange,
                     unit: "°C",
                     tintColor: .orange,
-                    isTemperature: true
+                    isTemperature: true,
+                    sleepSpans: sleepSpans
                 )
                 .equatable()
             }
@@ -414,14 +549,27 @@ struct PowerAnalysisView: View {
     }
 
     private var coverageText: String {
-        guard hasRangeStats, rangeStats.coverage > 0 else {
+        if !hasRangeStats || rangeStats.coverage <= 0 {
+            if rangeSleepSeconds >= 60 {
+                return "休眠 \(UsageTimeFormat.duration(rangeSleepSeconds))"
+            }
             return rangeStats.sampleCount == 1 ? "正在采集数据" : "尚无记录"
         }
         let duration = UsageTimeFormat.duration(rangeStats.coverage)
-        if rangeOverallCoverage > 0 && rangeOverallCoverage < 0.9 {
-            return "已记录 \(duration) · 部分时段未记录"
+        let effectiveCoverage = rangeSleepSeconds >= 60 ? rangeActiveCoverage : rangeOverallCoverage
+        if effectiveCoverage > 0 && effectiveCoverage < 0.9 {
+            return rangeSleepSeconds >= 60
+                ? "活跃已记录 \(duration) · 部分未记录"
+                : "已记录 \(duration) · 部分时段未记录"
         }
-        return "已记录 \(duration)"
+        return rangeSleepSeconds >= 60 ? "活跃已记录 \(duration)" : "已记录 \(duration)"
+    }
+
+    private var coverageTint: Color {
+        if (!hasRangeStats || rangeStats.coverage <= 0), rangeSleepSeconds >= 60 {
+            return .bbPurple
+        }
+        return .bbBlue
     }
 
     private var dataSourceFootnote: some View {
@@ -435,7 +583,7 @@ struct PowerAnalysisView: View {
     }
 }
 
-// MARK: - 实时温度摘要胶囊（独立叶视图防止根视图随读数刷新）
+// MARK: - 实时温度与热状态叶视图（独立隔离防止历史图表随读数重建）
 
 private struct TemperatureSummaryChips: View {
     let sampler: PowerSampler
@@ -451,6 +599,34 @@ private struct TemperatureSummaryChips: View {
                 StatusPillBadge(text: "近\(timeRange.rawValue)最高 \(String(format: "%.1f°C", peak))", tint: .bbAmber)
             }
         }
+    }
+}
+
+private struct ThermalPressureBanner: View {
+    let sampler: PowerSampler
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let level = sampler.thermalLevel
+        HStack(spacing: 11) {
+            BrandSymbol(systemImage: level.symbolName, tint: level.tint, size: 28)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp.byLayer))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text("系统热压力：\(level.label)")
+                        .font(BBType.bodyMedium)
+                        .foregroundStyle(Color.bbInk)
+                    StatusPillBadge(text: level.throttlingBadge, tint: level.tint, showDot: true)
+                }
+                Text(level.detail)
+                    .font(BBType.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+        }
+        .productWell(tint: level.tint, padding: 11)
+        .animation(reduceMotion ? nil : ProductMotion.selection, value: level)
     }
 }
 
@@ -536,9 +712,9 @@ private struct PowerLoadHero: View {
             )
             MetricWellCell(
                 title: "系统热压力",
-                value: sampler.currentThermalState,
-                systemImage: "thermometer.medium",
-                tint: sampler.currentThermalState == "正常" ? .bbMint : .orange
+                value: sampler.thermalLevel.label,
+                systemImage: sampler.thermalLevel.symbolName,
+                tint: sampler.thermalLevel.tint
             )
         }
     }
@@ -583,17 +759,20 @@ private struct PowerLoadHero: View {
 /// 否则只给绝对瓦数，不制造无意义的百分比。
 private struct ComponentBreakdownCard: View {
     let sampler: PowerSampler
+    let onOpenSettings: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let freshnessLimit: TimeInterval = 30
 
     var body: some View {
+        let state = sampler.helperState
+
         VStack(alignment: .leading, spacing: 14) {
             SectionHeader(title: "分项功耗", systemImage: "cpu.fill", tint: .bbBlue) {
                 StatusPillBadge(
-                    text: sampler.helperEnabled ? "已开启" : "未开启",
-                    tint: sampler.helperEnabled ? .bbMint : .secondary,
+                    text: headerStatusText(state: state),
+                    tint: headerStatusTint(state: state),
                     showDot: sampler.helperEnabled
                 )
             }
@@ -615,32 +794,133 @@ private struct ComponentBreakdownCard: View {
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
 
                 stalenessNote(isStale: isStale)
+                enabledHelperNotice(state: state)
 
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle").font(.system(size: 10.5))
-                    Text("分项功耗为估算值，之和不等于整机功耗（屏幕等其他部件计入整机）。")
+                    Text("分项功耗为估算值，之和不等于整机功耗（屏幕等其他部件计入整机）；可在「设置」中管理高级采样。")
                         .font(BBType.caption)
                 }
                 .foregroundStyle(.secondary)
             } else {
-                HStack(spacing: 12) {
-                    BrandSymbol(systemImage: "lock.fill", tint: .bbBlue, size: 30)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("开启高级采样后显示 CPU、GPU 与内存分项估算")
-                            .font(BBType.bodyMedium)
-                            .foregroundStyle(Color.bbInk)
-                        Text("关闭时不影响基础功耗与电池记录，开启时按需安装后台采样服务。")
-                            .font(BBType.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .productWell(tint: .bbBlue, padding: 12)
-                .transition(reduceMotion ? .identity : .opacity)
+                disabledGuidanceWell(state: state)
+                    .transition(reduceMotion ? .identity : .opacity)
             }
         }
         .productCard(accent: .bbBlue)
         .animation(reduceMotion ? nil : ProductMotion.reveal, value: sampler.helperEnabled)
+    }
+
+    private func headerStatusText(state: HelperLifecycleState) -> String {
+        if sampler.helperEnabled { return "已开启" }
+        switch state {
+        case .needsUpdate: return "需要更新"
+        case .error: return "服务异常"
+        case .starting: return "正在开启"
+        case .removing: return "正在移除"
+        default: return "未开启"
+        }
+    }
+
+    private func headerStatusTint(state: HelperLifecycleState) -> Color {
+        if sampler.helperEnabled { return .bbMint }
+        switch state {
+        case .needsUpdate: return .orange
+        case .error: return .red
+        case .starting, .removing: return .bbAmber
+        default: return .secondary
+        }
+    }
+
+    @ViewBuilder
+    private func enabledHelperNotice(state: HelperLifecycleState) -> some View {
+        switch state {
+        case .needsUpdate:
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
+                Text("后台辅助服务需要更新，请前往设置重新授权。")
+                    .font(BBType.caption)
+                Spacer(minLength: 8)
+                Button("前往设置处理", action: onOpenSettings)
+                    .adaptiveGlassButton(tint: .orange)
+                    .controlSize(.small)
+            }
+            .foregroundStyle(.orange)
+            .productWell(tint: .orange, padding: 10)
+        case .error(let message):
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
+                Text(message)
+                    .font(BBType.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("前往设置处理", action: onOpenSettings)
+                    .adaptiveGlassButton(tint: .red)
+                    .controlSize(.small)
+            }
+            .foregroundStyle(.red)
+            .productWell(tint: .red, padding: 10)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func disabledGuidanceWell(state: HelperLifecycleState) -> some View {
+        let wellTint: Color
+        let symbol: String
+        let title: String
+        let detail: String
+        let actionTitle: String
+
+        switch state {
+        case .needsUpdate:
+            wellTint = .orange
+            symbol = "arrow.triangle.2.circlepath"
+            title = "后台辅助服务需要更新"
+            detail = "前往「设置」更新并重新授权后，即可恢复 CPU、GPU 与内存分项功耗采样。"
+            actionTitle = "前往设置处理"
+        case .error(let message):
+            wellTint = .red
+            symbol = "exclamationmark.triangle.fill"
+            title = "高级采样服务当前不可用"
+            detail = message
+            actionTitle = "前往设置处理"
+        default:
+            wellTint = .bbBlue
+            symbol = "lock.fill"
+            title = "开启高级采样后显示 CPU、GPU 与内存分项估算"
+            detail = "可在「设置」中按需开启；关闭时不影响基础功耗与电池记录。"
+            actionTitle = "前往设置"
+        }
+
+        return HStack(spacing: 12) {
+            BrandSymbol(systemImage: symbol, tint: wellTint, size: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(BBType.bodyMedium)
+                    .foregroundStyle(Color.bbInk)
+                Text(detail)
+                    .font(BBType.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if sampler.isHelperBusy {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button(action: onOpenSettings) {
+                    HStack(spacing: 4) {
+                        Text(actionTitle)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .adaptiveGlassButton(tint: wellTint)
+                .controlSize(.small)
+            }
+        }
+        .productWell(tint: wellTint, padding: 12)
     }
 
     @ViewBuilder
@@ -700,6 +980,221 @@ private struct ComponentBreakdownCard: View {
                 .foregroundStyle(sampleFresh && measured ? Color.bbInk : .secondary)
                 .frame(minWidth: 96, alignment: .trailing)
         }
+    }
+}
+
+// MARK: - 高耗电应用归因（按需零权限，独立叶视图防止污染图表重绘）
+
+private struct ProcessAttributionCard: View {
+    let monitor: ProcessEnergyMonitor
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "高耗电应用", systemImage: "flame.fill", tint: .bbAmber) {
+                HStack(spacing: 8) {
+                    statusPill
+                    Button {
+                        monitor.refreshNow()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                    }
+                    .adaptiveGlassButton()
+                    .controlSize(.small)
+                    .disabled(!monitor.isActive)
+                    .help("立即刷新当前应用功耗归因")
+                    .accessibilityLabel("刷新高耗电应用")
+                }
+            }
+
+            contentBody
+
+            HStack(spacing: 5) {
+                Image(systemName: "info.circle").font(.system(size: 10.5))
+                Text(footnoteText)
+                    .font(BBType.caption)
+            }
+            .foregroundStyle(.secondary)
+        }
+        .productCard(accent: .bbAmber)
+    }
+
+    @ViewBuilder
+    private var statusPill: some View {
+        switch monitor.state {
+        case .idle:
+            StatusPillBadge(text: "按需暂停", tint: .secondary)
+        case .sampling:
+            StatusPillBadge(text: "采集中…", tint: .bbAmber, showDot: true)
+        case .ready(_, let hasKernelEnergy, let windowSeconds, _):
+            let sec = max(1, Int(windowSeconds.rounded()))
+            StatusPillBadge(
+                text: hasKernelEnergy ? "近 \(sec) 秒均值" : "CPU · 近 \(sec) 秒",
+                tint: .bbMint,
+                showDot: true
+            )
+        }
+    }
+
+    private var footnoteText: String {
+        switch monitor.state {
+        case .ready(_, false, _, _):
+            return "仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的用户应用；不含系统级后台进程，离开「功耗」页即停。"
+        default:
+            return "仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的用户应用；不含 GPU、屏幕背光与系统级进程，离开即停。"
+        }
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        switch monitor.state {
+        case .idle, .sampling:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在采样当前用户应用功耗…")
+                        .font(BBType.bodyMedium)
+                        .foregroundStyle(Color.bbInk)
+                    Text("无需管理员权限，约 1.5 秒后首次评估，9 秒内平滑稳定")
+                        .font(BBType.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .productWell(tint: .bbAmber, padding: 12)
+        case .ready(let consumers, let hasKernelEnergy, let windowSeconds, _):
+            let sec = max(1, Int(windowSeconds.rounded()))
+            if consumers.isEmpty {
+                HStack(spacing: 11) {
+                    BrandSymbol(systemImage: "checkmark.circle.fill", tint: .bbMint, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前无高耗电应用")
+                            .font(BBType.bodyMedium)
+                            .foregroundStyle(Color.bbInk)
+                        Text(
+                            hasKernelEnergy
+                                ? "最近 \(sec) 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒"
+                                : "最近 \(sec) 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用"
+                        )
+                            .font(BBType.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .productWell(tint: .bbMint, padding: 12)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(consumers) { consumer in
+                        consumerRow(consumer, hasKernelEnergy: hasKernelEnergy)
+                    }
+                }
+                .productWell(tint: .bbAmber, padding: 12)
+                .animation(reduceMotion ? nil : ProductMotion.reading, value: consumers)
+            }
+        }
+    }
+
+    private func consumerRow(_ consumer: ProcessEnergyConsumer, hasKernelEnergy: Bool) -> some View {
+        let isHeavy = consumer.severity == .heavy
+        let barColor: Color = isHeavy ? .orange : .bbAmber
+        let displayTitle = monitor.displayName(for: consumer)
+        let showsWatts = hasKernelEnergy && (consumer.energyWatts ?? 0) >= 0.1
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                if let icon = monitor.icon(for: consumer) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 22, height: 22)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                } else {
+                    BrandSymbol(systemImage: "terminal.fill", tint: barColor, size: 22)
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(displayTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.bbInk)
+                        .lineLimit(1)
+                    if let subtitle = rowSubtitle(consumer, showsWatts: showsWatts) {
+                        Text(subtitle)
+                            .font(BBType.micro.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .frame(width: 178, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(barColor.opacity(scheme == .dark ? 0.16 : 0.10))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: isHeavy ? [.orange, .red] : [.bbAmber, .orange],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(6, geo.size.width * consumer.relativeShare))
+                }
+            }
+            .frame(height: 7)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if showsWatts, let watts = consumer.energyWatts {
+                    Text(String(format: "%.1f W", watts))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isHeavy ? Color.orange : Color.bbInk)
+                    Text(String(format: "CPU %.0f%%", consumer.cpuPercent))
+                        .font(BBType.micro.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if consumer.triggerReason == .highWakeups {
+                    Text("\(Int(consumer.wakeupsPerSecond.rounded())) 次/秒")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isHeavy ? Color.orange : Color.bbInk)
+                    Text(String(format: "CPU %.0f%%", consumer.cpuPercent))
+                        .font(BBType.micro.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(String(format: "CPU %.0f%%", consumer.cpuPercent))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isHeavy ? Color.orange : Color.bbInk)
+                }
+            }
+            .frame(minWidth: 118, alignment: .trailing)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func rowSubtitle(_ consumer: ProcessEnergyConsumer, showsWatts: Bool) -> String? {
+        var parts: [String] = []
+        switch consumer.triggerReason {
+        case .highPower:
+            break
+        case .highCPU:
+            parts.append("持续高 CPU")
+        case .highWakeups:
+            if showsWatts {
+                parts.append("高频唤醒 · \(Int(consumer.wakeupsPerSecond.rounded())) 次/秒")
+            } else {
+                parts.append("高频唤醒")
+            }
+        }
+        if consumer.processCount > 1 {
+            parts.append("共 \(consumer.processCount) 个进程")
+        }
+        if consumer.triggerReason != .highWakeups, consumer.wakeupsPerSecond >= 400 {
+            parts.append("\(Int(consumer.wakeupsPerSecond.rounded())) 次唤醒/秒")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

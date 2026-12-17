@@ -48,8 +48,36 @@ final class PowerSampler {
     @ObservationIgnored nonisolated(unsafe) private var iopsSourceCleanup: IOPSSourceCleanup?
     @ObservationIgnored nonisolated(unsafe) private var healthHistoryObserver: NSObjectProtocol?
     @ObservationIgnored private var systemEventObservers: [NSObjectProtocol] = []
+    enum SurfaceRefreshDecision: Equatable, Sendable {
+        case sampleImmediately
+        case deferAsync
+        case skipDuplicate
+    }
+
+    nonisolated static let freshReadingMaxAge: TimeInterval = 20
+    nonisolated static let surfaceRefreshDedupInterval: TimeInterval = 1.5
+
+    nonisolated static func surfaceRefreshDecision(
+        sourceKnown: Bool,
+        lastSampleAge: TimeInterval?
+    ) -> SurfaceRefreshDecision {
+        guard sourceKnown,
+              let age = lastSampleAge,
+              age.isFinite,
+              age >= 0,
+              age < freshReadingMaxAge else {
+            return .sampleImmediately
+        }
+        if age < surfaceRefreshDedupInterval {
+            return .skipDuplicate
+        }
+        return .deferAsync
+    }
+
     @ObservationIgnored private var baseReadingCoalescer = NotificationCoalescer()
     @ObservationIgnored private var pendingEventReadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSurfaceRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastBaseSampleMonotonic: TimeInterval?
 
     private(set) var currentLevel: Double = 0
     private(set) var currentIsCharging: Bool = false
@@ -91,7 +119,11 @@ final class PowerSampler {
     /// 电池温度（°C）；按 0.05°C 阈值门控，避免无关读数触发视图重绘。
     private(set) var currentTemperature: Double? = nil
     private(set) var currentLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
-    private(set) var currentThermalState = "正常"
+    /// 系统热压力与降频风险分级（事件驱动更新，零权限零额外功耗）。
+    private(set) var thermalLevel: SystemThermalLevel = SystemThermalLevel(processInfoState: ProcessInfo.processInfo.thermalState)
+    var currentThermalState: String { thermalLevel.label }
+    /// 按需高耗电应用归因监视器：仅在主窗口停留在「功耗」页且未息屏/休眠时运行。
+    let processEnergyMonitor: ProcessEnergyMonitor
     private(set) var currentInfo: BatteryInfo?
     /// 健康口径：UI 首选 macOS system_profiler 报告的「最大容量」；
     /// FullChargeCapacity÷DesignCapacity 仅作回退并标注「容量比估算」，
@@ -175,6 +207,9 @@ final class PowerSampler {
     @ObservationIgnored var onScreensStateChanged: (() -> Void)?
     /// 供电状态/电量/热压力更新回调（供休眠控制低电量与拔电保护实时裁决）。
     @ObservationIgnored var onTelemetryUpdated: (() -> Void)?
+    /// 整机实时功率（按 0.1 W 舍入）变化回调（供「百分比与功耗」状态栏样式按需刷新，零额外定时器）。
+    @ObservationIgnored var onMenuBarPowerTick: (() -> Void)?
+    @ObservationIgnored private var lastMenuBarPowerTenths: Int?
     @ObservationIgnored private var componentGeneration: UInt64 = 0
     @ObservationIgnored private var componentTask: Task<Void, Never>?
     private(set) var cpuPowerAvailable = false
@@ -190,8 +225,12 @@ final class PowerSampler {
     /// 高级采样开关持久化键
     private static let helperEnabledKey = "BatteryArchiveHelperEnabled"
 
-    init(dataStore: DataStore = .shared) {
+    init(
+        dataStore: DataStore = .shared,
+        processEnergyMonitor: ProcessEnergyMonitor? = nil
+    ) {
         self.dataStore = dataStore
+        self.processEnergyMonitor = processEnergyMonitor ?? ProcessEnergyMonitor()
         self.usageAggregator = UsageTelemetryAggregator(
             measurementEpoch: dataStore.usageMeasurementEpoch
         )
@@ -223,6 +262,8 @@ final class PowerSampler {
         let reading = reader.readBatteryReading()
         estimateStateSince = Date()
 
+        // 首次启动时若窗口已经停留在功耗页（如启动直达功耗页），同步拉起按需归因采样。
+        syncProcessEnergyMonitor()
         // 接线 SleepWatcher：通过系统休眠/唤醒事件维护 isSleeping 与睡眠时长，
         // 并在睡眠开始立即截断聚合器连续量
         sleepWatcher.onSleep = { [weak self] in
@@ -299,6 +340,9 @@ final class PowerSampler {
         // 不得写状态或 journal；随后才撤销各事件源与定时器。
         pendingEventReadTask?.cancel()
         pendingEventReadTask = nil
+        pendingSurfaceRefreshTask?.cancel()
+        pendingSurfaceRefreshTask = nil
+        lastBaseSampleMonotonic = nil
         // 复位合并窗口：若 stop 恰发生在 delay 窗口内，pendingSince 会永久滞留，
         // 之后的 start() 里所有事件都会被判 mergeIntoPending 而不再立即读取，
         // 事件驱动采样静默失效。此处按「已完成」记账清空 pending 状态。
@@ -306,6 +350,7 @@ final class PowerSampler {
         dispatchTimer?.cancel()
         dispatchTimer = nil
         stopComponentPowerTimer()
+        processEnergyMonitor.setActive(false)
         storageTimer?.invalidate()
         storageTimer = nil
         chargePolicyTimer?.invalidate()
@@ -362,7 +407,11 @@ final class PowerSampler {
         systemEventObservers.append(center.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.handleSystemEvent() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.syncThermalLevelFromProcessInfo()
+                self.handleSystemEvent()
+            }
         })
     }
 
@@ -440,7 +489,9 @@ final class PowerSampler {
 
     // MARK: - 界面可见性
 
-    /// 登记主窗口 / 菜单栏弹窗的可见性。任一界面打开即立即采样并切到前台节奏；
+    /// 登记主窗口 / 菜单栏弹窗的可见性。任一界面打开即切到前台节奏：
+    /// 已有新鲜读数（<20s）时不阻塞首帧，在下一轮异步补采（1.5s 内刚采过直接去重跳过）；
+    /// 来源未知或读数过期则立即同步读取。
     /// 只有最后一个界面关闭后才回到后台低频，避免两个界面互相覆盖生命周期。
     /// 主窗口隐藏/最小化时同步停止按需分项采样；仅打开菜单栏弹窗绝不启动 Helper 轮询。
     func setReadingSurface(_ surface: LiveReadingSurface, visible: Bool) {
@@ -453,6 +504,9 @@ final class PowerSampler {
         }
         if active {
             flushPendingBackgroundReadTimestamps()
+        } else {
+            pendingSurfaceRefreshTask?.cancel()
+            pendingSurfaceRefreshTask = nil
         }
         if surface == .mainWindow {
             if visible {
@@ -462,18 +516,58 @@ final class PowerSampler {
             } else {
                 stopComponentPowerTimer()
             }
+            syncProcessEnergyMonitor()
         }
         let newInterval = effectiveRefreshInterval
 
         guard isStarted else { return }
 
-        // 每次打开一个读数界面都先取一次，不必等待下一个 timer deadline。
-        if visible {
-            sampleUI()
-            chargePolicyMonitor.refreshIfNeeded(force: true)
-        }
         if oldInterval != newInterval {
             restartTimer(sampleImmediately: false)
+        }
+
+        if visible {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let sampleAge = lastBaseSampleMonotonic.map { nowUptime - $0 }
+            switch Self.surfaceRefreshDecision(
+                sourceKnown: currentSourceKnown,
+                lastSampleAge: sampleAge
+            ) {
+            case .sampleImmediately:
+                pendingSurfaceRefreshTask?.cancel()
+                pendingSurfaceRefreshTask = nil
+                sampleUI()
+            case .deferAsync:
+                scheduleDeferredSurfaceRefresh()
+            case .skipDuplicate:
+                break
+            }
+            chargePolicyMonitor.refreshIfNeeded(force: true)
+        }
+    }
+
+    /// 显式立即执行一次基础采样（跳过界面打开时的异步延后与去重窗口）。
+    func sampleNow() {
+        pendingSurfaceRefreshTask?.cancel()
+        pendingSurfaceRefreshTask = nil
+        sampleUI()
+    }
+
+    private func scheduleDeferredSurfaceRefresh() {
+        guard pendingSurfaceRefreshTask == nil else { return }
+        pendingSurfaceRefreshTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            self.pendingSurfaceRefreshTask = nil
+            guard !Task.isCancelled, self.isStarted, self.liveReadingDemand.hasVisibleSurface else { return }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if let last = self.lastBaseSampleMonotonic {
+                let age = nowUptime - last
+                if age >= 0, age < Self.surfaceRefreshDedupInterval {
+                    return
+                }
+            }
+            self.sampleUI()
         }
     }
 
@@ -489,6 +583,18 @@ final class PowerSampler {
             }
         } else {
             stopComponentPowerTimer()
+        }
+        syncProcessEnergyMonitor()
+    }
+
+    private func syncProcessEnergyMonitor() {
+        processEnergyMonitor.setActive(isStarted && isComponentPowerDemandActive)
+    }
+
+    private func syncThermalLevelFromProcessInfo() {
+        let next = SystemThermalLevel(processInfoState: ProcessInfo.processInfo.thermalState)
+        if next != thermalLevel {
+            thermalLevel = next
         }
     }
 
@@ -627,6 +733,7 @@ final class PowerSampler {
         isSleeping = true
         areScreensSleeping = true
         stopComponentPowerTimer()
+        syncProcessEnergyMonitor()
         usageAggregator.sleep(at: now, monotonicTime: monotonic)
         publishUsage(at: now, force: true)
         // 睡眠期间连续量立即截断，不得把睡前功率延伸进睡眠窗口
@@ -639,6 +746,7 @@ final class PowerSampler {
         guard isStarted else { return }
         areScreensSleeping = true
         stopComponentPowerTimer()
+        syncProcessEnergyMonitor()
         let now = Date()
         usageScreenOn = false
         usageAggregator.changeScreen(on: false, at: now, monotonicTime: ProcessInfo.processInfo.systemUptime)
@@ -658,6 +766,7 @@ final class PowerSampler {
         if shouldPollComponentPower {
             restartComponentPowerTimer(sampleImmediately: true)
         }
+        syncProcessEnergyMonitor()
         onScreensStateChanged?()
     }
 
@@ -681,6 +790,7 @@ final class PowerSampler {
             if shouldPollComponentPower {
                 restartComponentPowerTimer(sampleImmediately: true)
             }
+            syncProcessEnergyMonitor()
         }
     }
 
@@ -698,6 +808,7 @@ final class PowerSampler {
     }
 
     private func handleBaseReadingFailure(at date: Date) {
+        lastBaseSampleMonotonic = nil
         let wasKnown = currentSourceKnown
         publishBaseTelemetry(nil, at: date)
         invalidateChargingObservationContinuity(at: date)
@@ -705,6 +816,10 @@ final class PowerSampler {
         publishUsage(at: date, force: true)
         if wasKnown != currentSourceKnown {
             NotificationCenter.default.post(name: .init("PowerSamplerDidUpdate"), object: nil)
+        }
+        if lastMenuBarPowerTenths != nil {
+            lastMenuBarPowerTenths = nil
+            onMenuBarPowerTick?()
         }
         onTelemetryUpdated?()
     }
@@ -904,6 +1019,7 @@ final class PowerSampler {
         let readAt = reading.readAt
         let external = reading.resolvedExternalConnected
         let known = external != nil
+        lastBaseSampleMonotonic = known ? ProcessInfo.processInfo.systemUptime : nil
         if known != currentSourceKnown || (known && (external != currentExternalConnected || ps.isCharging != currentIsCharging)) {
             estimateStateSince = readAt
         }
@@ -932,8 +1048,7 @@ final class PowerSampler {
         if processInfo.isLowPowerModeEnabled != currentLowPowerModeEnabled {
             currentLowPowerModeEnabled = processInfo.isLowPowerModeEnabled
         }
-        let thermalState = Self.thermalStateLabel(processInfo.thermalState)
-        if thermalState != currentThermalState { currentThermalState = thermalState }
+        syncThermalLevelFromProcessInfo()
         // currentInfo 只承载界面使用的元数据。电压、电流、温度和功率已有独立
         // 可观察字段；若把这些高频值也纳入 BatteryInfo 等值比较，会平白多触发
         // 一次读取该属性的视图更新。
@@ -990,6 +1105,15 @@ final class PowerSampler {
                 externalConnected: external,
                 isCharging: currentIsCharging
             )
+        }
+        let nextPowerTenths: Int? = (currentPowerAvailable && currentWattage.isFinite && currentWattage >= 0)
+            ? Int((currentWattage * 10.0).rounded())
+            : nil
+        if nextPowerTenths != lastMenuBarPowerTenths {
+            lastMenuBarPowerTenths = nextPowerTenths
+            if !statusChanged {
+                onMenuBarPowerTick?()
+            }
         }
 
         // 电源状态切换（插拔/充放转换）是估算的合法重算触发
@@ -1361,16 +1485,6 @@ final class PowerSampler {
 
     func openBatterySettings() {
         reader.openBatterySettings()
-    }
-
-    private static func thermalStateLabel(_ state: ProcessInfo.ThermalState) -> String {
-        switch state {
-        case .nominal: "正常"
-        case .fair: "偏高"
-        case .serious: "较高"
-        case .critical: "严重"
-        @unknown default: "未知"
-        }
     }
 
     /// 用户开启/关闭「高级采样」。

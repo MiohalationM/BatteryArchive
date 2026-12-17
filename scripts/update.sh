@@ -9,7 +9,8 @@ cd "$SCRIPT_DIR/.."
 # 若复制或安装后验签失败，自动回滚至原安装版并重新启动。
 
 APP_NAME="BatteryArchive"
-BUNDLE_ID="com.batteryarchive.app"
+BUNDLE_ID="io.github.miohalationm.batteryarchive"
+LEGACY_BUNDLE_ID="com.batteryarchive.app"
 INSTALL_ROOT="${BATTERYARCHIVE_INSTALL_DIR:-$HOME/Applications}"
 APP_PATH="$INSTALL_ROOT/$APP_NAME.app"
 BUILD_DIR=".build/release"
@@ -39,6 +40,7 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
     echo "正在优雅关闭运行中的应用..."
     osascript -e "tell application id \"$BUNDLE_ID\" to quit" 2>/dev/null || true
+    osascript -e "tell application id \"$LEGACY_BUNDLE_ID\" to quit" 2>/dev/null || true
     for _ in $(seq 1 10); do
         if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then
             break
@@ -84,8 +86,10 @@ echo "首次开启高级采样时会安装后台服务（需要管理员授权�
 
 LEGACY_HELPER_BIN="/Library/PrivilegedHelperTools/com.batterybar.helper"
 LEGACY_HELPER_PLIST="/Library/LaunchDaemons/com.batterybar.helper.plist"
-if [ -e "$LEGACY_HELPER_BIN" ] || [ -L "$LEGACY_HELPER_BIN" ] || [ -e "$LEGACY_HELPER_PLIST" ] || [ -L "$LEGACY_HELPER_PLIST" ]; then
+LEGACY_ARCHIVE_HELPER_BIN="/Library/PrivilegedHelperTools/com.batteryarchive.helper"
+LEGACY_ARCHIVE_HELPER_PLIST="/Library/LaunchDaemons/com.batteryarchive.helper.plist"
+if [ -e "$LEGACY_HELPER_BIN" ] || [ -L "$LEGACY_HELPER_BIN" ] || [ -e "$LEGACY_HELPER_PLIST" ] || [ -L "$LEGACY_HELPER_PLIST" ] \
+    || [ -e "$LEGACY_ARCHIVE_HELPER_BIN" ] || [ -L "$LEGACY_ARCHIVE_HELPER_BIN" ] || [ -e "$LEGACY_ARCHIVE_HELPER_PLIST" ] || [ -L "$LEGACY_ARCHIVE_HELPER_PLIST" ]; then
     echo ""
-    echo "提示：检测到旧版 BatteryBar 后台服务残留（com.batterybar.helper）。"
-    echo "请前往 BatteryArchive「设置 → 高级采样 → 移除辅助服务…」一键清理。"
+    echo "提示：检测到旧包名后台服务残留，下次授权安装新后台服务或前往「设置 → 高级采样 → 移除辅助服务…」时会自动清理。"
 fi

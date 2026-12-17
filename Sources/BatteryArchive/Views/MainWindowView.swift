@@ -18,6 +18,7 @@ extension ProductSection {
         case .energy: "功耗"
         case .battery: "电池"
         case .settings: "设置"
+        case .about: "关于"
         }
     }
 
@@ -27,6 +28,7 @@ extension ProductSection {
         case .energy: "bolt"
         case .battery: "battery.75percent"
         case .settings: "gearshape"
+        case .about: "info.circle"
         }
     }
 
@@ -36,6 +38,7 @@ extension ProductSection {
         case .energy: "bolt.fill"
         case .battery: "battery.75percent"
         case .settings: "gearshape.fill"
+        case .about: "info.circle.fill"
         }
     }
 }
@@ -44,12 +47,14 @@ struct MainWindowView: View {
     @Environment(PowerSampler.self) private var sampler
     @Environment(ProductNavigation.self) private var navigation
     @Environment(UsageReportModel.self) private var reports
+    @Environment(UpdateChecker.self) private var updateChecker
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
             ProductSidebar(
-                selection: Binding(get: { navigation.section }, set: { navigation.section = $0 })
+                selection: Binding(get: { navigation.section }, set: { navigation.section = $0 }),
+                hasUpdateBadge: updateChecker.hasUnacknowledgedUpdate
             ) {
                 SidebarBatteryStatus()
             }
@@ -82,7 +87,7 @@ struct MainWindowView: View {
         }
     }
 
-    /// 脱离 WindowGroup.commands 后保留主窗口内 Cmd+1~4 分区快捷键导航。
+    /// 脱离 WindowGroup.commands 后保留主窗口内 Cmd+1~5 分区快捷键导航。
     private var navigationShortcuts: some View {
         HStack(spacing: 0) {
             Button("") { navigation.go(.overview) }
@@ -93,6 +98,8 @@ struct MainWindowView: View {
                 .keyboardShortcut("3", modifiers: .command)
             Button("") { navigation.go(.settings) }
                 .keyboardShortcut("4", modifiers: .command)
+            Button("") { navigation.go(.about) }
+                .keyboardShortcut("5", modifiers: .command)
         }
         .buttonStyle(.plain)
         .frame(width: 0, height: 0)
@@ -108,6 +115,7 @@ struct MainWindowView: View {
         case .energy: PowerAnalysisView()
         case .battery: BatteryUsageView()
         case .settings: SettingsView()
+        case .about: AboutView()
         }
     }
 }
@@ -124,6 +132,7 @@ private struct SidebarItemBoundsKey: PreferenceKey {
 
 struct ProductSidebar<Status: View>: View {
     @Binding var selection: ProductSection
+    var hasUpdateBadge: Bool = false
     @ViewBuilder var status: Status
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -137,7 +146,7 @@ struct ProductSidebar<Status: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
+                Image(nsImage: AppBrand.cachedAppIcon(pointSize: 32))
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 32, height: 32)
@@ -248,6 +257,12 @@ struct ProductSidebar<Status: View>: View {
             Text(section.title)
                 .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
             Spacer(minLength: 0)
+            if section == .about && hasUpdateBadge {
+                Circle()
+                    .fill(Color.bbBlue)
+                    .frame(width: 6.5, height: 6.5)
+                    .accessibilityLabel("有新版本可用")
+            }
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8.5)

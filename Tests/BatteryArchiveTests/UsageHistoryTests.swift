@@ -895,4 +895,129 @@ import Testing
         #expect(abs(review.dischargeWh - 0.5) < 1e-9)
         #expect(!review.canRankSessions)
     }
+
+    @Test func sleepSummaryResolvesCrossMidnightOvernightBatteryDropAndRate() throws {
+        var aggregator = UsageTelemetryAggregator(measurementEpoch: UUID())
+        let day1SleepStart = try #require(ISO8601DateFormatter().date(from: "2026-10-25T23:30:00Z"))
+        let day2Wake = try #require(ISO8601DateFormatter().date(from: "2026-10-26T07:30:00Z"))
+        let day2Start = try #require(ISO8601DateFormatter().date(from: "2026-10-26T00:00:00Z"))
+        let queryNow = day2Wake.addingTimeInterval(300)
+
+        // 睡前 1 分钟有效观测（85%），23:30 入睡，次日 07:30 唤醒后立即读到 81%
+        aggregator.observe(.init(date: day1SleepStart.addingTimeInterval(-60),
+                                externalConnected: false, screenOn: true, level: 85,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.observe(.init(date: day1SleepStart.addingTimeInterval(-15),
+                                externalConnected: false, screenOn: true, level: 85,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.sleep(at: day1SleepStart)
+        aggregator.wake(at: day2Wake)
+        aggregator.observe(.init(date: day2Wake.addingTimeInterval(2),
+                                externalConnected: false, screenOn: true, level: 81,
+                                dischargePower: 4, timeZone: utc.timeZone))
+        aggregator.stop(at: day2Wake.addingTimeInterval(60))
+
+        let buckets = aggregator.takeCompleted()
+        let day2Review = try #require(UsageHistoryAnalysis.reviews(
+            stored: buckets,
+            live: [],
+            dates: [day2Start],
+            calendar: utc,
+            now: queryNow
+        ).first)
+
+        #expect(day2Review.sleepSeconds == 7.5 * 3_600)
+        #expect(day2Review.sleepSummaries.count == 1)
+        let summary = try #require(day2Review.sleepSummaries.first)
+        #expect(summary.visibleStart == day2Start)
+        #expect(summary.visibleEnd == day2Wake)
+        #expect(summary.sleepStart == day1SleepStart)
+        #expect(summary.sleepEnd == day2Wake)
+        #expect(summary.isCrossMidnight)
+        #expect(summary.startsBeforeDay)
+        #expect(!summary.endsAfterDay)
+        #expect(summary.startPercent == 85)
+        #expect(summary.endPercent == 81)
+        #expect(summary.deltaPercent == -4)
+        #expect(abs((summary.drainPercentPerHour ?? 0) - 0.5) < 1e-6)
+        #expect(day2Review.measuredSleepDropPercent == 4)
+    }
+
+    @Test func sleepSummaryDistinguishesChargingDuringSleepAndMissingBoundaries() throws {
+        var aggregator = UsageTelemetryAggregator(measurementEpoch: UUID())
+        let dayStart = try #require(ISO8601DateFormatter().date(from: "2026-10-26T00:00:00Z"))
+        let sleep1Start = dayStart.addingTimeInterval(2 * 3_600)
+        let sleep1End = dayStart.addingTimeInterval(4 * 3_600)
+        let sleep2Start = dayStart.addingTimeInterval(6 * 3_600)
+        let sleep2End = dayStart.addingTimeInterval(7 * 3_600)
+        let queryNow = sleep2End.addingTimeInterval(1_200)
+
+        // 第一段休眠期间插电充电：50% → 90%
+        aggregator.observe(.init(date: sleep1Start.addingTimeInterval(-10),
+                                externalConnected: true, screenOn: true, level: 50,
+                                dischargePower: nil, timeZone: utc.timeZone))
+        aggregator.sleep(at: sleep1Start)
+        aggregator.wake(at: sleep1End)
+        aggregator.observe(.init(date: sleep1End.addingTimeInterval(5),
+                                externalConnected: true, screenOn: true, level: 90,
+                                dischargePower: nil, timeZone: utc.timeZone))
+
+        // 第二段休眠：醒后延迟 10 分钟才读到电量（超过 5 分钟边界容忍度 -> 不拼凑前后掉电）
+        aggregator.observe(.init(date: sleep2Start.addingTimeInterval(-10),
+                                externalConnected: false, screenOn: true, level: 88,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.sleep(at: sleep2Start)
+        aggregator.wake(at: sleep2End)
+        aggregator.observe(.init(date: sleep2End.addingTimeInterval(600),
+                                externalConnected: false, screenOn: true, level: 84,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.stop(at: sleep2End.addingTimeInterval(630))
+
+        let review = try #require(UsageHistoryAnalysis.reviews(
+            stored: aggregator.takeCompleted(),
+            live: [],
+            dates: [dayStart],
+            calendar: utc,
+            now: queryNow
+        ).first)
+
+        #expect(review.sleepSummaries.count == 2)
+        let chargedSleep = review.sleepSummaries[0]
+        #expect(chargedSleep.deltaPercent == 40)
+        #expect(chargedSleep.drainPercentPerHour == nil)
+
+        let missingWakeSleep = review.sleepSummaries[1]
+        #expect(missingWakeSleep.startPercent == 88)
+        #expect(missingWakeSleep.endPercent == nil)
+        #expect(missingWakeSleep.deltaPercent == nil)
+        // 含休眠充电与缺失边界时，日汇总标签不误报掉电百分比
+        #expect(review.measuredSleepDropPercent == nil)
+    }
+
+    @Test func sleepSpansExtractsMergesAndClipsForPowerTrendCharts() throws {
+        var aggregator = UsageTelemetryAggregator(measurementEpoch: UUID())
+        let sleepStart = now.addingTimeInterval(-3_000) // 50 分钟前入睡
+        let sleepEnd = now.addingTimeInterval(-1_200)   // 20 分钟前唤醒
+
+        aggregator.observe(.init(date: sleepStart.addingTimeInterval(-30),
+                                externalConnected: false, screenOn: true, level: 82,
+                                dischargePower: 6, timeZone: utc.timeZone))
+        aggregator.sleep(at: sleepStart)
+        aggregator.wake(at: sleepEnd)
+        aggregator.observe(.init(date: sleepEnd.addingTimeInterval(5),
+                                externalConnected: false, screenOn: true, level: 81,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        let live = aggregator.preview(at: now)
+        aggregator.stop(at: now)
+        let stored = aggregator.takeCompleted()
+
+        // 裁剪到最近 30 分钟（起点落在休眠中途）
+        let window = DateInterval(start: now.addingTimeInterval(-1_800), end: now)
+        let spans = UsageHistoryAnalysis.sleepSpans(stored: stored, live: live, in: window, now: now)
+        #expect(spans.count == 1)
+        let clipped = try #require(spans.first)
+        #expect(clipped.start == window.start)
+        #expect(clipped.end == sleepEnd)
+        #expect(abs(clipped.duration - 600) < 1e-6)
+    }
 }

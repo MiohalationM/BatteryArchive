@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let dataStoreLogger = Logger(subsystem: "com.batteryarchive", category: "DataStore")
+private let dataStoreLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "DataStore")
 
 extension Notification.Name {
     /// 快照数组真正完成内存更新与落盘后发送，图表无需再用每秒 tick 轮询。
@@ -21,11 +21,17 @@ final class DataStore: @unchecked Sendable {
     private let snapshotJournalFile: URL
     private let usageHistoryStore: UsageHistoryStore
     private let healthHistoryStore: BatteryHealthStore
-    private let queue = DispatchQueue(label: "com.batteryarchive.store", qos: .utility)
+    private let queue = DispatchQueue(label: "\(AppBrand.bundleIdentifier).store", qos: .utility)
+    private let cacheLock = NSLock()
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
     private var snapshots: [BatterySnapshot] = []
+    private var cachedSnapshots: [BatterySnapshot] = []
+    private var cachedHealthHistory: [BatteryHealthRecord] = []
+    private var cachedUsageDailySummaries: [UsageDailySummary] = []
+    private let cachedUsageMeasurementEpoch: UUID
+    private var pendingSnapshotSaves = 0
     private var journalNeedsSeparator = false
     /// 自上次 compact 以来因保留窗口从内存裁掉、但仍在 journal 文件里的过期行数。
     private var pendingExpiredLines = 0
@@ -72,6 +78,9 @@ final class DataStore: @unchecked Sendable {
         snapshotJournalFile = baseDir.appendingPathComponent("snapshots.jsonl")
         usageHistoryStore = UsageHistoryStore(directory: baseDir)
         healthHistoryStore = BatteryHealthStore(directory: baseDir)
+        cachedUsageMeasurementEpoch = usageHistoryStore.measurementEpoch
+        cachedUsageDailySummaries = usageHistoryStore.dailySummaries()
+        cachedHealthHistory = healthHistoryStore.allRecords()
 
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         load()
@@ -95,12 +104,35 @@ final class DataStore: @unchecked Sendable {
                 // 磁盘文件存在但临时读取失败时，绝不能以空内容覆盖现有 snapshots.jsonl。
                 snapshots = []
             }
+            let loadedSnapshots = snapshots
+            cacheLock.lock()
+            if pendingSnapshotSaves == 0 {
+                cachedSnapshots = loadedSnapshots
+            }
+            cacheLock.unlock()
         }
     }
 
     // MARK: - Snapshots
 
     func saveSnapshot(_ snap: BatterySnapshot) {
+        cacheLock.lock()
+        let cutoff = snap.timestamp.addingTimeInterval(-24 * 3600)
+        let isChronologicalAppend = snap.timestamp.timeIntervalSince1970.isFinite
+            && cachedSnapshots.count < Self.hardCap
+            && (cachedSnapshots.last.map { $0.timestamp <= snap.timestamp } ?? true)
+            && (cachedSnapshots.first.map { $0.timestamp >= cutoff } ?? true)
+        if isChronologicalAppend {
+            cachedSnapshots.append(snap)
+        } else {
+            cachedSnapshots.append(snap)
+            cachedSnapshots = Self.retainedSnapshots(
+                cachedSnapshots, now: snap.timestamp, hours: 24, maxCount: Self.hardCap
+            )
+        }
+        pendingSnapshotSaves += 1
+        // 在持有 cacheLock 期间投递异步落盘，保证并发写者在 queue 上的落盘顺序与内存缓存严格一致；
+        // queue.async 永不阻塞等待 queue，与 queue -> cacheLock 方向无环，杜绝死锁。
         queue.async { [self] in
             snapshots.append(snap)
             appendSnapshotToJournal(snap)
@@ -112,34 +144,59 @@ final class DataStore: @unchecked Sendable {
             if dropped > 0 {
                 snapshots = retained
                 pendingExpiredLines += dropped
+            } else if snapshots.count >= 2, snapshots[snapshots.count - 2].timestamp > snap.timestamp {
+                snapshots = retained
             }
             if pendingExpiredLines >= Self.compactExpiredThreshold {
                 pendingExpiredLines = 0
                 rewriteSnapshotJournal()
             }
+            cacheLock.lock()
+            pendingSnapshotSaves -= 1
+            if pendingSnapshotSaves == 0 {
+                cachedSnapshots = snapshots
+            }
+            cacheLock.unlock()
             postOnMain(.batterySnapshotsDidChange)
         }
+        cacheLock.unlock()
     }
 
     func allSnapshots() -> [BatterySnapshot] {
-        queue.sync { snapshots }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedSnapshots
     }
 
     func localSnapshots(limit: Int = 1_500) -> [BatterySnapshot] {
-        queue.sync {
-            guard limit > 0 else { return [] }
-            return Array(snapshots.suffix(limit))
+        guard limit > 0 else { return [] }
+        cacheLock.lock()
+        let current = cachedSnapshots
+        cacheLock.unlock()
+        if limit >= current.count {
+            return current
         }
+        return Array(current.suffix(limit))
+    }
+
+    func snapshotCount() -> Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedSnapshots.count
     }
 
     // MARK: - Local usage history
 
-    var usageMeasurementEpoch: UUID { queue.sync { usageHistoryStore.measurementEpoch } }
+    var usageMeasurementEpoch: UUID { cachedUsageMeasurementEpoch }
 
     func saveUsageBuckets(_ buckets: [UsageBucket]) {
         guard !buckets.isEmpty else { return }
         queue.async { [self] in
             usageHistoryStore.append(buckets)
+            let updatedSummaries = usageHistoryStore.dailySummaries()
+            cacheLock.lock()
+            cachedUsageDailySummaries = updatedSummaries
+            cacheLock.unlock()
             postOnMain(.batteryUsageDidChange)
         }
     }
@@ -149,7 +206,9 @@ final class DataStore: @unchecked Sendable {
     }
 
     func usageDailySummaries() -> [UsageDailySummary] {
-        queue.sync { usageHistoryStore.dailySummaries() }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedUsageDailySummaries
     }
 
     // MARK: - Local battery health history
@@ -177,6 +236,10 @@ final class DataStore: @unchecked Sendable {
                 designCycleCount: designCycleCount,
                 temperatureC: temperatureC
             )
+            let updatedRecords = healthHistoryStore.allRecords()
+            cacheLock.lock()
+            cachedHealthHistory = updatedRecords
+            cacheLock.unlock()
             if changed {
                 postOnMain(.batteryHealthHistoryDidChange)
             }
@@ -184,13 +247,27 @@ final class DataStore: @unchecked Sendable {
     }
 
     func healthHistory() -> [BatteryHealthRecord] {
-        queue.sync { healthHistoryStore.allRecords() }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedHealthHistory
+    }
+
+    func healthRecordCount() -> Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedHealthHistory.count
     }
 
     /// 测试钩子：等待队列上已入队的写操作完成，并将防抖暂存的健康峰值补刷落盘。
     func flushPendingWritesForTesting() {
         queue.sync {
             healthHistoryStore.flushPending()
+            let updatedRecords = healthHistoryStore.allRecords()
+            let updatedSummaries = usageHistoryStore.dailySummaries()
+            cacheLock.lock()
+            cachedHealthHistory = updatedRecords
+            cachedUsageDailySummaries = updatedSummaries
+            cacheLock.unlock()
         }
     }
 
@@ -198,6 +275,12 @@ final class DataStore: @unchecked Sendable {
     func flushNow() {
         queue.sync {
             healthHistoryStore.flushPending()
+            let updatedRecords = healthHistoryStore.allRecords()
+            let updatedSummaries = usageHistoryStore.dailySummaries()
+            cacheLock.lock()
+            cachedHealthHistory = updatedRecords
+            cachedUsageDailySummaries = updatedSummaries
+            cacheLock.unlock()
         }
     }
 

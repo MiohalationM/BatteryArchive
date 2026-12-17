@@ -43,13 +43,13 @@
 
 ## Features
 
-- **Menu Bar & Popover**: Compact battery percentage in the menu bar (turns red on low battery) with a native popover showing power state, system wattage, battery temperature, today's battery usage, and battery health.
-- **Sleep Control**: Three mutually exclusive intent modes — zero-privilege **Prevent Idle Sleep** and **Keep Display On**, plus MacBook **Closed-Lid Mode** (both Apple Silicon and Intel MacBooks; stays awake on AC or battery with the lid closed, with a conditional toggle to sleep external displays when connected). Includes live environment-aware hints (power × external display), unified AC/battery scope and mandatory low-battery & thermal protection, timed or indefinite sessions with live switching, and automatic crash/reboot sleep restoration.
-- **Limit-Aware Time Estimates**: Estimates remaining runtime on battery, and time to full or configured macOS charge limit (`80% / 85% / 90% / 95% / 100%` or no limit) while charging.
-- **Power Analysis**: Live system wattage plus 24-hour power and temperature trends; optional on-demand CPU / GPU / DRAM component breakdown.
-- **Battery Usage & Health Trend**: Tracks daily screen-on/screen-off battery time and major discharge sessions; permanently archives daily maximum capacity, full-charge capacity, and cycle count curves locally.
-- **100% Local & Private**: No network requests and no analytics. Health history and daily summaries are stored permanently on your Mac (5-minute usage details for 30 days, 1-minute power snapshots for 24 hours).
-- **Notifications & Launch at Login**: Low-battery alerts, charge-target notifications, and launch at login.
+- **Menu Bar & Floating Panel**: Native-style tabular battery percentage crafted to sit right next to macOS's system battery icon (with an optional live wattage readout), opening an instant zero-animation Control Center–style panel with power state, system wattage, battery temperature & thermal pressure, today's usage, and battery health.
+- **Sleep Control**: Clean, orthogonal **Display** (`Allow Sleep` / `Keep On`) and **Closed-Lid Mode** controls — zero-privilege keep-awake by default, and on MacBooks an independent **Closed-Lid Mode** toggle that keeps the Mac running on AC or battery with the lid closed while faithfully sleeping or keeping awake both built-in and external displays according to your chosen display setting. Supports quick presets, custom durations (1 min–24 h), wall-clock target times, one-click `+15m` / `+30m` quick extend, live ETA display, unified AC/battery scope, mandatory low-battery & thermal protection, and automatic crash/reboot sleep restoration.
+- **Limit-Aware Time Estimates**: Estimates remaining runtime on battery, and uses a calibrated CC–CV charge model adapting to both unlimited (100%) and macOS charge limits (`80% / 85% / 90% / 95% / 100%`) while charging.
+- **Power Analysis & Thermal Pressure**: Live system wattage, system thermal pressure & throttling-risk status, 24-hour power and temperature trends with known sleep shading and awake-period coverage, plus zero-privilege on-demand high-energy app attribution; optional Advanced Sampling in Settings unlocks CPU / GPU / DRAM breakdown.
+- **Battery Usage & Health Trend**: Tracks daily screen-on/screen-off battery time, major discharge sessions, and sleep battery-drop summaries (including overnight cross-midnight sleep); permanently archives daily maximum capacity, full-charge capacity, and cycle count curves locally.
+- **100% Local & Private**: Zero network requests by default and no analytics. Health history and daily summaries are stored permanently on your Mac (5-minute usage details for 30 days, 1-minute power snapshots for 24 hours); the About page offers opt-in GitHub Releases update checks.
+- **Notifications & Launch at Login**: Low-battery alerts, charge-target notifications, optional sleep-timer expiry alerts, and launch at login.
 
 ## Installation
 

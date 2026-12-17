@@ -2,7 +2,7 @@ import Foundation
 import UserNotifications
 import os
 
-private let notifLogger = Logger(subsystem: "com.batteryarchive", category: "Notification")
+private let notifLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "Notification")
 
 /// 系统通知授权状态（UNAuthorizationStatus 的领域映射）
 enum NotificationAuthorization: Equatable, Sendable {
@@ -88,6 +88,7 @@ final class NotificationManager {
         static let initialized = "BatteryArchiveNotificationInitialized"
         static let lowBattery = "BatteryArchiveNotifyLowBattery"
         static let fullCharge = "BatteryArchiveNotifyFullCharge"
+        static let sleepTimerExpired = "BatteryArchiveNotifySleepTimerExpired"
         static let lastLowBattery = "BatteryArchiveLastLowBatteryNotifAt"
         static let lastFullCharge = "BatteryArchiveLastFullChargeNotifAt"
     }
@@ -104,10 +105,11 @@ final class NotificationManager {
     private var userIntentRevision: UInt64 = 0
     /// 启动/激活可能连续发起只读查询；只有最后开始的一次可以应用结果。
     private var authorizationReadRevision: UInt64 = 0
-    /// 两个开关分别维护代际；快速切换同一开关时，迟到结果不得复活旧值。
+    /// 三个提醒开关分别维护代际；快速切换同一开关时，迟到结果不得复活旧值。
     private var lowBatteryRevision: UInt64 = 0
     private var fullChargeRevision: UInt64 = 0
-    /// 两个开关同时首次开启时共享同一次系统权限请求，避免重复弹窗。
+    private var sleepTimerExpiredRevision: UInt64 = 0
+    /// 多个开关同时首次开启时共享同一次系统权限请求，避免重复弹窗。
     private var permissionRequestTask: Task<NotificationAuthorization, Never>?
     /// 分类在途投递守卫：避免异步投递尚未完成时，高频采样重复入队同一类提醒。
     private var lowBatteryDeliveryInFlight = false
@@ -122,6 +124,8 @@ final class NotificationManager {
     private(set) var lowBatteryEnabled: Bool = false
     /// 充电目标提醒开关（沿用既有持久化键）
     private(set) var fullChargeEnabled: Bool = false
+    /// 休眠定时到期提醒开关（默认关闭；独立可选提醒）
+    private(set) var sleepTimerExpiredEnabled: Bool = false
     /// 开启失败/权限被拒时的简洁原因
     private(set) var lastErrorMessage: String?
 
@@ -159,6 +163,7 @@ final class NotificationManager {
             lowBatteryEnabled = defaults.bool(forKey: Key.lowBattery)
             fullChargeEnabled = defaults.bool(forKey: Key.fullCharge)
         }
+        sleepTimerExpiredEnabled = defaults.bool(forKey: Key.sleepTimerExpired)
     }
 
     private static func systemDeliver(_ request: UNNotificationRequest) async -> Bool {
@@ -211,13 +216,17 @@ final class NotificationManager {
             guard readRevision == authorizationReadRevision else { continue }
 
             authorizationState = state
-            // old user（已授权/临时授权）：维持旧行为，两开关默认开启
+            // old user（已授权/临时授权）：维持旧行为，低电量/充电目标两开关默认开启；休眠定时到期提醒保持默认关闭
             let legacy = state == .authorized || state == .provisional
             lowBatteryEnabled = legacy
             fullChargeEnabled = legacy
+            if state == .denied {
+                sleepTimerExpiredEnabled = false
+            }
             defaults.set(Self.initializedVersion, forKey: Key.initialized)
             defaults.set(lowBatteryEnabled, forKey: Key.lowBattery)
             defaults.set(fullChargeEnabled, forKey: Key.fullCharge)
+            defaults.set(sleepTimerExpiredEnabled, forKey: Key.sleepTimerExpired)
             notifLogger.info("Notification settings initialized, state=\(String(describing: state))")
             return
         }
@@ -252,6 +261,10 @@ final class NotificationManager {
             if fullChargeEnabled {
                 fullChargeEnabled = false
                 defaults.set(false, forKey: Key.fullCharge)
+            }
+            if sleepTimerExpiredEnabled {
+                sleepTimerExpiredEnabled = false
+                defaults.set(false, forKey: Key.sleepTimerExpired)
             }
             lastErrorMessage = "系统通知权限已被拒绝，请在系统设置中允许后重试"
         } else if permissionValid {
@@ -324,6 +337,37 @@ final class NotificationManager {
         }
     }
 
+    /// 用户主动切换休眠定时到期提醒。规则同 setLowBatteryEnabled。
+    func setSleepTimerExpiredEnabled(_ enabled: Bool) async {
+        let revision = beginSleepTimerExpiredIntent()
+        lastErrorMessage = nil
+        guard enabled else {
+            applySleepTimerExpired(false)
+            return
+        }
+
+        let currentState = await authorizer.currentAuthorization()
+        guard revision == sleepTimerExpiredRevision else { return }
+        applyAuthorizationState(currentState)
+        switch currentState {
+        case .denied:
+            applySleepTimerExpired(false)
+            lastErrorMessage = "系统通知权限被拒绝，无法开启休眠定时到期提醒；请在系统设置中允许后重试"
+        case .notDetermined:
+            let finalState = await requestAuthorizationAndReadState()
+            guard revision == sleepTimerExpiredRevision else { return }
+            applyAuthorizationState(finalState)
+            if permissionValid {
+                applySleepTimerExpired(true)
+            } else {
+                applySleepTimerExpired(false)
+                lastErrorMessage = "未获得有效的系统通知权限，休眠定时到期提醒保持关闭"
+            }
+        default:
+            applySleepTimerExpired(true)
+        }
+    }
+
     private func beginLowBatteryIntent() -> UInt64 {
         userIntentRevision &+= 1
         lowBatteryRevision &+= 1
@@ -338,12 +382,20 @@ final class NotificationManager {
         return fullChargeRevision
     }
 
-    /// 用户主动操作优先于尚未完成的首次兼容推导；先冻结当前两开关再改单项。
+    private func beginSleepTimerExpiredIntent() -> UInt64 {
+        userIntentRevision &+= 1
+        sleepTimerExpiredRevision &+= 1
+        markInitializedForUserIntent()
+        return sleepTimerExpiredRevision
+    }
+
+    /// 用户主动操作优先于尚未完成的首次兼容推导；先冻结当前开关状态再改单项。
     private func markInitializedForUserIntent() {
         guard defaults.object(forKey: Key.initialized) == nil else { return }
         defaults.set(Self.initializedVersion, forKey: Key.initialized)
         defaults.set(lowBatteryEnabled, forKey: Key.lowBattery)
         defaults.set(fullChargeEnabled, forKey: Key.fullCharge)
+        defaults.set(sleepTimerExpiredEnabled, forKey: Key.sleepTimerExpired)
     }
 
     /// 系统权限请求只可能由用户主动开启路径调用；并发开启两个开关时共享同一任务。
@@ -370,6 +422,11 @@ final class NotificationManager {
     private func applyFullCharge(_ on: Bool) {
         fullChargeEnabled = on
         defaults.set(on, forKey: Key.fullCharge)
+    }
+
+    private func applySleepTimerExpired(_ on: Bool) {
+        sleepTimerExpiredEnabled = on
+        defaults.set(on, forKey: Key.sleepTimerExpired)
     }
 
     /// 投递低电量通知；仅在系统确认投递成功后才持久化冷却时间戳（触发与否已由策略裁决）。

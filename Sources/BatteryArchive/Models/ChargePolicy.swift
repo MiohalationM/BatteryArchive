@@ -225,9 +225,14 @@ struct SystemChargePolicyCommandRunner: ChargePolicyCommandRunning {
         process.arguments = ["-g", "battlimit"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
         do {
             try process.run()
         } catch {
+            process.terminationHandler = nil
             return ChargePolicyCommandResult(stdout: nil, exitCode: nil)
         }
 
@@ -239,19 +244,11 @@ struct SystemChargePolicyCommandRunner: ChargePolicyCommandRunning {
             group.leave()
         }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + Self.timeout
-        while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
         var timedOut = false
-        if process.isRunning {
+        if exitSemaphore.wait(timeout: .now() + Self.timeout) == .timedOut, process.isRunning {
             timedOut = true
             process.terminate()
-            let killDeadline = ProcessInfo.processInfo.systemUptime + 2
-            while process.isRunning, ProcessInfo.processInfo.systemUptime < killDeadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning {
+            if exitSemaphore.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
         }

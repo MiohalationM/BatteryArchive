@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import CryptoKit
 import Darwin
 import TelemetryCore
 
@@ -84,7 +85,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private var hasReceivedRequest = false
 
     /// powermetrics 进程状态只在 powerQueue（串行）上访问
-    private let powerQueue = DispatchQueue(label: "com.batteryarchive.helper.powermetrics")
+    private let powerQueue = DispatchQueue(label: "io.github.miohalationm.batteryarchive.helper.powermetrics")
     private var metricsProcess: Process?
     private var metricsPipe: Pipe?
     private var stream = PowerMetricsStream()
@@ -103,7 +104,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let bootIdleGraceSeconds: TimeInterval = 5
 
     override init() {
-        self.listener = NSXPCListener(machServiceName: "com.batteryarchive.helper")
+        self.listener = NSXPCListener(machServiceName: "io.github.miohalationm.batteryarchive.helper")
         super.init()
         // 先于 listener.resume() 完成孤立恢复记录的开机自愈。
         self.sleepOverrideService.recoverIfOrphanedOnBoot()
@@ -161,7 +162,9 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
         return HelperAuthorization.allows(
             identifier: codeIdentifier(code),
             actualCDHash: codeDirectoryHash(code),
-            expectedCDHash: ProcessInfo.processInfo.environment["BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH"]
+            expectedCDHash: ProcessInfo.processInfo.environment["BATTERYARCHIVE_AUTHORIZED_CLIENT_CDHASH"],
+            actualSigningCertSHA256: signingCertSHA256(code),
+            expectedSigningCertSHA256: ProcessInfo.processInfo.environment["BATTERYARCHIVE_AUTHORIZED_CLIENT_CERT_SHA256"]
         )
     }
 
@@ -198,6 +201,20 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
               let hash = info[kSecCodeInfoUnique as String] as? Data,
               !hash.isEmpty else { return nil }
         return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func signingCertSHA256(_ code: SecCode) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leafCert = certs.first else { return nil }
+        let certData = SecCertificateCopyData(leafCert) as Data
+        guard !certData.isEmpty else { return nil }
+        return SHA256.hash(data: certData).map { String(format: "%02x", $0) }.joined()
     }
 
     private func noteRequestActivity() {

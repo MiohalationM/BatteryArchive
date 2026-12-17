@@ -62,6 +62,7 @@ enum UsageReportQuery {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var live: [UsageBucket] = []
     @ObservationIgnored private var publishedTimeZoneID: String?
+    @ObservationIgnored private let loadSummariesSync: (@Sendable () -> [UsageDailySummary])?
     @ObservationIgnored private let loadSummaries: @Sendable () async -> [UsageDailySummary]
     @ObservationIgnored private let loadHistory: @Sendable (DateInterval, Date) async -> UsageHistoryPage
 
@@ -70,12 +71,37 @@ enum UsageReportQuery {
         today?.hasEvidence == true ? today?.batterySeconds : cachedTodayBatterySeconds
     }
 
+    var todayBatterySeconds: TimeInterval? {
+        displayTodayBatterySeconds
+    }
+
+    /// 生产默认构造与 DataStore 注入构造：支持零磁盘 I/O 同步刷新今日离电时长。
+    init(dataStore: DataStore = .shared) {
+        self.loadSummariesSync = { dataStore.usageDailySummaries() }
+        self.loadSummaries = { dataStore.usageDailySummaries() }
+        self.loadHistory = { dataStore.usageHistory(in: $0, now: $1) }
+    }
+
+    /// 同步汇总注入构造（用于测试验证 `refreshTodayTotalOnly` 零磁盘 I/O 路径）。
+    init(
+        synchronousSummaries: @escaping @Sendable () -> [UsageDailySummary],
+        loadHistory: @escaping @Sendable (DateInterval, Date) async -> UsageHistoryPage = {
+            DataStore.shared.usageHistory(in: $0, now: $1)
+        }
+    ) {
+        self.loadSummariesSync = synchronousSummaries
+        self.loadSummaries = { synchronousSummaries() }
+        self.loadHistory = loadHistory
+    }
+
     /// Loaders keep tests isolated; production reads remain on the utility task.
-    init(loadSummaries: @escaping @Sendable () async -> [UsageDailySummary] = {
-        DataStore.shared.usageDailySummaries()
-    }, loadHistory: @escaping @Sendable (DateInterval, Date) async -> UsageHistoryPage = {
-        DataStore.shared.usageHistory(in: $0, now: $1)
-    }) {
+    init(
+        loadSummaries: @escaping @Sendable () async -> [UsageDailySummary],
+        loadHistory: @escaping @Sendable (DateInterval, Date) async -> UsageHistoryPage = {
+            DataStore.shared.usageHistory(in: $0, now: $1)
+        }
+    ) {
+        self.loadSummariesSync = nil
         self.loadSummaries = loadSummaries
         self.loadHistory = loadHistory
     }
@@ -96,6 +122,57 @@ enum UsageReportQuery {
         publishedTimeZoneID = nil
     }
 
+    /// 零磁盘 I/O 刷新今日离电总时长：仅读取内存日汇总缓存并与 `live` 合并，绝不触碰 `usage-history.jsonl`。
+    /// 供 Popover 打开等低延迟路径使用，同时不重建重型详细缓存以保持空闲内存精简。
+    func refreshTodayTotalOnly(live: [UsageBucket], now: Date = Date()) {
+        let calendar = calendar
+        let zone = timeZoneID
+        if let loadSummariesSync {
+            let stored = loadSummariesSync()
+            applyTodayTotal(stored: stored, live: live, now: now, calendar: calendar, zone: zone)
+            return
+        }
+        let token = generation
+        let loadSummaries = loadSummaries
+        Task { @MainActor [weak self] in
+            let stored = await loadSummaries()
+            guard let self, token == self.generation, zone == self.timeZoneID else { return }
+            self.applyTodayTotal(stored: stored, live: live, now: now, calendar: calendar, zone: zone)
+        }
+    }
+
+    private func applyTodayTotal(
+        stored: [UsageDailySummary],
+        live: [UsageBucket],
+        now: Date,
+        calendar: Calendar,
+        zone: String
+    ) {
+        let start = calendar.startOfDay(for: now)
+        if today?.date != start {
+            today = nil
+        }
+        let merged = UsageDailySummary.merging(stored, live: live, zone: zone)
+        let matching = merged.filter { $0.date == start && $0.timeZoneID == zone }
+        let knownSeconds = matching.reduce(0.0) {
+            $0 + $1.screenOnSeconds + $1.screenOffSeconds + $1.onPowerSeconds + $1.sleepSeconds
+        }
+        let batterySeconds: TimeInterval? = knownSeconds > 0
+            ? matching.reduce(0.0) { $0 + $1.screenOnSeconds + $1.screenOffSeconds }
+            : nil
+
+        if cachedTodayBatterySeconds != batterySeconds {
+            cachedTodayBatterySeconds = batterySeconds
+        }
+        cachedTodayDate = start
+        if var existingToday = today, existingToday.date == start, !matching.isEmpty {
+            existingToday.apply(matching)
+            if existingToday != today {
+                today = existingToday
+            }
+        }
+    }
+
     func refresh(live: [UsageBucket], now: Date = Date()) async {
         generation += 1
         let token = generation, calendar = calendar, zone = timeZoneID
@@ -107,11 +184,13 @@ enum UsageReportQuery {
             cachedTodayBatterySeconds = nil
             cachedTodayDate = nil
         }
+        let paddedStart = start.addingTimeInterval(-16 * 3_600)
+        let paddedEnd = max(end, min(now.addingTimeInterval(60), end.addingTimeInterval(16 * 3_600)))
         let loadSummaries = loadSummaries, loadHistory = loadHistory
         let result = await Task.detached(priority: .utility) {
             let stored = await loadSummaries()
             let summaries = UsageDailySummary.merging(stored, live: live, zone: zone)
-            let page = await loadHistory(DateInterval(start: start, end: end), now)
+            let page = await loadHistory(DateInterval(start: paddedStart, end: paddedEnd), now)
             let today = UsageReportQuery.day(
                 start, summaries: summaries, buckets: page.buckets,
                 live: live, calendar: calendar, now: now, skippedLines: page.skippedLines
@@ -143,9 +222,11 @@ enum UsageReportQuery {
         let summaries = summaries, live = live
         let end = calendar.dateInterval(of: .day, for: start)?.end
             ?? calendar.date(byAdding: .day, value: 1, to: start)!
+        let paddedStart = start.addingTimeInterval(-16 * 3_600)
+        let paddedEnd = max(end, min(now.addingTimeInterval(60), end.addingTimeInterval(16 * 3_600)))
         let loadHistory = loadHistory
         return await Task.detached(priority: .utility) {
-            let page = await loadHistory(DateInterval(start: start, end: end), now)
+            let page = await loadHistory(DateInterval(start: paddedStart, end: paddedEnd), now)
             return UsageReportQuery.day(
                 date, summaries: summaries, buckets: page.buckets,
                 live: live, calendar: calendar, now: now, skippedLines: page.skippedLines

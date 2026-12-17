@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let batteryHealthStoreLogger = Logger(subsystem: "com.batteryarchive", category: "BatteryHealthStore")
+private let batteryHealthStoreLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "BatteryHealthStore")
 
 /// 永久本机电池健康台账（`battery-health-history.jsonl`），由 `DataStore` 串行队列独占访问。
 ///
