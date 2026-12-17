@@ -40,6 +40,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var reclaimMemoryTask: Task<Void, Never>?
     // refreshTitle 门控：渲染状态未变时直接跳过，杜绝冗余绘制与菜单栏重排
     private var lastRenderState: MenuBarRenderState?
+    private var closedLidDotOverlay: MenuBarClosedLidDotOverlayView?
     private var hasDeferredTitleUpdate = false
     private var isOpeningMainWindowFromPopover = false
 
@@ -194,6 +195,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.action = #selector(statusItemClicked(_:))
             // MouseDown 立即响应：左键瞬开悬浮面板，右键瞬弹菜单（对齐原生控制中心手感）
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+
+            let dotOverlay = MenuBarClosedLidDotOverlayView(frame: button.bounds)
+            dotOverlay.autoresizingMask = [.width, .height]
+            button.addSubview(dotOverlay)
+            closedLidDotOverlay = dotOverlay
         }
 
         menuBarAppearance.onStyleChanged = { [weak self] in
@@ -843,8 +849,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         lastRenderState = desiredState
+        let layout = MenuBarIconRenderer.measureLayout(for: desiredState)
         let image = MenuBarIconRenderer.renderImage(for: desiredState)
         button.image = image
+        closedLidDotOverlay?.update(imageSize: image.size, dotRectInImage: layout.closedLidDotRect)
         button.setAccessibilityValue(desiredState.percentageText)
         if !isPanelOpen {
             hasDeferredTitleUpdate = false

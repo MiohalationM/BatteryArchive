@@ -231,7 +231,7 @@ struct SettingsView: View {
                 }
             }
 
-            Text("按住 ⌘ 拖动状态栏图标，可排到系统电池图标左侧；保持唤醒开启时会在左侧附带紧凑微标。")
+            Text("按住 ⌘ 拖动状态栏图标，可放到系统电池图标旁边；保持唤醒显示单色微标，合盖不休眠显示橙色圆点。")
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
