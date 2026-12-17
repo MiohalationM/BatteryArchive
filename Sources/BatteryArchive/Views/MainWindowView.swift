@@ -133,6 +133,7 @@ private struct SidebarItemBoundsKey: PreferenceKey {
 struct ProductSidebar<Status: View>: View {
     @Binding var selection: ProductSection
     var hasUpdateBadge: Bool = false
+    var useStaticPill: Bool = false
     @ViewBuilder var status: Status
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -233,7 +234,7 @@ struct ProductSidebar<Status: View>: View {
 
     @ViewBuilder
     private var activeNavPill: some View {
-        if #available(macOS 26.0, *), !reduceTransparency {
+        if #available(macOS 26.0, *), !reduceTransparency, !useStaticPill {
             Color.clear
                 .glassEffect(
                     .regular.tint(Color.bbBlue.opacity(scheme == .dark ? 0.24 : 0.12)).interactive(),
@@ -242,6 +243,10 @@ struct ProductSidebar<Status: View>: View {
         } else {
             navShape
                 .fill(Color.bbBlue.opacity(scheme == .dark ? 0.22 : 0.12))
+                .overlay {
+                    navShape
+                        .strokeBorder(Color.bbBlue.opacity(scheme == .dark ? 0.26 : 0.20), lineWidth: 0.75)
+                }
         }
     }
 

@@ -94,11 +94,11 @@ import Testing
       }
 
       let scenarios: [(String, BrandPreviewMode, Double, Double, ColorScheme)] = [
-        ("overview-light", .overview, 940.0, 660.0, .light),
-        ("overview-dark", .overview, 940.0, 660.0, .dark),
+        ("overview-light", .overview, 940.0, 712.0, .light),
+        ("overview-dark", .overview, 940.0, 712.0, .dark),
         ("overview-compact", .overview, 840.0, 580.0, .light),
         ("history-compact", .history, 840.0, 580.0, .light),
-        ("power-light", .power, 940.0, 660.0, .light),
+        ("power-light", .power, 940.0, 760.0, .light),
         ("health-light", .health, 940.0, 704.0, .light),
         ("settings-light", .settings, 940.0, 660.0, .light),
       ]
@@ -830,7 +830,7 @@ import Testing
 
     var body: some View {
       HStack(spacing: 0) {
-        ProductSidebar(selection: .constant(section)) {
+        ProductSidebar(selection: .constant(section), useStaticPill: !scrollable) {
           VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
               Image(systemName: "powerplug.fill")
@@ -917,7 +917,7 @@ import Testing
             HStack {
               Text("今日记录").font(BBType.sectionTitle).foregroundStyle(Color.bbInk)
               Spacer()
-              StatusPillBadge(text: "示例数据", systemImage: "calendar", tint: .bbBlue)
+              StatusPillBadge(text: "今天", systemImage: "calendar", tint: .bbBlue)
             }
 
             HStack(alignment: .top, spacing: BBDesign.sectionSpacing) {
@@ -1021,13 +1021,27 @@ import Testing
 
     private var powerBody: some View {
       let now = Date()
-      let points = (0..<24).map { idx in
-        TrendPoint(
-          time: now.addingTimeInterval(Double(-24 + idx) * 150),
-          value: 7.5 + sin(Double(idx) * 0.5) * 4.2 + Double(idx % 3) * 0.8,
+      let sleepStart = now.addingTimeInterval(-3.5 * 3_600)
+      let sleepEnd = now.addingTimeInterval(-2.0 * 3_600)
+      let sleepSpan = ChartSleepSpan(start: sleepStart, end: sleepEnd)
+      let beforeSleep: [TrendPoint] = (0..<16).map { idx in
+        let t = now.addingTimeInterval(-6.0 * 3_600 + Double(idx) * 540)
+        return TrendPoint(
+          time: t,
+          value: 8.2 + sin(Double(idx) * 0.55) * 3.4 + Double(idx % 3) * 0.6,
           coverage: 1.0
         )
       }
+      let afterSleep: [TrendPoint] = (0..<14).map { idx in
+        let t = sleepEnd.addingTimeInterval(Double(idx) * 540)
+        return TrendPoint(
+          time: t,
+          value: 7.4 + cos(Double(idx) * 0.5) * 3.8 + Double(idx % 2) * 0.7,
+          coverage: 1.0,
+          breakBefore: idx == 0
+        )
+      }
+      let points = beforeSleep + afterSleep
       return VStack(spacing: 0) {
         ProductPageHeader(title: "功耗", subtitle: "整机功耗、分项估算与趋势", systemImage: "bolt.fill", tint: .bbAmber)
         scrollContainer {
@@ -1040,44 +1054,68 @@ import Testing
                   StatusPillBadge(text: "实测", tint: .bbMint, showDot: true)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                  Text("12.0").font(BBType.heroNumber().monospacedDigit()).foregroundStyle(Color.bbInk)
+                  Text("8.4").font(BBType.heroNumber().monospacedDigit()).foregroundStyle(Color.bbInk)
                   Text("W").font(.system(size: 16, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
                 }
                 Text("外接电源直供").font(BBType.bodyMedium).foregroundStyle(.secondary)
               }
               Spacer()
               LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                MetricWellCell(title: "电源输入", value: "12.0 W", systemImage: "bolt.fill", tint: .bbAmber)
+                MetricWellCell(title: "电源输入", value: "8.4 W", systemImage: "bolt.fill", tint: .bbAmber)
                 MetricWellCell(title: "电池功率", value: "未充电", systemImage: "battery.75percent", tint: .bbMint)
                 MetricWellCell(title: "低电量模式", value: "关闭", systemImage: "leaf.fill", tint: .bbTeal)
-                MetricWellCell(title: "系统热压力", value: "正常", systemImage: "thermometer.medium", tint: .bbMint)
+                MetricWellCell(title: "系统热压力", value: "正常", systemImage: "checkmark.shield.fill", tint: .bbMint)
               }
               .frame(maxWidth: 360)
             }
             .padding(BBDesign.heroPadding)
             .productSurface(.hero, tint: .bbBlue, cornerRadius: BBDesign.heroRadius)
 
+            HStack(spacing: 11) {
+              BrandSymbol(systemImage: "checkmark.shield.fill", tint: .bbMint, size: 28)
+              VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                  Text("系统热压力：正常")
+                    .font(BBType.bodyMedium)
+                    .foregroundStyle(Color.bbInk)
+                  StatusPillBadge(text: "无降频风险", tint: .bbMint, showDot: true)
+                }
+                Text("散热余量充足，芯片可维持正常性能输出")
+                  .font(BBType.caption)
+                  .foregroundStyle(.secondary)
+              }
+              Spacer()
+            }
+            .productCard(padding: 13, accent: .bbMint)
+
             VStack(alignment: .leading, spacing: 14) {
               SectionHeader(title: "功耗趋势", systemImage: "waveform.path.ecg", tint: .bbAmber) {
                 ProductSegmentedControl(
                   title: "时间范围",
-                  selection: .constant(TimeRange.hour1),
+                  selection: .constant(TimeRange.day6),
                   options: TimeRange.allCases.map { .init($0, $0.rawValue) },
                   tint: .bbBlue
                 )
                 .frame(width: 210)
               }
               HStack(spacing: 10) {
-                StatTile(icon: "chart.bar.fill", tint: .bbBlue, value: "9.4", unit: "W", label: "平均功耗")
-                StatTile(icon: "arrow.up.circle.fill", tint: .bbAmber, value: "15.2", unit: "W", label: "峰值功耗")
-                StatTile(icon: "arrow.down.circle.fill", tint: .bbMint, value: "4.1", unit: "W", label: "最低功耗")
+                StatTile(icon: "chart.bar.fill", tint: .bbBlue, value: "8.1", unit: "W", label: "平均功耗")
+                StatTile(icon: "arrow.up.circle.fill", tint: .bbAmber, value: "13.2", unit: "W", label: "峰值功耗")
+                StatTile(icon: "arrow.down.circle.fill", tint: .bbMint, value: "3.8", unit: "W", label: "最低功耗")
               }
               HStack(spacing: 12) {
-                ChartLegendItem(label: "整机功耗", color: .bbAmber, value: "11.2 W")
+                ChartLegendItem(label: "整机功耗", color: .bbAmber, value: "8.4 W")
+                ChartLegendItem(label: "休眠", color: .bbPurple, value: "1h 30m")
                 Spacer()
-                StatusPillBadge(text: "已记录 1小时", tint: .bbBlue)
+                StatusPillBadge(text: "活跃已记录 4h 30m", tint: .bbBlue)
               }
-              TrendChartPlot(points: points, timeRange: .hour1, unit: "W", tintColor: .bbAmber)
+              TrendChartPlot(
+                points: points,
+                timeRange: .day6,
+                unit: "W",
+                tintColor: .bbAmber,
+                sleepSpans: [sleepSpan]
+              )
             }
             .productCard(accent: .bbAmber)
           }
@@ -1354,7 +1392,15 @@ import Testing
           } else {
             telemetryRow("battery.75percent", .bbMint, "电池放出", "12.1", "W")
           }
-          telemetryRow("thermometer.medium", .bbAmber, "电池温度", charging ? "33.4" : "31.2", "°C")
+          telemetryRow(
+            "thermometer.medium",
+            .bbAmber,
+            "电池温度",
+            charging ? "33.4" : "31.2",
+            "°C",
+            badgeText: "正常",
+            badgeTint: .bbMint
+          )
           telemetryRow("clock.fill", .bbMint, "今日离电", charging ? "2h 15m" : "3h 38m", "")
           if sleepControl == nil {
             telemetryRow("moon.zzz.fill", .bbBlue, "休眠控制", "已关闭", "")
@@ -1407,7 +1453,15 @@ import Testing
       .background { AppBackdrop() }
     }
 
-    private func telemetryRow(_ icon: String, _ tint: Color, _ label: String, _ value: String, _ unit: String) -> some View {
+    private func telemetryRow(
+      _ icon: String,
+      _ tint: Color,
+      _ label: String,
+      _ value: String,
+      _ unit: String,
+      badgeText: String? = nil,
+      badgeTint: Color = .bbMint
+    ) -> some View {
       HStack(spacing: 8) {
         Image(systemName: icon)
           .font(.system(size: 11, weight: .semibold))
@@ -1418,12 +1472,22 @@ import Testing
           .font(.system(size: 12.5, weight: .medium))
           .foregroundStyle(Color.bbInk.opacity(0.84))
         Spacer(minLength: 8)
-        HStack(alignment: .firstTextBaseline, spacing: 2.5) {
-          Text(value)
-            .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
-            .foregroundStyle(Color.bbInk)
-          if !unit.isEmpty {
-            Text(unit).font(BBType.caption).foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: 6) {
+          HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+            Text(value)
+              .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
+              .foregroundStyle(Color.bbInk)
+            if !unit.isEmpty {
+              Text(unit).font(BBType.caption).foregroundStyle(.secondary)
+            }
+          }
+          if let badgeText {
+            Text(badgeText)
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(badgeTint)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(badgeTint.opacity(scheme == .dark ? 0.18 : 0.12), in: Capsule())
           }
         }
       }

@@ -6,7 +6,7 @@
 
 **原生 macOS 菜单栏电池健康、离电使用与功耗记录工具**
 
-纯本地存储 · 默认零特权 · 零第三方依赖 · 为系统电池而生的原生伴侣
+纯本地存储 · 默认零特权 · 零第三方依赖 · 贴合系统原生体验
 
 <p>
   <a href="https://github.com/MiohalationM/BatteryArchive/actions/workflows/build.yml">
@@ -49,7 +49,7 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>🔋 原生状态栏伴侣与零延迟浮窗</h4>
+      <h4>🔋 状态栏电量与控制浮窗</h4>
       <p>对齐系统电池字型与基线的等宽百分比（可选附带实时功耗），<code>⌘</code> 拖到系统电池左侧自然成组；点击瞬开控制中心风格浮窗。</p>
     </td>
     <td width="50%" valign="top">

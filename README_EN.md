@@ -6,7 +6,7 @@
 
 **Native macOS menu-bar battery health, usage & power monitor**
 
-100% Local · Zero Dependencies · Zero Privilege by Default · Crafted to Pair with macOS Battery
+100% Local · Zero Dependencies · Zero Privilege by Default · Native macOS Feel
 
 <p>
   <a href="https://github.com/MiohalationM/BatteryArchive/actions/workflows/build.yml">
@@ -49,7 +49,7 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h4>🔋 Native Menu Bar Companion & Instant Panel</h4>
+      <h4>🔋 Native Menu Bar Readout & Instant Panel</h4>
       <p>Tabular battery percentage tuned to match macOS's system battery icon (with optional live wattage); <code>⌘</code>-drag next to the system battery and click for a zero-delay floating panel.</p>
     </td>
     <td width="50%" valign="top">
