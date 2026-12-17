@@ -294,7 +294,11 @@ import Testing
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let sampler = PowerSampler(dataStore: DataStore(directory: tmpDir), processEnergyMonitor: monitor)
+        let sampler = PowerSampler(
+            dataStore: DataStore(directory: tmpDir),
+            processEnergyMonitor: monitor,
+            isDisplayAwake: { true }
+        )
         defer { sampler.stop() }
 
         // 默认未启动，零后台采样

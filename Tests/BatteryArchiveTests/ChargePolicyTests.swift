@@ -138,7 +138,7 @@ private final class DelayedChargePolicyRunner: ChargePolicyCommandRunning, @unch
     /// Wait for the actual callback, rather than assuming detached work finishes
     /// within 30ms while the entire test suite is using the executor.
     @MainActor private func waitUntil(_ condition: @MainActor () -> Bool) async {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !condition(), ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(5))
         }

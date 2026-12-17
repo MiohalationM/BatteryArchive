@@ -222,15 +222,18 @@ final class PowerSampler {
     @ObservationIgnored private var isPowerPageVisible: Bool = false
     @ObservationIgnored private var chargeCompletionTracker = ChargeCompletionTracker()
     @ObservationIgnored private var estimateStateSince = Date()
+    @ObservationIgnored private let isDisplayAwake: @Sendable () -> Bool
     /// 高级采样开关持久化键
     private static let helperEnabledKey = "BatteryArchiveHelperEnabled"
 
     init(
         dataStore: DataStore = .shared,
-        processEnergyMonitor: ProcessEnergyMonitor? = nil
+        processEnergyMonitor: ProcessEnergyMonitor? = nil,
+        isDisplayAwake: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) == 0 }
     ) {
         self.dataStore = dataStore
         self.processEnergyMonitor = processEnergyMonitor ?? ProcessEnergyMonitor()
+        self.isDisplayAwake = isDisplayAwake
         self.usageAggregator = UsageTelemetryAggregator(
             measurementEpoch: dataStore.usageMeasurementEpoch
         )
@@ -252,7 +255,7 @@ final class PowerSampler {
         registerHealthHistoryObserver()
         reloadHealthHistory()
         usageAggregator = UsageTelemetryAggregator(measurementEpoch: dataStore.usageMeasurementEpoch)
-        let displayAwake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
+        let displayAwake = isDisplayAwake()
         isSleeping = false
         usageScreenOn = displayAwake
         areScreensSleeping = !displayAwake
@@ -777,7 +780,7 @@ final class PowerSampler {
         // 开盖唤醒时 screensDidWake 可能早于 didWake 到达（当时 isSleeping 仍为 true 被忽略），
         // 直接按主显示器硬件休眠状态同步：暗唤醒（Power Nap）下 CGDisplayIsAsleep 仍为非 0，
         // 不会误计为亮屏；正常亮屏唤醒下立即恢复 screenOn=true。
-        let displayAwake = CGDisplayIsAsleep(CGMainDisplayID()) == 0
+        let displayAwake = isDisplayAwake()
         usageScreenOn = displayAwake
         areScreensSleeping = !displayAwake
         publishUsage(at: now, force: true)
@@ -949,9 +952,12 @@ final class PowerSampler {
         lastSystemHealthFetchAt = Date()
         let reader = reader
         Task { @MainActor [weak self] in
-            let reading = await Task.detached(priority: .utility) {
-                reader.readSystemHealth()
-            }.value
+            // system_profiler 为阻塞式子进程等待，放在 GCD utility 队列避免占用 Swift Concurrency 协作线程池。
+            let reading = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: reader.readSystemHealth())
+                }
+            }
             guard let self, self.isStarted else { return }
             // 瞬时失败（spawn 失败/解析失败）不得降级既有口径：只有拿到新的
             // 系统读数才覆盖；失败时保留旧值（含启动时的回退口径），

@@ -375,7 +375,12 @@ final class ChargePolicyMonitor {
         let runner = self.runner
 
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .utility) { runner.read() }.value
+            // 阻塞式子进程/信号量等待必须放在 GCD 队列，禁止占用 Swift Concurrency 协作线程池导致低核环境饥饿。
+            let result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: runner.read())
+                }
+            }
             guard let self else { return }
             self.readInFlight = false
 

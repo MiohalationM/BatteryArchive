@@ -51,7 +51,7 @@ private final class StubPolicyRunner: ChargePolicyCommandRunning, @unchecked Sen
     private let base = Date(timeIntervalSince1970: 1_800_000_000)
 
     @MainActor private func waitUntil(_ condition: @MainActor () -> Bool) async {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !condition(), ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(5))
         }
