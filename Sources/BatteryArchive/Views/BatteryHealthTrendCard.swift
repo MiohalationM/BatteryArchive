@@ -432,7 +432,6 @@ struct BatteryHealthTrendCard: View {
                 }
             }
         }
-        .chartXSelection(value: $selectedDate)
         .chartXScale(domain: xDomain, range: .plotDimension(padding: 10))
         .chartYScale(domain: yDomain)
         .chartXAxis {
@@ -477,10 +476,67 @@ struct BatteryHealthTrendCard: View {
             }
         }
         .chartPlotStyle { $0.clipped() }
+        .chartOverlay { proxy in
+            GeometryReader { geometry in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            updateSelectedDate(at: location, entries: entries, proxy: proxy, geometry: geometry)
+                        case .ended:
+                            selectedDate = nil
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                updateSelectedDate(at: value.location, entries: entries, proxy: proxy, geometry: geometry)
+                            }
+                            .onEnded { _ in
+                                selectedDate = nil
+                            }
+                    )
+            }
+        }
         .frame(height: 188)
         .chartSurface()
+        .onChange(of: metric) { _, _ in selectedDate = nil }
+        .onChange(of: range) { _, _ in selectedDate = nil }
         .animation(reduceMotion ? nil : ProductMotion.reading, value: metric)
         .animation(reduceMotion ? nil : ProductMotion.reading, value: range)
+    }
+
+    private func updateSelectedDate(
+        at location: CGPoint,
+        entries: [PlotEntry],
+        proxy: ChartProxy,
+        geometry: GeometryProxy
+    ) {
+        guard let anchor = proxy.plotFrame, !entries.isEmpty else {
+            selectedDate = nil
+            return
+        }
+        let plot = geometry[anchor]
+        guard location.x >= plot.minX - 6, location.x <= plot.maxX + 6,
+              location.y >= plot.minY - 6, location.y <= plot.maxY + 6
+        else {
+            selectedDate = nil
+            return
+        }
+        let plotX = min(max(location.x - plot.minX, 0), plot.width)
+        guard let candidate = entries.min(by: { lhs, rhs in
+            let lx = proxy.position(forX: lhs.date) ?? .infinity
+            let rx = proxy.position(forX: rhs.date) ?? .infinity
+            return abs(lx - plotX) < abs(rx - plotX)
+        }),
+              let candidateX = proxy.position(forX: candidate.date),
+              abs(candidateX - plotX) <= 44
+        else {
+            selectedDate = nil
+            return
+        }
+        selectedDate = candidate.date
     }
 
     @ChartContentBuilder

@@ -247,6 +247,7 @@ struct SettingsView: View {
             levelPercent: 90,
             powerAvailable: true,
             wattage: 5.2,
+            powerSign: style == .percentageOnly ? .unsigned : .discharging,
             indicator: .none
         )
         let previewImage = MenuBarIconRenderer.renderImage(for: previewState)

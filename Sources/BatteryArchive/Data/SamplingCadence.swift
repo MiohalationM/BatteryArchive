@@ -11,7 +11,7 @@ enum LiveReadingSurface: Hashable {
 /// - 任一读数界面可见：基础兜底读取每 5 秒；
 /// - 都不可见：每 15 秒保活（状态栏、通知、插拔检测）；
 /// - 每次界面打开立即读取一次（由 PowerSampler 在可见性切换时触发）；
-/// - 历史窗口每 60 秒落盘；Helper/powermetrics 独立每 10 秒。
+/// - 历史窗口每 60 秒落盘；Helper/powermetrics 功耗页按需采样（首帧热身约 1.5s，稳态每 4 秒）。
 /// IORegistry 功率、温度没有可靠公开逐字段通知，因此保留兜底轮询，
 /// 不能宣称完全事件驱动；系统驱动可能数秒至十余秒才发布新值。
 enum SamplingCadence {

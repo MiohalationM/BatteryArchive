@@ -357,4 +357,18 @@ import Testing
         )
         #expect(menuBarState.percentageText == "67%")
     }
+
+    @Test func componentPowerPublicationNeverTrapsLowGPUPowerAtZero() {
+        // 0.0W -> 0.08W (rounds to 0.1W) MUST publish rather than getting trapped by a 0.1W deadband.
+        #expect(PowerSampler.shouldPublishComponentPower(current: 0.0, incoming: 0.08))
+        // 0.0W -> 0.03W (30mW idle GPU) flips tiny-active state so "< 0.1 W" renders instead of "0.0 W".
+        #expect(PowerSampler.shouldPublishComponentPower(current: 0.0, incoming: 0.03))
+        // 0.12W -> 0.03W crosses rounded tenths boundary and drops cleanly.
+        #expect(PowerSampler.shouldPublishComponentPower(current: 0.12, incoming: 0.03))
+        // 0.03W -> 0.0W clears cleanly.
+        #expect(PowerSampler.shouldPublishComponentPower(current: 0.03, incoming: 0.0))
+        // Tiny sub-display jitter within the same rounded tenth stays quiet.
+        #expect(!PowerSampler.shouldPublishComponentPower(current: 1.21, incoming: 1.23))
+        #expect(!PowerSampler.shouldPublishComponentPower(current: 0.02, incoming: 0.03))
+    }
 }

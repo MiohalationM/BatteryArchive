@@ -7,7 +7,9 @@ import Observation
 enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
     /// 仅百分比：对齐系统官方电池百分比字型、基线与模板质感，推荐放在官方电池图标旁边。
     case percentageOnly
-    /// 百分比与功耗：在百分比右侧紧凑附加实时整机功耗（如 `90% 5.2W`）。
+    /// 仅功耗：不显示百分比，充电显示充入功耗（+W），离电显示耗电功耗（-W），满电直供显示整机功耗。
+    case powerOnly
+    /// 百分比与功耗：在百分比右侧紧凑附加实时功耗（充电 +W / 耗电 -W / 满电直供 W，如 `90% -5.2W`）。
     case percentageAndPower
 
     var id: String { rawValue }
@@ -15,6 +17,7 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .percentageOnly: "仅百分比"
+        case .powerOnly: "仅功耗"
         case .percentageAndPower: "百分比与功耗"
         }
     }
@@ -22,9 +25,20 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
     var subtitle: String {
         switch self {
         case .percentageOnly: "放在系统电池图标旁，对齐官方字型与基线"
-        case .percentageAndPower: "在电量百分比旁紧凑附带当前整机功耗（W）"
+        case .powerOnly: "不显示百分比；充电显示 +W，离电耗电显示 -W，满电直供显示整机功耗"
+        case .percentageAndPower: "在电量百分比旁附带实时功耗（充电 +W / 耗电 -W / 满电直供 W）"
         }
     }
+}
+
+/// 状态栏功耗读数的充放方向前缀（统一用于「仅功耗」与「百分比与功耗」样式）。
+enum MenuBarPowerSign: Equatable, Sendable {
+    /// 无符号（外接电源直供整机负载，或 0.0W）
+    case unsigned
+    /// 充电中：电池净充入功率（+XX.XW）
+    case charging
+    /// 离电放电：耗电功率（-XX.XW）
+    case discharging
 }
 
 /// 状态栏显示偏好（UserDefaults 持久化，修改后即时同步菜单栏与设置页；未知旧值自动回退到 `.percentageOnly`）。
@@ -59,10 +73,12 @@ final class MenuBarAppearancePreferences {
 /// 状态栏图标纯值渲染快照：只有渲染状态真正变化时才重绘，杜绝空闲重排与冗余绘制。
 struct MenuBarRenderState: Equatable, Sendable {
     let style: MenuBarDisplayStyle
-    /// 标准化电量百分比（0...100）；来源未知时为 nil（显示 `—`）。
+    /// 标准化电量百分比（0...100）；来源未知或「仅功耗」样式时为 nil。
     let levelPercent: Int?
-    /// 仅 `.percentageAndPower` 使用（十分之一瓦整数，如 52 = 5.2W）；仅百分比样式统一归一为 nil。
+    /// 仅 `.powerOnly` / `.percentageAndPower` 使用（十分之一瓦整数，如 52 = 5.2W）；仅百分比样式统一归一为 nil。
     let powerTenths: Int?
+    /// 仅 `.powerOnly` / `.percentageAndPower` 使用的充放方向符号（0.0W 归一为无符号，避免 `-0.0W` / `+0.0W`）。
+    let powerSign: MenuBarPowerSign
     let indicator: SleepControlController.MenuBarIndicator
 
     init(
@@ -71,16 +87,24 @@ struct MenuBarRenderState: Equatable, Sendable {
         levelPercent: Int,
         powerAvailable: Bool,
         wattage: Double,
+        powerSign: MenuBarPowerSign = .unsigned,
         indicator: SleepControlController.MenuBarIndicator
     ) {
         self.style = style
-        self.levelPercent = sourceKnown ? min(100, max(0, levelPercent)) : nil
-        if style == .percentageAndPower, powerAvailable, wattage.isFinite, wattage >= 0 {
-            self.powerTenths = Int((wattage * 10.0).rounded())
+        self.levelPercent = (style != .powerOnly && sourceKnown) ? min(100, max(0, levelPercent)) : nil
+        if style != .percentageOnly, powerAvailable, wattage.isFinite, wattage >= 0 {
+            let tenths = Int((wattage * 10.0).rounded())
+            self.powerTenths = tenths
+            self.powerSign = tenths > 0 ? powerSign : .unsigned
         } else {
             self.powerTenths = nil
+            self.powerSign = .unsigned
         }
         self.indicator = indicator
+    }
+
+    var showsPercentage: Bool {
+        style != .powerOnly
     }
 
     var percentageText: String {
@@ -90,9 +114,50 @@ struct MenuBarRenderState: Equatable, Sendable {
         return "—"
     }
 
+    private func formattedSignedPower(tenths: Int) -> String {
+        let prefix: String = switch powerSign {
+        case .charging: "+"
+        case .discharging: "-"
+        case .unsigned: ""
+        }
+        return "\(prefix)\(String(format: "%.1fW", Double(tenths) / 10.0))"
+    }
+
+    private func accessibilityPowerPhrase(tenths: Int) -> String {
+        let watts = String(format: "%.1fW", Double(tenths) / 10.0)
+        switch powerSign {
+        case .charging: return "充电 \(watts)"
+        case .discharging: return "耗电 \(watts)"
+        case .unsigned: return "功耗 \(watts)"
+        }
+    }
+
     var powerText: String? {
-        guard let powerTenths else { return nil }
-        return String(format: "%.1fW", Double(powerTenths) / 10.0)
+        switch style {
+        case .percentageOnly:
+            return nil
+        case .powerOnly:
+            guard let powerTenths else { return "—" }
+            return formattedSignedPower(tenths: powerTenths)
+        case .percentageAndPower:
+            guard let powerTenths else { return nil }
+            return formattedSignedPower(tenths: powerTenths)
+        }
+    }
+
+    var accessibilityText: String {
+        switch style {
+        case .percentageOnly:
+            return percentageText
+        case .powerOnly:
+            guard let powerTenths else { return "—" }
+            return accessibilityPowerPhrase(tenths: powerTenths)
+        case .percentageAndPower:
+            if let powerTenths {
+                return "\(percentageText) \(accessibilityPowerPhrase(tenths: powerTenths))"
+            }
+            return percentageText
+        }
     }
 
     /// 全状态主图像均走纯模板图（`isTemplate = true`），全权交由 macOS 做壁纸黑白同步、高亮与副屏淡化；
@@ -141,13 +206,20 @@ enum MenuBarIconRenderer {
                 drawTemplateIndicator(state.indicator, in: indicatorRect)
             }
 
-            // 2. 主百分比文字（CoreText 光学垂直居中，与官方电池中线齐平）
-            let percentLine = makePercentageLine(text: state.percentageText, color: primaryInk)
-            drawOpticalCenteredLine(percentLine, atX: layout.percentageX, in: ctx)
+            // 2. 主百分比文字（CoreText 光学垂直居中，与官方电池中线齐平；「仅功耗」样式跳过）
+            if state.showsPercentage, let percentageX = layout.percentageX {
+                let percentLine = makePercentageLine(text: state.percentageText, color: primaryInk)
+                drawOpticalCenteredLine(percentLine, atX: percentageX, in: ctx)
+            }
 
-            // 3. 实时功耗副文字（百分比与功耗样式，0.76 透明层级自然区分主次）
+            // 3. 实时功耗文字（「仅功耗」作为主读数用 13pt 全黑对齐系统时钟；「百分比与功耗」用 12pt 0.76 区分主次）
             if let powerText = state.powerText, let powerX = layout.powerX {
-                let powerLine = makePowerLine(text: powerText, color: primaryInk.withAlphaComponent(0.76))
+                let isPrimaryPower = !state.showsPercentage
+                let powerLine = makePowerLine(
+                    text: powerText,
+                    color: isPrimaryPower ? primaryInk : primaryInk.withAlphaComponent(0.76),
+                    primary: isPrimaryPower
+                )
                 drawOpticalCenteredLine(powerLine, atX: powerX, in: ctx)
             }
 
@@ -165,7 +237,7 @@ enum MenuBarIconRenderer {
         let templateIndicatorRect: CGRect?
         /// 合盖不休眠的橙色圆点预留区域（位于画布底部原点坐标系；主模板图此处留透明，由覆盖层绘制橙点）。
         let closedLidDotRect: CGRect?
-        let percentageX: CGFloat
+        let percentageX: CGFloat?
         let powerX: CGFloat?
     }
 
@@ -194,17 +266,22 @@ enum MenuBarIconRenderer {
             cursorX += closedLidDotDiameter + closedLidDotGap
         }
 
-        let percentageX = snapHalfPoint(cursorX)
-        let percentLine = makePercentageLine(text: state.percentageText, color: .black)
-        let percentWidth = measureLineWidth(percentLine)
-        cursorX = percentageX + percentWidth
+        var percentageX: CGFloat?
+        if state.showsPercentage {
+            let x = snapHalfPoint(cursorX)
+            percentageX = x
+            let percentLine = makePercentageLine(text: state.percentageText, color: .black)
+            cursorX = x + measureLineWidth(percentLine)
+        }
 
         var powerX: CGFloat?
         if let powerText = state.powerText {
-            cursorX += powerGap
+            if state.showsPercentage {
+                cursorX += powerGap
+            }
             let x = snapHalfPoint(cursorX)
             powerX = x
-            let powerLine = makePowerLine(text: powerText, color: .black)
+            let powerLine = makePowerLine(text: powerText, color: .black, primary: !state.showsPercentage)
             cursorX = x + measureLineWidth(powerLine)
         }
 
@@ -235,15 +312,18 @@ enum MenuBarIconRenderer {
         return CTLineCreateWithAttributedString(attributed)
     }
 
-    private static func makePowerLine(text: String, color: NSColor) -> CTLine {
+    private static func makePowerLine(text: String, color: NSColor, primary: Bool = false) -> CTLine {
         let attributed = NSMutableAttributedString(
             string: text,
             attributes: [
-                .font: powerFont,
+                .font: primary ? percentageFont : powerFont,
                 .foregroundColor: color,
             ]
         )
-        if text.hasSuffix("W"), text.count >= 2 {
+        if (text.hasPrefix("+") || text.hasPrefix("-")), text.utf16.count >= 2 {
+            attributed.addAttribute(.kern, value: NSNumber(value: -0.25), range: NSRange(location: 0, length: 1))
+        }
+        if text.hasSuffix("W"), text.utf16.count >= 2 {
             let lastDigitIndex = text.utf16.count - 2
             attributed.addAttribute(.kern, value: NSNumber(value: -0.2), range: NSRange(location: lastDigitIndex, length: 1))
         }

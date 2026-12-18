@@ -57,6 +57,17 @@ final class PowerSampler {
     nonisolated static let freshReadingMaxAge: TimeInterval = 20
     nonisolated static let surfaceRefreshDedupInterval: TimeInterval = 1.5
 
+    /// 分项功耗发布门控：
+    /// 避免初值 0.0W 时 0.05~0.099W 的真实 GPU/CPU 低功耗读数被 0.1W 死区锁死在 0.0W；
+    /// 只要 0.1W 展示刻度变化、有效低瓦态（>= 5mW）翻转、或绝对变化 >= 0.05W，即放行更新。
+    nonisolated static func shouldPublishComponentPower(current: Double, incoming: Double) -> Bool {
+        guard incoming.isFinite, incoming >= 0 else { return false }
+        if incoming == 0 && current != 0 { return true }
+        if (current >= 0.005) != (incoming >= 0.005) { return true }
+        if Int((current * 10.0).rounded()) != Int((incoming * 10.0).rounded()) { return true }
+        return abs(current - incoming) >= 0.05 - 1e-9
+    }
+
     nonisolated static func surfaceRefreshDecision(
         sourceKnown: Bool,
         lastSampleAge: TimeInterval?
@@ -216,6 +227,7 @@ final class PowerSampler {
     /// 整机实时功率（按 0.1 W 舍入）变化回调（供「百分比与功耗」状态栏样式按需刷新，零额外定时器）。
     @ObservationIgnored var onMenuBarPowerTick: (() -> Void)?
     @ObservationIgnored private var lastMenuBarPowerTenths: Int?
+    @ObservationIgnored private var lastMenuBarBatteryPowerTenths: Int?
     @ObservationIgnored private var componentGeneration: UInt64 = 0
     @ObservationIgnored private var componentTask: Task<Void, Never>?
     @ObservationIgnored private var isComponentWarmupPolling = false
@@ -777,9 +789,9 @@ final class PowerSampler {
                 if self.cpuPowerAvailable != cpuAvail { self.cpuPowerAvailable = cpuAvail }
                 if self.gpuPowerAvailable != gpuAvail { self.gpuPowerAvailable = gpuAvail }
                 if self.dramPowerAvailable != dramAvail { self.dramPowerAvailable = dramAvail }
-                if abs(self.cpuPower - cpuVal) >= 0.1 - 1e-9 || (cpuVal == 0 && self.cpuPower != 0) { self.cpuPower = cpuVal }
-                if abs(self.gpuPower - gpuVal) >= 0.1 - 1e-9 || (gpuVal == 0 && self.gpuPower != 0) { self.gpuPower = gpuVal }
-                if abs(self.dramPower - dramVal) >= 0.1 - 1e-9 || (dramVal == 0 && self.dramPower != 0) { self.dramPower = dramVal }
+                if Self.shouldPublishComponentPower(current: self.cpuPower, incoming: cpuVal) { self.cpuPower = cpuVal }
+                if Self.shouldPublishComponentPower(current: self.gpuPower, incoming: gpuVal) { self.gpuPower = gpuVal }
+                if Self.shouldPublishComponentPower(current: self.dramPower, incoming: dramVal) { self.dramPower = dramVal }
             } catch {
                 guard generation == self.componentGeneration, !Task.isCancelled,
                       self.shouldPollComponentPower else { return }
@@ -893,8 +905,9 @@ final class PowerSampler {
         if wasKnown != currentSourceKnown || wasLevelKnown != currentLevelKnown {
             NotificationCenter.default.post(name: .init("PowerSamplerDidUpdate"), object: nil)
         }
-        if lastMenuBarPowerTenths != nil {
+        if lastMenuBarPowerTenths != nil || lastMenuBarBatteryPowerTenths != nil {
             lastMenuBarPowerTenths = nil
+            lastMenuBarBatteryPowerTenths = nil
             onMenuBarPowerTick?()
         }
         onTelemetryUpdated?()
@@ -1200,8 +1213,14 @@ final class PowerSampler {
         let nextPowerTenths: Int? = (currentPowerAvailable && currentWattage.isFinite && currentWattage >= 0)
             ? Int((currentWattage * 10.0).rounded())
             : nil
-        if nextPowerTenths != lastMenuBarPowerTenths {
+        let nextBatteryPowerTenths: Int? = (currentBatteryPowerAvailable && currentBatteryPower.isFinite && currentBatteryPower >= 0)
+            ? Int((currentBatteryPower * 10.0).rounded())
+            : nil
+        let powerTickChanged = nextPowerTenths != lastMenuBarPowerTenths
+            || nextBatteryPowerTenths != lastMenuBarBatteryPowerTenths
+        if powerTickChanged {
             lastMenuBarPowerTenths = nextPowerTenths
+            lastMenuBarBatteryPowerTenths = nextBatteryPowerTenths
             if !statusChanged {
                 onMenuBarPowerTick?()
             }

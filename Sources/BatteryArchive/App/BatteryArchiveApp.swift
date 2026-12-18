@@ -206,8 +206,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.refreshTitle(force: true)
         }
         sampler.onMenuBarPowerTick = { [weak self] in
-            guard let self, self.menuBarAppearance.style == .percentageAndPower else { return }
-            self.refreshTitle()
+            self?.refreshTitle()
         }
 
         // 监听 sampler 与休眠控制状态变化，更新状态栏指示
@@ -490,6 +489,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let styleMenuItem = menu.addItem(withTitle: "状态栏显示", action: nil, keyEquivalent: "")
+        let styleSubmenu = NSMenu(title: "状态栏显示")
+        for style in MenuBarDisplayStyle.allCases {
+            let item = styleSubmenu.addItem(
+                withTitle: style.title,
+                action: #selector(selectMenuBarStyleFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = menuBarAppearance.style == style ? .on : .off
+        }
+        styleMenuItem.submenu = styleSubmenu
+
         let loginItem = menu.addItem(withTitle: "开机自启动", action: #selector(toggleLoginItem(_:)), keyEquivalent: "")
         loginItem.target = self
         // 与设置页 Toggle 共用同一 LoginItemState；requiresApproval 不得假装已开启
@@ -531,6 +544,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openMainWindowFromMenu(_ sender: Any?) {
         presentMainWindow()
+    }
+
+    @objc private func selectMenuBarStyleFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = MenuBarDisplayStyle(rawValue: raw)
+        else { return }
+        menuBarAppearance.style = style
     }
 
     @objc private func stopSleepControlFromMenu(_ sender: Any?) {
@@ -813,10 +833,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard let button = statusItem?.button else { return }
 
-        // 动态 ETA Tooltip 与图标渲染门控解耦：
-        // 模式切换、延长定时或分钟跳变立即刷新 Tooltip 且零菜单栏重排。
+        let livePower = resolvedMenuBarPower()
+        let desiredPower: (available: Bool, watts: Double, sign: MenuBarPowerSign) =
+            menuBarAppearance.style == .percentageOnly ? (false, 0, .unsigned) : livePower
+
+        // 动态 Tooltip 与图标渲染门控解耦：
+        // 无论「仅百分比」还是「仅功耗」，悬停均可一眼看到完整电量、功耗与休眠控制倒计时。
         let nextToolTip = Self.menuBarToolTip(
-            for: desiredIndicator,
+            levelKnown: sampler.currentLevelKnown,
+            levelPercent: level,
+            powerAvailable: livePower.available,
+            wattage: livePower.watts,
+            powerSign: livePower.sign,
+            indicator: desiredIndicator,
             session: sleepControl.activeSession,
             uptime: sleepControl.currentUptime,
             nowDate: sleepControl.currentDate
@@ -829,8 +858,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             style: menuBarAppearance.style,
             sourceKnown: sampler.currentLevelKnown,
             levelPercent: level,
-            powerAvailable: sampler.currentPowerAvailable,
-            wattage: sampler.currentWattage,
+            powerAvailable: desiredPower.available,
+            wattage: desiredPower.watts,
+            powerSign: desiredPower.sign,
             indicator: desiredIndicator
         )
 
@@ -853,31 +883,77 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let image = MenuBarIconRenderer.renderImage(for: desiredState)
         button.image = image
         closedLidDotOverlay?.update(imageSize: image.size, dotRectInImage: layout.closedLidDotRect)
-        button.setAccessibilityValue(desiredState.percentageText)
+        button.setAccessibilityValue(desiredState.accessibilityText)
         if !isPanelOpen {
             hasDeferredTitleUpdate = false
         }
     }
 
+    private func resolvedMenuBarPower() -> (available: Bool, watts: Double, sign: MenuBarPowerSign) {
+        if sampler.currentSourceKnown && sampler.currentExternalConnected && sampler.currentIsCharging {
+            if sampler.currentBatteryPowerAvailable && sampler.currentBatteryPower > 0 {
+                return (true, sampler.currentBatteryPower, .charging)
+            }
+            if sampler.currentAdapterInputAvailable && sampler.currentAdapterInputPower > 0 {
+                return (true, sampler.currentAdapterInputPower, .charging)
+            }
+            return (false, 0, .charging)
+        }
+        if sampler.currentSourceKnown && !sampler.currentExternalConnected {
+            if sampler.currentPowerAvailable {
+                return (true, sampler.currentWattage, .discharging)
+            }
+            if sampler.currentBatteryPowerAvailable {
+                return (true, sampler.currentBatteryPower, .discharging)
+            }
+            return (false, 0, .discharging)
+        }
+        return (sampler.currentPowerAvailable, sampler.currentWattage, .unsigned)
+    }
+
     private static func menuBarIndicatorDescription(for indicator: SleepControlController.MenuBarIndicator) -> String? {
         switch indicator {
         case .none: return nil
-        case .keepAwake: return "\(AppBrand.displayName) · 保持唤醒进行中"
-        case .closedLid: return "\(AppBrand.displayName) · 合盖不休眠运行中"
+        case .keepAwake: return "保持唤醒进行中"
+        case .closedLid: return "合盖不休眠运行中"
         }
     }
 
     private static func menuBarToolTip(
-        for indicator: SleepControlController.MenuBarIndicator,
+        levelKnown: Bool,
+        levelPercent: Int,
+        powerAvailable: Bool,
+        wattage: Double,
+        powerSign: MenuBarPowerSign,
+        indicator: SleepControlController.MenuBarIndicator,
         session: SleepControlController.Session?,
         uptime: TimeInterval,
         nowDate: Date
-    ) -> String? {
+    ) -> String {
+        var parts: [String] = [AppBrand.displayName]
+        if levelKnown {
+            parts.append("电量 \(min(100, max(0, levelPercent)))%")
+        }
+        if powerAvailable, wattage.isFinite, wattage >= 0 {
+            let tenths = Int((wattage * 10.0).rounded())
+            let formatted = String(format: "%.1fW", Double(tenths) / 10.0)
+            if tenths == 0 {
+                parts.append("功耗 0.0W")
+            } else {
+                switch powerSign {
+                case .charging: parts.append("充电 +\(formatted)")
+                case .discharging: parts.append("耗电 -\(formatted)")
+                case .unsigned: parts.append("整机 \(formatted)")
+                }
+            }
+        }
         if let session {
             let timeDetail = session.detailedTimeLabel(at: uptime, nowDate: nowDate)
-            return "\(AppBrand.displayName) · \(session.activeModeTitle) · \(session.screenBehaviorLabel) · \(timeDetail)"
+            parts.append("\(session.activeModeTitle) · \(session.screenBehaviorLabel) · \(timeDetail)")
+        } else if let desc = menuBarIndicatorDescription(for: indicator) {
+            parts.append(desc)
         }
-        return menuBarIndicatorDescription(for: indicator)
+        return parts.joined(separator: " · ")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

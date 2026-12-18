@@ -20,8 +20,12 @@ import Testing
         prefs.style = .percentageOnly
         #expect(notifications == 0)
 
-        prefs.style = .percentageAndPower
+        prefs.style = .powerOnly
         #expect(notifications == 1)
+        #expect(defaults.string(forKey: MenuBarAppearancePreferences.styleDefaultsKey) == MenuBarDisplayStyle.powerOnly.rawValue)
+
+        prefs.style = .percentageAndPower
+        #expect(notifications == 2)
         #expect(defaults.string(forKey: MenuBarAppearancePreferences.styleDefaultsKey) == MenuBarDisplayStyle.percentageAndPower.rawValue)
 
         let reloaded = MenuBarAppearancePreferences(defaults: defaults)
@@ -56,17 +60,101 @@ import Testing
         #expect(lowPercentA.percentageText == "12%")
         #expect(lowPercentA.powerText == nil)
 
-        // 百分比与功耗：按 0.1 W 舍入，保持唤醒态依然是纯单色模板
+        // 百分比与功耗：按 0.1 W 舍入，同步支持充电 +W / 耗电 -W / 直供无符号，保持唤醒态依然是纯单色模板
         let powerState = MenuBarRenderState(
             style: .percentageAndPower,
             sourceKnown: true,
             levelPercent: 15,
             powerAvailable: true,
             wattage: 6.34,
+            powerSign: .discharging,
             indicator: .keepAwake
         )
-        #expect(powerState.powerText == "6.3W")
+        #expect(powerState.powerText == "-6.3W")
+        #expect(powerState.accessibilityText == "15% 耗电 6.3W")
         #expect(powerState.isTemplateCompatible)
+
+        let powerChargingState = MenuBarRenderState(
+            style: .percentageAndPower,
+            sourceKnown: true,
+            levelPercent: 72,
+            powerAvailable: true,
+            wattage: 28.44,
+            powerSign: .charging,
+            indicator: .none
+        )
+        #expect(powerChargingState.powerText == "+28.4W")
+        #expect(powerChargingState.accessibilityText == "72% 充电 28.4W")
+
+        let powerPassthroughState = MenuBarRenderState(
+            style: .percentageAndPower,
+            sourceKnown: true,
+            levelPercent: 90,
+            powerAvailable: true,
+            wattage: 5.2,
+            powerSign: .unsigned,
+            indicator: .none
+        )
+        #expect(powerPassthroughState.powerText == "5.2W")
+        #expect(powerPassthroughState.accessibilityText == "90% 功耗 5.2W")
+
+        // 仅功耗：不显示百分比（电量跳变不引起冗余重绘），支持充电 +W / 耗电 -W / 直供无符号，0.0W 绝不显示 -0.0W
+        let powerOnlyChargeA = MenuBarRenderState(
+            style: .powerOnly,
+            sourceKnown: true,
+            levelPercent: 62,
+            powerAvailable: true,
+            wattage: 28.46,
+            powerSign: .charging,
+            indicator: .none
+        )
+        let powerOnlyChargeB = MenuBarRenderState(
+            style: .powerOnly,
+            sourceKnown: true,
+            levelPercent: 98,
+            powerAvailable: true,
+            wattage: 28.48,
+            powerSign: .charging,
+            indicator: .none
+        )
+        #expect(powerOnlyChargeA == powerOnlyChargeB)
+        #expect(!powerOnlyChargeA.showsPercentage)
+        #expect(powerOnlyChargeA.powerText == "+28.5W")
+        #expect(powerOnlyChargeA.accessibilityText == "充电 28.5W")
+
+        let powerOnlyDischarge = MenuBarRenderState(
+            style: .powerOnly,
+            sourceKnown: true,
+            levelPercent: 70,
+            powerAvailable: true,
+            wattage: 5.2,
+            powerSign: .discharging,
+            indicator: .none
+        )
+        #expect(powerOnlyDischarge.powerText == "-5.2W")
+        #expect(powerOnlyDischarge.accessibilityText == "耗电 5.2W")
+
+        let powerOnlyZero = MenuBarRenderState(
+            style: .powerOnly,
+            sourceKnown: true,
+            levelPercent: 100,
+            powerAvailable: true,
+            wattage: 0.0,
+            powerSign: .discharging,
+            indicator: .none
+        )
+        #expect(powerOnlyZero.powerText == "0.0W")
+
+        let powerOnlyUnavailable = MenuBarRenderState(
+            style: .powerOnly,
+            sourceKnown: true,
+            levelPercent: 70,
+            powerAvailable: false,
+            wattage: 0,
+            powerSign: .discharging,
+            indicator: .none
+        )
+        #expect(powerOnlyUnavailable.powerText == "—")
 
         // 合盖不休眠：主图像仍走纯模板图，橙色圆点由独立覆盖层绘制，彻底保证百分比壁纸黑白同步
         let closedLid = MenuBarRenderState(
@@ -103,6 +191,8 @@ import Testing
             MenuBarRenderState(style: .percentageOnly, sourceKnown: false, levelPercent: 0, powerAvailable: false, wattage: 0, indicator: .keepAwake),
             MenuBarRenderState(style: .percentageAndPower, sourceKnown: true, levelPercent: 75, powerAvailable: true, wattage: 5.4, indicator: .none),
             MenuBarRenderState(style: .percentageAndPower, sourceKnown: true, levelPercent: 75, powerAvailable: true, wattage: 5.4, indicator: .closedLid),
+            MenuBarRenderState(style: .powerOnly, sourceKnown: true, levelPercent: 75, powerAvailable: true, wattage: 5.4, powerSign: .discharging, indicator: .none),
+            MenuBarRenderState(style: .powerOnly, sourceKnown: true, levelPercent: 75, powerAvailable: true, wattage: 28.5, powerSign: .charging, indicator: .closedLid),
         ]
 
         for state in states {
@@ -132,8 +222,17 @@ import Testing
         #expect(dotRect.width == MenuBarIconRenderer.closedLidDotDiameter)
         #expect(dotRect.height == MenuBarIconRenderer.closedLidDotDiameter)
         #expect(abs(dotRect.midY - MenuBarIconRenderer.canvasHeight / 2.0) <= 0.5)
-        #expect(closedLidLayout.percentageX > dotRect.maxX)
+        let closedLidPercentX = try #require(closedLidLayout.percentageX)
+        #expect(closedLidPercentX > dotRect.maxX)
         #expect(closedLidLayout.totalWidth > powerLayout.totalWidth)
+
+        let powerOnlyLayout = MenuBarIconRenderer.measureLayout(for: states[4])
+        let powerOnlyClosedLidLayout = MenuBarIconRenderer.measureLayout(for: states[5])
+        #expect(powerOnlyLayout.percentageX == nil)
+        #expect(powerOnlyLayout.powerX != nil)
+        let powerOnlyDotRect = try #require(powerOnlyClosedLidLayout.closedLidDotRect)
+        let powerOnlyTextX = try #require(powerOnlyClosedLidLayout.powerX)
+        #expect(powerOnlyTextX > powerOnlyDotRect.maxX)
 
         // 验证模板图左侧圆点槽位内像素保持完全透明（alpha == 0），避免橙点背后透出黑影
         let closedLidImage = MenuBarIconRenderer.renderImage(for: states[3])

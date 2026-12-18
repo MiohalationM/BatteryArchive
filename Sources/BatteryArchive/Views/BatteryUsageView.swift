@@ -765,6 +765,9 @@ struct UsageDayTimeline: View {
         _selectedTime = State(initialValue: selectedTime)
     }
 
+    /// 距悬停时刻最大允许吸附跨度（25 分钟）；超出未来空白或长未记录间隔时不跨数小时强行吸附。
+    static let maxSnapInterval: TimeInterval = 25 * 60
+
     private var selectedSleep: UsageSleepSummary? {
         guard let selectedTime else { return nil }
         return day.sleepSummaries.first { selectedTime >= $0.visibleStart && selectedTime <= $0.visibleEnd }
@@ -772,9 +775,17 @@ struct UsageDayTimeline: View {
 
     private var nearest: UsagePlotPoint? {
         guard let selectedTime, selectedSleep == nil else { return nil }
-        return day.levels.min {
+        guard let candidate = day.levels.min(by: {
             abs($0.date.timeIntervalSince(selectedTime)) < abs($1.date.timeIntervalSince(selectedTime))
-        }
+        }) else { return nil }
+        return abs(candidate.date.timeIntervalSince(selectedTime)) <= Self.maxSnapInterval ? candidate : nil
+    }
+
+    private struct UsageGapBridge: Identifiable {
+        let id: Int
+        let start: UsagePlotPoint
+        let end: UsagePlotPoint
+        let isSleep: Bool
     }
 
     private var levelSegments: [[UsagePlotPoint]] {
@@ -789,6 +800,24 @@ struct UsageDayTimeline: View {
         }
         if !current.isEmpty { groups.append(current) }
         return groups
+    }
+
+    private var gapBridges: [UsageGapBridge] {
+        let segments = levelSegments
+        guard segments.count >= 2 else { return [] }
+        var bridges: [UsageGapBridge] = []
+        bridges.reserveCapacity(segments.count - 1)
+        for index in 0..<(segments.count - 1) {
+            guard let start = segments[index].last,
+                  let end = segments[index + 1].first,
+                  end.date > start.date
+            else { continue }
+            let isSleep = day.sleepSummaries.contains { sleep in
+                sleep.visibleStart <= end.date && sleep.visibleEnd >= start.date
+            }
+            bridges.append(UsageGapBridge(id: index, start: start, end: end, isSleep: isSleep))
+        }
+        return bridges
     }
 
     var body: some View {
@@ -826,11 +855,33 @@ struct UsageDayTimeline: View {
                     )
                 }
 
+                ForEach(gapBridges) { bridge in
+                    let bridgeColor = bridge.isSleep
+                        ? Color.bbPurple.opacity(scheme == .dark ? 0.72 : 0.58)
+                        : Color.secondary.opacity(scheme == .dark ? 0.52 : 0.42)
+                    let bridgeSeries = -(bridge.id + 1)
+                    LineMark(
+                        x: .value("时间", bridge.start.date),
+                        y: .value("电量", bridge.start.level),
+                        series: .value("连续区间", bridgeSeries)
+                    )
+                    .foregroundStyle(bridgeColor)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3.5]))
+
+                    LineMark(
+                        x: .value("时间", bridge.end.date),
+                        y: .value("电量", bridge.end.level),
+                        series: .value("连续区间", bridgeSeries)
+                    )
+                    .foregroundStyle(bridgeColor)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3.5]))
+                }
+
                 ForEach(Array(levelSegments.enumerated()), id: \.offset) { _, segment in
                     if segment.count == 1, let only = segment.first {
                         PointMark(x: .value("时间", only.date), y: .value("电量", only.level))
                             .foregroundStyle(Color.bbMint)
-                            .symbolSize(24)
+                            .symbolSize(20)
                     } else {
                         ForEach(segment) { point in
                             AreaMark(
@@ -874,7 +925,6 @@ struct UsageDayTimeline: View {
                         .symbolSize(44)
                 }
             }
-            .chartXSelection(value: $selectedTime)
             .chartXScale(domain: day.date...day.end, range: .plotDimension(padding: 4))
             .chartYScale(domain: 0...100, range: .plotDimension(padding: 4))
             .chartXAxis(.hidden)
@@ -894,51 +944,76 @@ struct UsageDayTimeline: View {
             .chartPlotStyle { $0.clipped() }
             .chartOverlay { proxy in
                 GeometryReader { geometry in
-                    if let selectedSleep, let selectedTime, let anchor = proxy.plotFrame {
-                        let plot = geometry[anchor]
-                        let x = plot.minX + (proxy.position(forX: selectedTime) ?? 0)
-                        sleepHoverTooltip(selectedSleep)
-                            .position(
-                                x: min(max(x, plot.minX + 92), plot.maxX - 92),
-                                y: plot.minY + 34
-                            )
-                            .allowsHitTesting(false)
-                    } else if let nearest, let anchor = proxy.plotFrame {
-                        let plot = geometry[anchor]
-                        let x = plot.minX + (proxy.position(forX: nearest.date) ?? 0)
-                        let y = plot.minY + (proxy.position(forY: nearest.level) ?? 0)
-                        let activity = activity(at: nearest.date)
-                        VStack(alignment: .leading, spacing: 2.5) {
-                            HStack(spacing: 5) {
-                                Text(nearest.date, format: .dateTime.hour().minute())
-                                    .font(BBType.micro.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                if let activity {
-                                    HStack(spacing: 3) {
-                                        Circle()
-                                            .fill(color(activity))
-                                            .frame(width: 5, height: 5)
-                                        Text(activityLabel(activity))
-                                            .font(BBType.micro)
-                                            .foregroundStyle(.secondary)
+                    ZStack(alignment: .topLeading) {
+                        if let selectedSleep, let selectedTime, let anchor = proxy.plotFrame {
+                            let plot = geometry[anchor]
+                            let x = plot.minX + (proxy.position(forX: selectedTime) ?? 0)
+                            sleepHoverTooltip(selectedSleep)
+                                .position(
+                                    x: min(max(x, plot.minX + 92), plot.maxX - 92),
+                                    y: plot.minY + 34
+                                )
+                                .allowsHitTesting(false)
+                        } else if let nearest, let anchor = proxy.plotFrame {
+                            let plot = geometry[anchor]
+                            let x = plot.minX + (proxy.position(forX: nearest.date) ?? 0)
+                            let y = plot.minY + (proxy.position(forY: nearest.level) ?? 0)
+                            let activity = activity(at: nearest.date)
+                            VStack(alignment: .leading, spacing: 2.5) {
+                                HStack(spacing: 5) {
+                                    Text(nearest.date, format: .dateTime.hour().minute())
+                                        .font(BBType.micro.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if let activity {
+                                        HStack(spacing: 3) {
+                                            Circle()
+                                                .fill(color(activity))
+                                                .frame(width: 5, height: 5)
+                                            Text(activityLabel(activity))
+                                                .font(BBType.micro)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
+                                Text("\(BatteryLevelPresentation.percent(nearest.level))%")
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(Color.bbInk)
                             }
-                            Text("\(BatteryLevelPresentation.percent(nearest.level))%")
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(Color.bbInk)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .fixedSize()
+                            .productSurface(.card, tint: .bbMint, cornerRadius: 10)
+                            .position(
+                                x: min(max(x, plot.minX + 50), plot.maxX - 50),
+                                y: min(max(y - 34, plot.minY + 26), plot.maxY - 26)
+                            )
+                            .allowsHitTesting(false)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .fixedSize()
-                        .productSurface(.card, tint: .bbMint, cornerRadius: 10)
-                        .position(
-                            x: min(max(x, plot.minX + 50), plot.maxX - 50),
-                            y: min(max(y - 34, plot.minY + 26), plot.maxY - 26)
-                        )
-                        .allowsHitTesting(false)
+
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let location):
+                                    updateSelectedTime(at: location, proxy: proxy, geometry: geometry)
+                                case .ended:
+                                    selectedTime = nil
+                                }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        updateSelectedTime(at: value.location, proxy: proxy, geometry: geometry)
+                                    }
+                                    .onEnded { _ in
+                                        selectedTime = nil
+                                    }
+                            )
                     }
                 }
+            }
+            .onChange(of: day.date) { _, _ in
+                selectedTime = nil
             }
             .frame(height: 154)
 
@@ -1026,6 +1101,22 @@ struct UsageDayTimeline: View {
         case .sleep: .bbPurple.opacity(0.55)
         case .unknown: .secondary.opacity(0.10)
         }
+    }
+
+    private func updateSelectedTime(at location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) {
+        guard let anchor = proxy.plotFrame else {
+            selectedTime = nil
+            return
+        }
+        let plot = geometry[anchor]
+        guard location.x >= plot.minX - 6, location.x <= plot.maxX + 6,
+              location.y >= plot.minY - 6, location.y <= plot.maxY + 6
+        else {
+            selectedTime = nil
+            return
+        }
+        let plotX = min(max(location.x - plot.minX, 0), plot.width)
+        selectedTime = proxy.value(atX: plotX, as: Date.self)
     }
 
     private func activity(at date: Date) -> UsageActivity? {

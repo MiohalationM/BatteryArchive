@@ -290,14 +290,15 @@ struct TrendChartPlot: View, @MainActor Equatable {
         }
         .frame(height: 184)
         .chartSurface()
-        .onChange(of: timeRange) {
-            hoverDate = nil
-        }
-        .onChange(of: syncToken, initial: true) {
+        .onChange(of: syncToken, initial: true) { oldToken, newToken in
+            let rangeChanged = oldToken.range != newToken.range
+            if rangeChanged && hoverDate != nil {
+                hoverDate = nil
+            }
             animator.sync(
                 target: target,
                 range: timeRange,
-                isInspecting: isInspecting,
+                isInspecting: rangeChanged ? false : isInspecting,
                 isVisible: isSectionActive,
                 reduceMotion: reduceMotion
             )

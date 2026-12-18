@@ -427,7 +427,7 @@ struct CurrentPowerReadouts: View {
                 icon: "bolt.fill",
                 tint: .bbAmber,
                 value: watts(sampler.currentAdapterInputPower, sampler.currentAdapterInputAvailable),
-                unit: "W",
+                unit: wattsUnit(sampler.currentAdapterInputAvailable),
                 label: "电源输入"
             )
         }
@@ -435,7 +435,7 @@ struct CurrentPowerReadouts: View {
             icon: "waveform.path.ecg",
             tint: .bbBlue,
             value: watts(sampler.currentWattage, sampler.currentPowerAvailable),
-            unit: "W",
+            unit: wattsUnit(sampler.currentPowerAvailable),
             label: "整机功耗"
         )
         if sampler.currentSourceKnown && sampler.currentExternalConnected && !sampler.currentIsCharging {
@@ -457,7 +457,7 @@ struct CurrentPowerReadouts: View {
                 icon: sampler.currentIsCharging ? "battery.100percent.bolt" : "battery.75percent",
                 tint: sampler.currentIsCharging ? .bbAmber : .bbMint,
                 value: watts(sampler.currentBatteryPower, sampler.currentBatteryPowerAvailable),
-                unit: "W",
+                unit: wattsUnit(sampler.currentBatteryPowerAvailable),
                 label: sampler.currentIsCharging ? "电池充入" : "电池放出"
             )
         }
@@ -480,6 +480,10 @@ struct CurrentPowerReadouts: View {
 
     private func watts(_ value: Double, _ available: Bool) -> String {
         available && sampler.currentSourceKnown ? String(format: "%.1f", value) : "—"
+    }
+
+    private func wattsUnit(_ available: Bool) -> String {
+        available && sampler.currentSourceKnown ? "W" : ""
     }
 }
 
@@ -587,7 +591,7 @@ struct BatteryHealthPanel: View {
                             icon: "arrow.2.circlepath",
                             tint: .bbBlue,
                             value: info.map { "\($0.cycleCount)" } ?? "—",
-                            unit: "次",
+                            unit: info == nil ? "" : "次",
                             label: "循环次数"
                         )
                         .frame(width: 148)
@@ -595,7 +599,7 @@ struct BatteryHealthPanel: View {
                             icon: "thermometer.medium",
                             tint: .bbAmber,
                             value: temp.map { String(format: "%.1f", $0) } ?? "—",
-                            unit: "°C",
+                            unit: temp == nil ? "" : "°C",
                             label: "电池温度"
                         )
                         .frame(width: 148)
@@ -669,7 +673,11 @@ struct BatteryHealthPanel: View {
                             systemImage: "shield.lefthalf.filled",
                             tint: .bbTeal
                         )
-                        if let info, !info.adapterProtocol.isEmpty {
+                        if let info,
+                           sampler.currentSourceKnown && sampler.currentExternalConnected,
+                           !info.adapterProtocol.isEmpty,
+                           info.adapterProtocol != "未连接"
+                        {
                             MetricWellCell(
                                 title: "充电协议",
                                 value: info.adapterProtocol,

@@ -746,6 +746,8 @@ private struct PowerLoadHero: View {
             return "未充电"
         }
         guard sampler.currentBatteryPowerAvailable else { return "—" }
+        let roundedTenths = Int((sampler.currentBatteryPower * 10.0).rounded())
+        guard roundedTenths > 0 else { return "0.0 W" }
         return String(format: "%@%.1f W", sampler.currentIsCharging ? "+" : "-", sampler.currentBatteryPower)
     }
 
@@ -951,12 +953,20 @@ private struct ComponentBreakdownCard: View {
         let percentVisible = measured && sampler.currentPowerAvailable && !sampler.currentPowerIsEstimated
             && sampleFresh
         let roundedPercent = percentVisible && total > 0 ? Int(min(100, value / total * 100).rounded()) : 0
-        let fillFraction = Double(roundedPercent) / 100.0
-        let readoutText = !sampleFresh
-            ? "等待读数"
-            : (!measured
-                ? "—"
-                : (percentVisible ? String(format: "%.1f W · %d%%", value, roundedPercent) : String(format: "%.1f W", value)))
+        let fillFraction = percentVisible && total > 0 ? min(1.0, max(0.0, value / total)) : 0
+        let isTinyActive = value >= 0.005 && value < 0.05
+        let formattedWatts = isTinyActive ? "< 0.1 W" : String(format: "%.1f W", value)
+        let readoutText: String = {
+            if !sampleFresh { return "等待读数" }
+            if !measured { return "—" }
+            if percentVisible {
+                if isTinyActive && roundedPercent == 0 {
+                    return formattedWatts
+                }
+                return "\(formattedWatts) · \(roundedPercent)%"
+            }
+            return formattedWatts
+        }()
 
         return HStack(spacing: 10) {
             HStack(spacing: 6) {
@@ -1448,7 +1458,7 @@ struct AdvancedSamplingCard: View {
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
             }
 
-            Text("开启后，查看「功耗」页时每 10 秒采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。")
+            Text("开启后，查看「功耗」页时自动采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。")
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
