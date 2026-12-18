@@ -20,11 +20,11 @@ enum HelperClientError: Error, Equatable, Sendable, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .timeout: "后台服务响应超时"
-        case .disconnected: "后台服务连接已断开"
-        case .cancelled: "请求已取消"
-        case .needsUpdate: "后台服务或客户端授权需要更新"
-        case .invalidSample: "后台服务返回了无效响应"
+        case .timeout: L("后台服务响应超时")
+        case .disconnected: L("后台服务连接已断开")
+        case .cancelled: L("请求已取消")
+        case .needsUpdate: L("后台服务或客户端授权需要更新")
+        case .invalidSample: L("后台服务返回了无效响应")
         }
     }
 }

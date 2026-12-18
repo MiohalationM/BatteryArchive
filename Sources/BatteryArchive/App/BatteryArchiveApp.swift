@@ -35,6 +35,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var usageObserver: NSObjectProtocol?
     private var timeZoneObserver: NSObjectProtocol?
     private var clockDidChangeObserver: NSObjectProtocol?
+    private var languageObserver: NSObjectProtocol?
     private var mainWindowObservers: [NSObjectProtocol] = []
     private var mainWindow: NSWindow?
     private var reclaimMemoryTask: Task<Void, Never>?
@@ -226,6 +227,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.refreshTitle()
             }
         }
+        languageObserver = NotificationCenter.default.addObserver(
+            forName: .appLanguageDidChange,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleLanguageDidChange()
+            }
+        }
 
         // 检查上次异常退出或重启残留的合盖恢复状态（仅在有标记且磁盘已装 Helper 时查询）
         Task { @MainActor [weak self] in
@@ -272,50 +281,60 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func handleLanguageDidChange() {
+        setupMainMenu()
+        mainWindow?.title = AppBrand.displayName
+        statusItem?.button?.setAccessibilityLabel(AppBrand.displayName)
+        refreshTitle(force: true)
+        if !statusPanel.isShown {
+            statusPanel.releaseContentViewController()
+        }
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: AppBrand.displayName)
         let aboutItem = appMenu.addItem(
-            withTitle: "关于 \(AppBrand.displayName)",
+            withTitle: Lf("关于 %@", AppBrand.displayName),
             action: #selector(showAbout(_:)),
             keyEquivalent: ""
         )
         aboutItem.target = self
         let updateItem = appMenu.addItem(
-            withTitle: "检查更新…",
+            withTitle: L("检查更新…"),
             action: #selector(checkForUpdatesFromMenu(_:)),
             keyEquivalent: ""
         )
         updateItem.target = self
         appMenu.addItem(.separator())
         let settingsItem = appMenu.addItem(
-            withTitle: "设置…",
+            withTitle: L("设置…"),
             action: #selector(openSettingsFromMenu(_:)),
             keyEquivalent: ","
         )
         settingsItem.target = self
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "隐藏 \(AppBrand.displayName)",
+            withTitle: Lf("隐藏 %@", AppBrand.displayName),
             action: #selector(NSApplication.hide(_:)),
             keyEquivalent: "h"
         )
         let hideOthersItem = appMenu.addItem(
-            withTitle: "隐藏其他",
+            withTitle: L("隐藏其他"),
             action: #selector(NSApplication.hideOtherApplications(_:)),
             keyEquivalent: "h"
         )
         hideOthersItem.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(
-            withTitle: "全部显示",
+            withTitle: L("全部显示"),
             action: #selector(NSApplication.unhideAllApplications(_:)),
             keyEquivalent: ""
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "退出 \(AppBrand.displayName)",
+            withTitle: Lf("退出 %@", AppBrand.displayName),
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
@@ -323,22 +342,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainMenu.addItem(appMenuItem)
 
         let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        let editMenu = NSMenu(title: L("编辑"))
+        editMenu.addItem(withTitle: L("撤销"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: L("重做"), action: Selector(("redo:")), keyEquivalent: "z")
         redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: L("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L("拷贝"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
         let windowMenuItem = NSMenuItem()
-        let windowMenu = NSMenu(title: "窗口")
-        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let windowMenu = NSMenu(title: L("窗口"))
+        windowMenu.addItem(withTitle: L("关闭窗口"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: L("最小化"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
@@ -427,7 +446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.loginItem.refreshAsync()
         let menu = NSMenu()
 
-        let openItem = menu.addItem(withTitle: "打开主窗口", action: #selector(openMainWindowFromMenu(_:)), keyEquivalent: "")
+        let openItem = menu.addItem(withTitle: L("打开主窗口"), action: #selector(openMainWindowFromMenu(_:)), keyEquivalent: "")
         openItem.target = self
 
         menu.addItem(.separator())
@@ -442,7 +461,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusRow.isEnabled = false
             if session.isTimed {
                 let extend15 = menu.addItem(
-                    withTitle: "延长 15 分钟",
+                    withTitle: L("延长 15 分钟"),
                     action: #selector(extendSleepControl15MinutesFromMenu(_:)),
                     keyEquivalent: ""
                 )
@@ -450,7 +469,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 extend15.isEnabled = sleepControl.canExtendRunningSession
 
                 let extend30 = menu.addItem(
-                    withTitle: "延长 30 分钟",
+                    withTitle: L("延长 30 分钟"),
                     action: #selector(extendSleepControl30MinutesFromMenu(_:)),
                     keyEquivalent: ""
                 )
@@ -458,7 +477,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 extend30.isEnabled = sleepControl.canExtendRunningSession
             }
             let stopItem = menu.addItem(
-                withTitle: "停止保持唤醒",
+                withTitle: L("停止保持唤醒"),
                 action: #selector(stopSleepControlFromMenu(_:)),
                 keyEquivalent: ""
             )
@@ -467,14 +486,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let quickMode = sleepControl.preferences.defaultQuickMode
             let quickDuration = sleepControl.preferences.defaultDuration
             let quickItem = menu.addItem(
-                withTitle: "开启\(quickMode.shortLabel) · \(quickDuration.shortLabel)",
+                withTitle: Lf("开启%@ · %@", quickMode.shortLabel, quickDuration.shortLabel),
                 action: #selector(quickStartSleepControlFromMenu(_:)),
                 keyEquivalent: ""
             )
             quickItem.target = self
 
-            let timedItem = menu.addItem(withTitle: "定时开启", action: nil, keyEquivalent: "")
-            let timedSubmenu = NSMenu(title: "定时开启")
+            let timedItem = menu.addItem(withTitle: L("定时开启"), action: nil, keyEquivalent: "")
+            let timedSubmenu = NSMenu(title: L("定时开启"))
             for duration in [WakeDuration.fifteenMinutes, .halfHour, .oneHour, .twoHours, .fourHours, .eightHours] {
                 let option = timedSubmenu.addItem(
                     withTitle: duration.label,
@@ -489,8 +508,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
-        let styleMenuItem = menu.addItem(withTitle: "状态栏显示", action: nil, keyEquivalent: "")
-        let styleSubmenu = NSMenu(title: "状态栏显示")
+        let styleMenuItem = menu.addItem(withTitle: L("状态栏显示"), action: nil, keyEquivalent: "")
+        let styleSubmenu = NSMenu(title: L("状态栏显示"))
         for style in MenuBarDisplayStyle.allCases {
             let item = styleSubmenu.addItem(
                 withTitle: style.title,
@@ -503,7 +522,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         styleMenuItem.submenu = styleSubmenu
 
-        let loginItem = menu.addItem(withTitle: "开机自启动", action: #selector(toggleLoginItem(_:)), keyEquivalent: "")
+        let loginItem = menu.addItem(withTitle: L("开机自启动"), action: #selector(toggleLoginItem(_:)), keyEquivalent: "")
         loginItem.target = self
         // 与设置页 Toggle 共用同一 LoginItemState；requiresApproval 不得假装已开启
         if self.loginItem.isOn {
@@ -511,19 +530,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             loginItem.state = .off
             if self.loginItem.needsApproval {
-                loginItem.title = "开机自启动（需要在系统设置中允许）"
+                loginItem.title = L("开机自启动（需要在系统设置中允许）")
             }
         }
 
         menu.addItem(.separator())
 
-        let settingsItem = menu.addItem(withTitle: "系统电池设置…", action: #selector(openBatterySettingsFromMenu(_:)), keyEquivalent: "")
+        let settingsItem = menu.addItem(withTitle: L("系统电池设置…"), action: #selector(openBatterySettingsFromMenu(_:)), keyEquivalent: "")
         settingsItem.target = self
 
         let updateTitle: String = if let release = updateChecker.availableRelease, updateChecker.hasUnacknowledgedUpdate {
-            "发现新版本 \(release.tagName)…"
+            Lf("发现新版本 %@…", release.tagName)
         } else {
-            "检查更新…"
+            L("检查更新…")
         }
         let checkUpdateItem = menu.addItem(
             withTitle: updateTitle,
@@ -532,13 +551,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         checkUpdateItem.target = self
 
-        let aboutItem = menu.addItem(withTitle: "关于 \(AppBrand.displayName)", action: #selector(showAbout(_:)), keyEquivalent: "")
+        let aboutItem = menu.addItem(withTitle: Lf("关于 %@", AppBrand.displayName), action: #selector(showAbout(_:)), keyEquivalent: "")
         aboutItem.target = self
 
         menu.addItem(.separator())
 
         // target 为 nil 走响应链，最终由 NSApplication 处理 terminate
-        menu.addItem(withTitle: "退出 \(AppBrand.displayName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: Lf("退出 %@", AppBrand.displayName), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return menu
     }
 
@@ -763,8 +782,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         loginItem.refresh()
         if let message = loginItem.setEnabled(!loginItem.isOn) {
             let alert = NSAlert()
-            alert.messageText = "开机自启动设置失败"
-            alert.informativeText = "\(message)\n若系统要求批准，请在「系统设置 → 通用 → 登录项」中允许\(AppBrand.displayName)。"
+            alert.messageText = L("开机自启动设置失败")
+            alert.informativeText = "\(message)\n" + Lf("若系统要求批准，请在「系统设置 → 通用 → 登录项」中允许%@。", AppBrand.displayName)
             alert.alertStyle = .warning
             alert.runModal()
         }
@@ -914,8 +933,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static func menuBarIndicatorDescription(for indicator: SleepControlController.MenuBarIndicator) -> String? {
         switch indicator {
         case .none: return nil
-        case .keepAwake: return "保持唤醒进行中"
-        case .closedLid: return "合盖不休眠运行中"
+        case .keepAwake: return L("保持唤醒进行中")
+        case .closedLid: return L("合盖不休眠运行中")
         }
     }
 
@@ -932,18 +951,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ) -> String {
         var parts: [String] = [AppBrand.displayName]
         if levelKnown {
-            parts.append("电量 \(min(100, max(0, levelPercent)))%")
+            parts.append(Lf("电量 %d%%", min(100, max(0, levelPercent))))
         }
         if powerAvailable, wattage.isFinite, wattage >= 0 {
             let tenths = Int((wattage * 10.0).rounded())
             let formatted = String(format: "%.1fW", Double(tenths) / 10.0)
             if tenths == 0 {
-                parts.append("功耗 0.0W")
+                parts.append(Lf("功耗 %@", "0.0W"))
             } else {
                 switch powerSign {
-                case .charging: parts.append("充电 +\(formatted)")
-                case .discharging: parts.append("耗电 -\(formatted)")
-                case .unsigned: parts.append("整机 \(formatted)")
+                case .charging: parts.append(Lf("充电 +%@", formatted))
+                case .discharging: parts.append(Lf("耗电 -%@", formatted))
+                case .unsigned: parts.append(Lf("整机 %@", formatted))
                 }
             }
         }
@@ -984,6 +1003,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let o = usageObserver { NotificationCenter.default.removeObserver(o) }
         if let o = timeZoneObserver { NotificationCenter.default.removeObserver(o) }
         if let o = clockDidChangeObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = languageObserver { NotificationCenter.default.removeObserver(o) }
         clearMainWindowObservers()
         statusPanel.invalidate()
         mainWindow?.delegate = nil

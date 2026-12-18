@@ -102,20 +102,20 @@ enum TelemetrySource: String, Equatable {
 
     var displayName: String {
         switch self {
-        case .ioPowerSources: "系统电源"
-        case .smcSystemTotalPower: "SMC 实时功耗"
-        case .smcAdapterInputPower: "SMC 实时输入"
-        case .telemetryAccumulatorDelta: "硬件 1Hz 均值"
-        case .telemetrySystemLoad, .telemetrySystemInput: "系统功率"
-        case .batteryDataSystemPower: "电池数据"
-        case .batteryPowerTelemetry: "电池包功率"
-        case .voltageCurrentDerived: "电压电流估算"
-        case .smartBatteryTemperature: "电池传感器"
-        case .smartBatteryPackTemperature: "电池包传感器"
-        case .processInfo: "系统状态"
-        case .powermetrics: "芯片分项估算"
-        case .mixed: "综合来源"
-        case .unavailable: "不可用"
+        case .ioPowerSources: L("系统电源")
+        case .smcSystemTotalPower: L("SMC 实时功耗")
+        case .smcAdapterInputPower: L("SMC 实时输入")
+        case .telemetryAccumulatorDelta: L("硬件 1Hz 均值")
+        case .telemetrySystemLoad, .telemetrySystemInput: L("系统功率")
+        case .batteryDataSystemPower: L("电池数据")
+        case .batteryPowerTelemetry: L("电池包功率")
+        case .voltageCurrentDerived: L("电压电流估算")
+        case .smartBatteryTemperature: L("电池传感器")
+        case .smartBatteryPackTemperature: L("电池包传感器")
+        case .processInfo: L("系统状态")
+        case .powermetrics: L("芯片分项估算")
+        case .mixed: L("综合来源")
+        case .unavailable: L("不可用")
         }
     }
 }

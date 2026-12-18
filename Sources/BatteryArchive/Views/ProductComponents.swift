@@ -339,16 +339,16 @@ struct HistoryDateNavigator: View {
     private var periodPicker: some View {
         if allowsPeriods {
             ProductSegmentedControl(
-                title: "统计范围",
+                title: L("统计范围"),
                 selection: $period,
-                options: HistoryPeriod.allCases.map { .init($0, $0.rawValue) },
+                options: HistoryPeriod.allCases.map { .init($0, L($0.rawValue)) },
                 tint: tint
             )
             .frame(width: 176)
         } else {
             HStack(spacing: 7) {
                 BrandSymbol(systemImage: "calendar", tint: tint, size: 24)
-                Text("每日使用")
+                Text(L("每日使用"))
                     .font(BBType.bodyMedium)
                     .foregroundStyle(Color.bbInk)
             }
@@ -360,7 +360,7 @@ struct HistoryDateNavigator: View {
             if period != .all {
                 navIconButton(
                     systemImage: "chevron.left",
-                    label: period == .month ? "上个月" : "前一天",
+                    label: period == .month ? L("上个月") : L("前一天"),
                     disabled: interval.start <= calendar.startOfDay(for: first)
                 ) { move(-1) }
             }
@@ -403,14 +403,14 @@ struct HistoryDateNavigator: View {
             }
             .buttonStyle(ProductPressStyle())
             .onHover { datePillHovered = $0 && period != .all }
-            .accessibilityLabel("选择日期")
+            .accessibilityLabel(L("选择日期"))
             .disabled(period == .all)
             .popover(isPresented: $calendarVisible, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(period == .month ? "选择月份中的任意一天" : "选择日期")
+                    Text(period == .month ? L("选择月份中的任意一天") : L("选择日期"))
                         .font(BBType.sectionTitle)
                     DatePicker(
-                        "记录日期",
+                        L("记录日期"),
                         selection: $date,
                         in: calendar.startOfDay(for: min(first, now))...now,
                         displayedComponents: .date
@@ -425,7 +425,7 @@ struct HistoryDateNavigator: View {
 
             if period == .all {
                 StatusPillBadge(
-                    text: "起自 \(ProductDateFormatting.string(from: first, format: "yyyy年M月d日", timeZone: calendar.timeZone, localeIdentifier: "zh_CN"))",
+                    text: Lf("起自 %@", ProductDateFormatting.localizedYearMonthDay(from: first, timeZone: calendar.timeZone)),
                     tint: tint
                 )
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
@@ -434,7 +434,7 @@ struct HistoryDateNavigator: View {
             if period != .all {
                 navIconButton(
                     systemImage: "chevron.right",
-                    label: period == .month ? "下个月" : "后一天",
+                    label: period == .month ? L("下个月") : L("后一天"),
                     disabled: isCurrent
                 ) { move(1) }
 
@@ -443,7 +443,7 @@ struct HistoryDateNavigator: View {
                         date = now
                     }
                 } label: {
-                    Text(period == .month ? "本月" : "今天")
+                    Text(period == .month ? L("本月") : L("今天"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(isCurrent ? Color.secondary.opacity(0.6) : Color.bbBlue)
                         .padding(.horizontal, 10)
@@ -614,7 +614,7 @@ struct CapacityComparisonBar: View {
         let effectiveRatio = (revealed || reduceMotion) ? ratio : 0
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Text("当前满充容量占比")
+                Text(L("当前满充容量占比"))
                     .font(BBType.captionMedium)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -642,9 +642,9 @@ struct CapacityComparisonBar: View {
             }
             .frame(height: 8)
             HStack {
-                Text("当前满充 \(maxCapacity > 0 ? "\(maxCapacity) mAh" : "—")")
+                Text(Lf("当前满充 %@", maxCapacity > 0 ? "\(maxCapacity) mAh" : "—"))
                 Spacer()
-                Text("出厂设计 \(designCapacity > 0 ? "\(designCapacity) mAh" : "—")")
+                Text(Lf("出厂设计 %@", designCapacity > 0 ? "\(designCapacity) mAh" : "—"))
             }
             .font(BBType.caption.monospacedDigit())
             .foregroundStyle(.secondary)
@@ -681,5 +681,194 @@ struct MetricWellCell: View {
         }
         .productWell(tint: tint, padding: 11)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// 接电握手摘要条（用于「概览」与「功耗」英雄卡底部）：
+/// 收起时单行直观呈现 `端口 · 协议 · 握手功率 (电压/电流)` 与档位数，点击即原地展开全部 PDO 档位；
+/// 若充电器仅 1 档或无档位列表，则静默呈现为简洁单行摘要（无空折叠箭头）。
+struct AdapterHandshakeStrip: View {
+    let details: AdapterHandshakeDetails
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider().opacity(0.35)
+                .padding(.bottom, 8)
+
+            if details.supportedOptions.count >= 2 {
+                ProductDisclosure {
+                    summaryLabel(showOptionCount: true)
+                } content: {
+                    AdapterPowerOptionGrid(options: details.supportedOptions)
+                        .padding(.top, 8)
+                        .padding(.horizontal, 4)
+                }
+            } else {
+                summaryLabel(showOptionCount: false)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func summaryLabel(showOptionCount: Bool) -> some View {
+        let port = details.portLabel
+        let proto: String? = (!details.protocolName.isEmpty
+            && details.protocolName != "未知" && details.protocolName != L("未知")
+            && details.protocolName != "未连接" && details.protocolName != L("未连接"))
+            ? L(details.protocolName) : nil
+        let watts = details.negotiatedWattsLabel
+
+        return HStack(spacing: 6) {
+            Image(systemName: details.portKind == .magSafe3 ? "bolt.horizontal.circle.fill" : "cable.connector")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.bbBlue)
+
+            if let port {
+                Text(port)
+                    .font(BBType.captionMedium)
+                    .foregroundStyle(Color.bbInk)
+                    .lineLimit(1)
+            }
+            if let proto {
+                if port != nil {
+                    Text("·")
+                        .font(BBType.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                Text(proto)
+                    .font(BBType.captionMedium)
+                    .foregroundStyle(Color.bbInk)
+                    .lineLimit(1)
+            }
+            if let watts {
+                if port != nil || proto != nil {
+                    Text("·")
+                        .font(BBType.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                Text(Lf("握手 %@", watts))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Color.bbAmber)
+                    .lineLimit(1)
+                if let mv = details.negotiatedVoltageMillivolts, mv > 0,
+                   let ma = details.negotiatedCurrentMilliamps, ma > 0
+                {
+                    let opt = AdapterPowerOption(
+                        voltageMillivolts: mv,
+                        maxCurrentMilliamps: ma,
+                        maxPowerMilliwatts: 0,
+                        isPPS: details.isPPS,
+                        isActive: true
+                    )
+                    Text("(\(opt.slashVoltageCurrentLabel))")
+                        .font(BBType.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if details.hasEMarkerCable {
+                StatusPillBadge(text: "E-Marker", tint: .bbTeal)
+            }
+            if showOptionCount {
+                Text(Lf("共 %d 档", details.supportedOptions.count))
+                    .font(BBType.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+/// 适配器广播供电档位（PDO / HVC）可折叠面板：用于「健康」与「电源诊断」详情卡片内。
+struct AdapterPowerOptionsDisclosure: View {
+    let details: AdapterHandshakeDetails
+
+    var body: some View {
+        if details.supportedOptions.count >= 2 {
+            ProductDisclosure {
+                HStack(spacing: 6) {
+                    Text(L("适配器支持档位"))
+                        .font(BBType.captionMedium)
+                        .foregroundStyle(Color.bbInk)
+                    Text(Lf("共 %d 档", details.supportedOptions.count))
+                        .font(BBType.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if details.hasEMarkerCable {
+                        StatusPillBadge(text: L("E-Marker 线缆"), tint: .bbTeal)
+                    }
+                }
+            } content: {
+                AdapterPowerOptionGrid(options: details.supportedOptions)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 4)
+            }
+        }
+    }
+}
+
+/// PDO 档位自适应网格：瓦数加粗前置一眼看清，右侧补充 `电压/电流` 并以薄荷绿高亮当前握手档位。
+struct AdapterPowerOptionGrid: View {
+    let options: [AdapterPowerOption]
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 132), spacing: 8)],
+            spacing: 8
+        ) {
+            ForEach(options) { option in
+                optionChip(option)
+            }
+        }
+    }
+
+    private func optionChip(_ option: AdapterPowerOption) -> some View {
+        let activeTint: Color = .bbMint
+        return HStack(spacing: 5) {
+            if option.isActive {
+                Circle()
+                    .fill(activeTint)
+                    .frame(width: 5.5, height: 5.5)
+            }
+            Text(option.isPPS ? "\(option.compactWattsLabel) PPS" : option.compactWattsLabel)
+                .font(.system(size: 12, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(option.isActive ? activeTint : Color.bbInk)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(option.slashVoltageCurrentLabel)
+                .font(.system(size: 11, weight: option.isActive ? .semibold : .regular, design: .rounded).monospacedDigit())
+                .foregroundStyle(option.isActive ? Color.bbInk : .secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    option.isActive
+                        ? activeTint.opacity(scheme == .dark ? 0.16 : 0.10)
+                        : Color.primary.opacity(scheme == .dark ? 0.045 : 0.03)
+                )
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    option.isActive
+                        ? activeTint.opacity(scheme == .dark ? 0.42 : 0.30)
+                        : Color.primary.opacity(scheme == .dark ? 0.08 : 0.06),
+                    lineWidth: option.isActive ? 0.9 : 0.5
+                )
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            option.isActive
+                ? Lf("%@，%@，当前握手档位", option.compactWattsLabel, option.compactVoltageCurrentLabel)
+                : Lf("%@，%@", option.compactWattsLabel, option.compactVoltageCurrentLabel)
+        )
     }
 }

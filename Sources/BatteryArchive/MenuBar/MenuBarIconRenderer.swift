@@ -16,17 +16,17 @@ enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .percentageOnly: "仅百分比"
-        case .powerOnly: "仅功耗"
-        case .percentageAndPower: "百分比与功耗"
+        case .percentageOnly: L("仅百分比")
+        case .powerOnly: L("仅功耗")
+        case .percentageAndPower: L("百分比与功耗")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .percentageOnly: "放在系统电池图标旁，对齐官方字型与基线"
-        case .powerOnly: "不显示百分比；充电显示 +W，离电耗电显示 -W，满电直供显示整机功耗"
-        case .percentageAndPower: "在电量百分比旁附带实时功耗（充电 +W / 耗电 -W / 满电直供 W）"
+        case .percentageOnly: L("放在系统电池图标旁，对齐官方字型与基线")
+        case .powerOnly: L("不显示百分比；充电显示 +W，离电耗电显示 -W，满电直供显示整机功耗")
+        case .percentageAndPower: L("在电量百分比旁附带实时功耗（充电 +W / 耗电 -W / 满电直供 W）")
         }
     }
 }
@@ -126,9 +126,9 @@ struct MenuBarRenderState: Equatable, Sendable {
     private func accessibilityPowerPhrase(tenths: Int) -> String {
         let watts = String(format: "%.1fW", Double(tenths) / 10.0)
         switch powerSign {
-        case .charging: return "充电 \(watts)"
-        case .discharging: return "耗电 \(watts)"
-        case .unsigned: return "功耗 \(watts)"
+        case .charging: return Lf("充电 %@", watts)
+        case .discharging: return Lf("耗电 %@", watts)
+        case .unsigned: return Lf("功耗 %@", watts)
         }
     }
 

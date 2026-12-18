@@ -58,9 +58,9 @@ final class SleepControlController {
         }
         var screenBehaviorLabel: String {
             if isClosedLidActive {
-                return isDisplayKeptOn ? "合盖亮屏" : "合盖息屏"
+                return isDisplayKeptOn ? L("合盖亮屏") : L("合盖息屏")
             }
-            return isDisplayKeptOn ? "保持常亮" : "允许息屏"
+            return isDisplayKeptOn ? L("保持常亮") : L("允许息屏")
         }
         var isTimed: Bool { deadlineUptime != nil || targetDate != nil }
         var isCustomOrClockTarget: Bool { schedule.isCustomOrClockTarget }
@@ -94,7 +94,7 @@ final class SleepControlController {
             guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
                   let endDate = endDate(at: nowUptime, nowDate: nowDate)
             else {
-                return "持续开启"
+                return L("持续开启")
             }
             let durationText = SleepControlPolicy.formattedCompactRemaining(remainingSeconds: remaining)
             let clockText = SleepControlPolicy.formattedClockTime(
@@ -106,7 +106,7 @@ final class SleepControlController {
             if remaining < 60 {
                 return "\(durationText) · \(clockText)"
             }
-            return "剩 \(durationText) · \(clockText)"
+            return Lf("剩 %@ · %@", durationText, clockText)
         }
 
         /// 设置页 / 状态栏 Tooltip / 详细提示专用完整 ETA：
@@ -119,7 +119,7 @@ final class SleepControlController {
             guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
                   let endDate = endDate(at: nowUptime, nowDate: nowDate)
             else {
-                return "持续开启"
+                return L("持续开启")
             }
             let durationText = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining)
             let clockText = SleepControlPolicy.formattedClockTime(
@@ -129,12 +129,12 @@ final class SleepControlController {
                 compact: false
             )
             let etaClause = calendar.isDate(endDate, inSameDayAs: nowDate)
-                ? "预计 \(clockText) 结束"
-                : "预计\(clockText) 结束"
+                ? Lf("预计 %@ 结束", clockText)
+                : Lf("预计%@ 结束", clockText)
             if remaining < 60 {
                 return "\(durationText) · \(etaClause)"
             }
-            return "剩 \(durationText) · \(etaClause)"
+            return Lf("剩 %@ · %@", durationText, etaClause)
         }
 
         /// 右键菜单等简洁状态摘要：`"防闲置 · 持续"` / `"防闲置 · 剩 30 分钟 · 15:00"`。
@@ -146,7 +146,7 @@ final class SleepControlController {
             guard let remaining = remainingSeconds(at: nowUptime, nowDate: nowDate),
                   let endDate = endDate(at: nowUptime, nowDate: nowDate)
             else {
-                return "\(compactModeLabel) · 持续"
+                return Lf("%@ · 持续", compactModeLabel)
             }
             let durationText = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: remaining)
             let clockText = SleepControlPolicy.formattedClockTime(
@@ -158,7 +158,7 @@ final class SleepControlController {
             if remaining < 60 {
                 return "\(compactModeLabel) · \(durationText) · \(clockText)"
             }
-            return "\(compactModeLabel) · 剩 \(durationText) · \(clockText)"
+            return Lf("%@ · 剩 %@ · %@", compactModeLabel, durationText, clockText)
         }
 
         /// Popover 3×2 网格第 6 格活动文案（仅当使用自定义时长、15分/8小时、延长后或墙钟到点目标时非空）：
@@ -183,7 +183,7 @@ final class SleepControlController {
                     calendar: calendar,
                     compact: true
                 )
-                return "至 \(clock)"
+                return Lf("至 %@", clock)
             }
         }
     }
@@ -378,10 +378,10 @@ final class SleepControlController {
                 scheduleRestorationVerification(attempt: generation)
             } else {
                 preferences.hadActiveClosedLidSession = false
-                recoveryNotice = "上次应用异常退出或重启，系统合盖休眠已自动恢复。"
+                recoveryNotice = L("上次应用异常退出或重启，系统合盖休眠已自动恢复。")
                 noticeSender(
-                    "系统休眠已自动恢复",
-                    "检测到上次合盖继续运行未正常结束，系统合盖休眠现已恢复正常。",
+                    L("系统休眠已自动恢复"),
+                    L("检测到上次合盖继续运行未正常结束，系统合盖休眠现已恢复正常。"),
                     "sleep-control-crash-recovered"
                 )
             }
@@ -849,7 +849,7 @@ final class SleepControlController {
             } catch {
                 connection.invalidate()
                 guard generation == attempt else { return }
-                inlineNotice = (error as? HelperClientError)?.errorDescription ?? "无法开启合盖继续运行"
+                inlineNotice = (error as? HelperClientError)?.errorDescription ?? L("无法开启合盖继续运行")
                 return
             }
         } else if wasClosedLid && wantsClosedLid, let leaseConnection {
@@ -1469,22 +1469,22 @@ final class SleepControlController {
         // 2. 更新合盖屏幕行为状态文案与单次息屏边沿触发（统一覆盖内置屏与外接屏）
         if session.closedLidSleepExternalDisplay {
             if snapshot.lidClosed == false {
-                setDisplayStatus("合盖后立即息屏，后台继续运行")
+                setDisplayStatus(L("合盖后立即息屏，后台继续运行"))
             } else if snapshot.lidClosed == nil {
-                setDisplayStatus("暂时无法读取机盖状态")
+                setDisplayStatus(L("暂时无法读取机盖状态"))
             } else if !snapshot.hasAwakeOnlineDisplay {
-                setDisplayStatus("合盖运行中 · 屏幕已息屏")
+                setDisplayStatus(L("合盖运行中 · 屏幕已息屏"))
             } else {
-                setDisplayStatus("合盖运行中 · 屏幕已唤醒")
+                setDisplayStatus(L("合盖运行中 · 屏幕已唤醒"))
             }
             if edgeTracker.shouldTriggerDisplaySleep(for: snapshot) {
                 triggerDisplaySleep(attempt: generation)
             }
         } else {
             if snapshot.lidClosed == true {
-                setDisplayStatus(snapshot.displaysAsleep ? "合盖运行中 · 屏幕当前息屏" : "合盖运行中 · 屏幕保持常亮")
+                setDisplayStatus(snapshot.displaysAsleep ? L("合盖运行中 · 屏幕当前息屏") : L("合盖运行中 · 屏幕保持常亮"))
             } else {
-                setDisplayStatus("合盖后保持亮屏，不进入休眠")
+                setDisplayStatus(L("合盖后保持亮屏，不进入休眠"))
             }
         }
     }
@@ -1664,7 +1664,7 @@ final class SleepControlController {
             recoveryVerifyTask?.cancel()
             recoveryVerifyTask = nil
             state = .off
-            recoveryNotice = "系统合盖休眠已恢复正常。"
+            recoveryNotice = L("系统合盖休眠已恢复正常。")
         }
     }
 
@@ -1727,7 +1727,7 @@ final class SleepControlController {
         if stopReply?.status == .restoreFailed {
             applyEndedState(.restoreUnconfirmed, notify: true)
         } else {
-            applyEndedState(.helperUnavailable(error.errorDescription ?? "无法连接后台辅助服务"), notify: false)
+            applyEndedState(.helperUnavailable(error.errorDescription ?? L("无法连接后台辅助服务")), notify: false)
         }
     }
 
@@ -1815,8 +1815,8 @@ final class SleepControlController {
         if reason == .expired {
             if shouldNotifyOnExpiry() {
                 noticeSender(
-                    "休眠控制定时已到期",
-                    "已按计划自动恢复系统默认休眠。",
+                    L("休眠控制定时已到期"),
+                    L("已按计划自动恢复系统默认休眠。"),
                     "sleep-control-timer-expired"
                 )
             }
@@ -1920,7 +1920,7 @@ final class SleepControlController {
     private func triggerDisplaySleep(attempt: UInt64) {
         guard !isDisplaySleepInFlight else { return }
         isDisplaySleepInFlight = true
-        setDisplayStatus("正在息屏…")
+        setDisplayStatus(L("正在息屏…"))
         let trigger = displaySleepTrigger
         displaySleepTask = Task { @MainActor [weak self] in
             let ok = await trigger.requestDisplaySleep()
@@ -1929,7 +1929,7 @@ final class SleepControlController {
             self.displaySleepTask = nil
             guard self.generation == attempt else { return }
             if !ok {
-                self.setDisplayStatus("macOS 未接受息屏请求")
+                self.setDisplayStatus(L("macOS 未接受息屏请求"))
             }
         }
     }

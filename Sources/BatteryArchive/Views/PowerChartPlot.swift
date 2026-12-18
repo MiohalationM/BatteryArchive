@@ -553,14 +553,14 @@ struct TrendChartPlot: View, @MainActor Equatable {
                 Circle()
                     .fill(Color.bbPurple)
                     .frame(width: 5, height: 5)
-                Text("系统休眠")
+                Text(L("系统休眠"))
                     .font(BBType.micro)
                     .foregroundStyle(.secondary)
             }
             Text("\(span.start, format: .dateTime.hour().minute())–\(span.end, format: .dateTime.hour().minute())")
                 .font(.system(size: 11.5, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Color.bbInk)
-            Text("休眠 \(UsageTimeFormat.duration(span.duration))")
+            Text(Lf("休眠 %@", UsageTimeFormat.duration(span.duration)))
                 .font(BBType.micro.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
@@ -583,12 +583,12 @@ struct TrendChartPlot: View, @MainActor Equatable {
             .font(.system(size: 12, weight: .bold, design: .rounded).monospacedDigit())
             .foregroundStyle(Color.bbInk)
             if isTemperature, let maximum = point.maximum {
-                Text(String(format: "峰值 %.1f°C", maximum))
+                Text(Lf("峰值 %.1f°C", maximum))
                     .font(BBType.micro.monospacedDigit())
                     .foregroundStyle(Color.bbAmber)
             }
             if let coverage = point.coverage {
-                Text(String(format: "覆盖 %.0f%%", coverage * 100))
+                Text(Lf("覆盖 %.0f%%", coverage * 100))
                     .font(BBType.micro)
                     .foregroundStyle(.secondary)
             }

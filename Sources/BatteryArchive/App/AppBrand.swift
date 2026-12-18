@@ -7,8 +7,8 @@ import Foundation
 /// 调试与测试环境回退至下方编译期常量。全部监测数据仅保存在本机。
 enum AppBrand {
     static let displayName = "BatteryArchive"
-    static let tagline = "电池健康与功耗记录"
-    static let summary = "原生 macOS 菜单栏电池健康、离电使用与功耗记录工具"
+    static var tagline: String { L("电池健康与功耗记录") }
+    static var summary: String { L("原生 macOS 菜单栏电池健康、离电使用与功耗记录工具") }
     static let bundleIdentifier = "io.github.miohalationm.batteryarchive"
     static let helperIdentifier = "io.github.miohalationm.batteryarchive.helper"
     static let legacyBundleIdentifier = "com.batteryarchive.app"

@@ -250,7 +250,8 @@ private final class StubPolicyRunner: ChargePolicyCommandRunning, @unchecked Sen
         let coverage = RuntimeEstimator.coveredFraction(points: twoEndpoints, span: 1200)
         #expect(abs(coverage - 65.0 / 1200.0) < 1e-6)
 
-        let duplicateWindows = (0..<6).flatMap { minute -> [MinuteAggregate] in
+        // 4 个唯一分钟重复写两遍（去重后仅 240s < 300s 门槛，未去重会误达 480s）：验证去重逻辑严防虚高时长
+        let duplicateWindows = (0..<4).flatMap { minute -> [MinuteAggregate] in
             let agg = MinuteAggregate(
                 windowStart: base.addingTimeInterval(TimeInterval(minute * 60)),
                 systemEnergyWh: 0.1, systemPowerAverage: 6, systemPowerPeak: 6, systemCoverage: 1,
@@ -261,7 +262,7 @@ private final class StubPolicyRunner: ChargePolicyCommandRunning, @unchecked Sen
             return [agg, agg]
         }
         var dupInput = RuntimeEstimator.Inputs()
-        dupInput.now = base.addingTimeInterval(360)
+        dupInput.now = base.addingTimeInterval(240)
         dupInput.currentLevel = 60
         dupInput.externalConnected = false
         dupInput.minuteAggregates = duplicateWindows

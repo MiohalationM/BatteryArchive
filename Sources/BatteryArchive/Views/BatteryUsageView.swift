@@ -81,19 +81,20 @@ struct BatteryUsageView: View {
     }
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         VStack(alignment: .leading, spacing: 0) {
             ProductPageHeader(
-                title: "电池",
-                subtitle: "离电使用与电池健康",
+                title: L("电池"),
+                subtitle: L("离电使用与电池健康"),
                 systemImage: "battery.75percent",
                 tint: .bbMint
             ) {
                 ProductSegmentedControl(
-                    title: "页面",
+                    title: L("页面"),
                     selection: showHealth,
                     options: [
-                        .init(false, "使用"),
-                        .init(true, "健康"),
+                        .init(false, L("使用")),
+                        .init(true, L("健康")),
                     ],
                     tint: .bbBlue
                 )
@@ -152,7 +153,7 @@ struct BatteryUsageView: View {
                 }
 
                 if isLoading && selectedReview == nil && reviews.isEmpty {
-                    ProgressView("读取使用记录…")
+                    ProgressView(L("读取使用记录…"))
                         .frame(maxWidth: .infinity, minHeight: 180)
                         .productCard()
                 } else if let day = selectedReview {
@@ -211,13 +212,13 @@ struct BatteryUsageView: View {
                     tint: .bbMint,
                     size: 28
                 )
-                Text(day.date, format: .dateTime.month().day().weekday(.wide))
+                Text(ProductDateFormatting.localizedDayWithWeekday(from: day.date, timeZone: calendar.timeZone))
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(Color.bbInk)
                 Spacer()
                 if day.hasEvidence {
                     StatusPillBadge(
-                        text: "已记录 \(duration(day.knownSeconds))",
+                        text: Lf("已记录 %@", duration(day.knownSeconds)),
                         tint: .bbBlue
                     )
                 }
@@ -225,13 +226,13 @@ struct BatteryUsageView: View {
 
             if !day.hasEvidence {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(calendar.isDate(day.date, inSameDayAs: today) ? "正在积累使用记录" : "这一天没有可用的使用记录")
+                    Text(calendar.isDate(day.date, inSameDayAs: today) ? L("正在积累使用记录") : L("这一天没有可用的使用记录"))
                         .font(BBType.sectionTitle)
                         .foregroundStyle(Color.bbInk)
-                    Text("开始记录后，这里会展示离电使用时长与电量变化。几分钟的短暂离电也会累计。")
+                    Text(L("开始记录后，这里会展示离电使用时长与电量变化。几分钟的短暂离电也会累计。"))
                         .font(BBType.body)
                         .foregroundStyle(.secondary)
-                    Text("未记录时段不会计入离电时长。")
+                    Text(L("未记录时段不会计入离电时长。"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                     timeZoneControl
@@ -242,14 +243,14 @@ struct BatteryUsageView: View {
                 if day.hasDetailedRecords {
                     UsageDayTimeline(day: day)
                 } else {
-                    Text("详细曲线已过 30 天保留期，日使用汇总仍然保留。")
+                    Text(L("详细曲线已过 30 天保留期，日使用汇总仍然保留。"))
                         .font(BBType.body)
                         .foregroundStyle(.secondary)
                         .productWell(tint: .bbBlue, padding: 12)
                 }
                 HStack(spacing: 8) {
                     StatusPillBadge(text: sleepSummaryPillText(day), tint: .bbPurple)
-                    StatusPillBadge(text: "未记录 \(duration(day.unknownSeconds))", tint: .secondary)
+                    StatusPillBadge(text: Lf("未记录 %@", duration(day.unknownSeconds)), tint: .secondary)
                     Spacer()
                 }
             }
@@ -258,11 +259,13 @@ struct BatteryUsageView: View {
     }
 
     private func sleepSummaryPillText(_ day: UsageDayReview) -> String {
-        let base = "休眠 \(duration(day.sleepSeconds))"
+        let base = Lf("休眠 %@", duration(day.sleepSeconds))
         guard day.sleepSeconds >= 60, let drop = day.measuredSleepDropPercent else {
             return base
         }
-        return drop == 0 ? "\(base) · 无掉电" : "\(base) · 掉电 \(drop)%"
+        return drop == 0
+            ? Lf("%@ · 无掉电", base)
+            : Lf("%@ · 掉电 %d%%", base, drop)
     }
 
     private func dayMetrics(_ day: UsageDayReview) -> some View {
@@ -272,13 +275,13 @@ struct BatteryUsageView: View {
             if let coverage = day.powerCoverage {
                 if coverage < 0.9 {
                     StatusPillBadge(
-                        text: "部分时段缺少功率数据",
+                        text: L("部分时段缺少功率数据"),
                         tint: .bbAmber
                     )
                 }
             } else {
                 StatusPillBadge(
-                    text: "当天尚无离电使用记录",
+                    text: L("当天尚无离电使用记录"),
                     tint: .secondary
                 )
             }
@@ -287,33 +290,33 @@ struct BatteryUsageView: View {
 
     @ViewBuilder
     private func dayMetricTiles(_ day: UsageDayReview) -> some View {
-        StatTile(icon: "sun.max.fill", tint: .bbMint, value: duration(day.screenOnSeconds), unit: "", label: "离电亮屏")
-        StatTile(icon: "moon.zzz.fill", tint: .bbSlateBlue, value: duration(day.screenOffSeconds), unit: "", label: "离电息屏")
+        StatTile(icon: "sun.max.fill", tint: .bbMint, value: duration(day.screenOnSeconds), unit: "", label: L("离电亮屏"))
+        StatTile(icon: "moon.zzz.fill", tint: .bbSlateBlue, value: duration(day.screenOffSeconds), unit: "", label: L("离电息屏"))
         StatTile(
             icon: "bolt.circle.fill",
             tint: .bbBlue,
             value: day.powerSeconds > 0
                 ? String(format: "%.1f", day.dischargeWh * 3_600 / day.powerSeconds)
-                : (day.batterySeconds > 0 ? "采样不足" : "—"),
+                : (day.batterySeconds > 0 ? L("采样不足") : "—"),
             unit: day.powerSeconds > 0 ? "W" : "",
-            label: "平均离电功耗"
+            label: L("平均离电功耗")
         )
     }
 
     private func sessionListCard(_ day: UsageDayReview) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(
-                title: day.canRankSessions ? "主要离电时段" : "当天离电时段",
+                title: day.canRankSessions ? L("主要离电时段") : L("当天离电时段"),
                 systemImage: "list.bullet.rectangle.portrait.fill",
                 tint: .bbMint
             ) {
                 if day.sessions.count > 1 && day.canRankSessions {
-                    StatusPillBadge(text: "按耗电排序", tint: .bbMint)
+                    StatusPillBadge(text: L("按耗电排序"), tint: .bbMint)
                 }
             }
 
             if day.sessions.isEmpty {
-                Text("尚无离电使用；下次拔电后会开始记录，不需要等到电量下降 1%。")
+                Text(L("尚无离电使用；下次拔电后会开始记录，不需要等到电量下降 1%。"))
                     .font(BBType.body)
                     .foregroundStyle(.secondary)
                     .productWell(tint: .bbMint, padding: 12)
@@ -338,7 +341,7 @@ struct BatteryUsageView: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .rotationEffect(.degrees(showAllSessions ? 180 : 0))
                                 .animation(reduceMotion ? nil : ProductMotion.selection, value: showAllSessions)
-                            Text(showAllSessions ? "收起其他时段" : "查看当天全部 \(day.sessions.count) 个时段")
+                            Text(showAllSessions ? L("收起其他时段") : Lf("查看当天全部 %d 个时段", day.sessions.count))
                                 .font(BBType.captionMedium)
                         }
                         .foregroundStyle(Color.bbBlue)
@@ -355,32 +358,37 @@ struct BatteryUsageView: View {
 
     private func diagnosticsCard(_ day: UsageDayReview) -> some View {
         let dischargeSummary: String = if day.batterySeconds > 0 {
-            "有效 \(duration(day.powerSeconds)) / \(duration(day.batterySeconds))（覆盖 \(Int(((day.powerCoverage ?? 0) * 100).rounded()))%）"
-                + (day.powerSeconds > 0 ? String(format: " · 累计 %.2f Wh", day.dischargeWh) : "")
-                + (day.estimatedSeconds > 0 ? " · 估算来源 \(duration(day.estimatedSeconds))" : "")
+            Lf(
+                "有效 %@ / %@（覆盖 %d%%）",
+                duration(day.powerSeconds),
+                duration(day.batterySeconds),
+                Int(((day.powerCoverage ?? 0) * 100).rounded())
+            )
+                + (day.powerSeconds > 0 ? " · " + Lf("累计 %.2f Wh", day.dischargeWh) : "")
+                + (day.estimatedSeconds > 0 ? " · " + Lf("估算来源 %@", duration(day.estimatedSeconds)) : "")
         } else {
-            "当天暂无离电采样"
+            L("当天暂无离电采样")
         }
         var gapParts: [String] = [
-            "已确认休眠 \(duration(day.sleepSeconds))",
-            "未运行/其他 \(duration(day.unrecordedSeconds))",
+            Lf("已确认休眠 %@", duration(day.sleepSeconds)),
+            Lf("未运行/其他 %@", duration(day.unrecordedSeconds)),
         ]
         if day.samplingGapSeconds > 0 {
-            gapParts.append("采样超时 \(duration(day.samplingGapSeconds))")
+            gapParts.append(Lf("采样超时 %@", duration(day.samplingGapSeconds)))
         }
         if day.readFailureSeconds > 0 {
-            gapParts.append("读取失败 \(duration(day.readFailureSeconds))")
+            gapParts.append(Lf("读取失败 %@", duration(day.readFailureSeconds)))
         }
         if day.clockRollbackCount > 0 {
-            gapParts.append("时钟回拨 \(day.clockRollbackCount) 次")
+            gapParts.append(Lf("时钟回拨 %d 次", day.clockRollbackCount))
         }
 
-        return ProductDisclosure("采样与缺口") {
+        return ProductDisclosure(L("采样与缺口")) {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    diagnosticRow("离电放电采样", dischargeSummary)
+                    diagnosticRow(L("离电放电采样"), dischargeSummary)
                     Divider().opacity(0.3)
-                    diagnosticRow("休眠与缺口", gapParts.joined(separator: " · "))
+                    diagnosticRow(L("休眠与缺口"), gapParts.joined(separator: " · "))
                 }
                 .productWell(tint: .bbBlue, padding: 10)
 
@@ -388,19 +396,19 @@ struct BatteryUsageView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(Color.bbAmber)
-                        Text("历史日志中有 \(day.skippedLines) 条损坏行已安全跳过，其余记录正常保留。")
+                        Text(Lf("历史日志中有 %d 条损坏行已安全跳过，其余记录正常保留。", day.skippedLines))
                             .foregroundStyle(Color.bbAmber)
                     }
                 }
                 if day.detailsTruncated {
-                    Text("部分高频事件的明细已压缩，累计时长和能量完整保留。")
+                    Text(L("部分高频事件的明细已压缩，累计时长和能量完整保留。"))
                         .foregroundStyle(Color.bbAmber)
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("来源：放电量按电池功率与持续时长累计，由电压电流换算的来源标为估算。")
-                    Text("口径：亮屏表示显示器开启，不等同实际操作；息屏、休眠与缺口分别统计，不估补缺失能量。")
-                    Text("保留：日使用汇总与电池健康记录长期保存在本机，5 分钟使用明细保留 30 天；功耗页分钟采样保留 24 小时。")
+                    Text(L("来源：放电量按电池功率与持续时长累计，由电压电流换算的来源标为估算。"))
+                    Text(L("口径：亮屏表示显示器开启，不等同实际操作；息屏、休眠与缺口分别统计，不估补缺失能量。"))
+                    Text(L("保留：日使用汇总与电池健康记录长期保存在本机，5 分钟使用明细保留 30 天；功耗页分钟采样保留 24 小时。"))
                 }
                 timeZoneControl
             }
@@ -430,7 +438,7 @@ struct BatteryUsageView: View {
     private var timeZoneControl: some View {
         if Set(availableTimeZones + [timeZoneID]).count > 1 {
             Picker(
-                "记录时区",
+                L("记录时区"),
                 selection: Binding(get: { reports.timeZoneID }, set: { reports.timeZoneID = $0 })
             ) {
                 ForEach(Array(Set(availableTimeZones + [timeZoneID])).sorted(), id: \.self) { id in
@@ -439,7 +447,7 @@ struct BatteryUsageView: View {
             }
             .fixedSize()
         } else {
-            Text("记录时区：\(timeZoneID)")
+            Text(Lf("记录时区：%@", timeZoneID))
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
         }
@@ -483,13 +491,13 @@ private struct UsageDailyBarChartCard: View {
 
         VStack(alignment: .leading, spacing: 14) {
             SectionHeader(
-                title: "每日离电使用",
+                title: L("每日离电使用"),
                 systemImage: "battery.75percent",
                 tint: .bbMint
             ) {
                 HStack(spacing: 12) {
-                    key("亮屏", color: .bbMint)
-                    key("息屏", color: .bbSlateBlue)
+                    key(L("亮屏"), color: .bbMint)
+                    key(L("息屏"), color: .bbSlateBlue)
                 }
             }
 
@@ -505,8 +513,8 @@ private struct UsageDailyBarChartCard: View {
                         let hasOff = review.screenOffSeconds > 0
                         if review.screenOnSeconds > 0 {
                             BarMark(
-                                x: .value("日期", slot),
-                                y: .value("亮屏", review.screenOnSeconds),
+                                x: .value(L("日期"), slot),
+                                y: .value(L("亮屏"), review.screenOnSeconds),
                                 width: .fixed(26)
                             )
                             .foregroundStyle(Color.bbMint)
@@ -515,8 +523,8 @@ private struct UsageDailyBarChartCard: View {
                         }
                         if hasOff {
                             BarMark(
-                                x: .value("日期", slot),
-                                y: .value("息屏", review.screenOffSeconds),
+                                x: .value(L("日期"), slot),
+                                y: .value(L("息屏"), review.screenOffSeconds),
                                 width: .fixed(26)
                             )
                             .foregroundStyle(Color.bbSlateBlue)
@@ -645,7 +653,7 @@ private struct UsageDailyBarChartCard: View {
                 }
             }
 
-            Text("薄荷绿为离电亮屏，灰蓝为离电息屏；休眠与未记录时间不计入柱高。")
+            Text(L("薄荷绿为离电亮屏，灰蓝为离电息屏；休眠与未记录时间不计入柱高。"))
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
         }
@@ -662,6 +670,7 @@ private struct UsageDailyBarChartCard: View {
     private func dayColumnHitButton(date: Date, review: UsageDayReview?) -> some View {
         let selected = date == selectedDay
         let valid = date >= earliest && date <= today
+        let dateText = ProductDateFormatting.localizedMonthDay(from: date, timeZone: calendar.timeZone)
         return Button {
             withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
                 onSelectDate(date)
@@ -683,13 +692,20 @@ private struct UsageDailyBarChartCard: View {
         }
         .help(
             review?.hasEvidence == true
-                ? "\(dateLabel(date, format: "M月d日"))：离电亮屏 \(duration(review?.screenOnSeconds ?? 0))；离电息屏 \(duration(review?.screenOffSeconds ?? 0))"
-                : "\(dateLabel(date, format: "M月d日"))：未记录"
+                ? Lf(
+                    "%@：离电亮屏 %@；离电息屏 %@",
+                    dateText,
+                    duration(review?.screenOnSeconds ?? 0),
+                    duration(review?.screenOffSeconds ?? 0)
+                )
+                : Lf("%@：未记录", dateText)
         )
         .accessibilityLabel(
-            "\(dateLabel(date, format: "M月d日"))，\(review?.hasEvidence == true ? "离电\(duration(review?.batterySeconds ?? 0))" : "未记录")"
+            review?.hasEvidence == true
+                ? Lf("%@，离电%@", dateText, duration(review?.batterySeconds ?? 0))
+                : Lf("%@，未记录", dateText)
         )
-        .accessibilityValue(selected ? "已选中" : "")
+        .accessibilityValue(selected ? L("已选中") : "")
         .onMoveCommand { direction in
             let delta = direction == .left ? -1 : direction == .right ? 1 : 0
             if delta != 0,
@@ -706,7 +722,8 @@ private struct UsageDailyBarChartCard: View {
     private func dayFooterLabel(date: Date, review: UsageDayReview?) -> some View {
         let selected = date == selectedDay
         let valid = date >= earliest && date <= today
-        let valueText = review?.hasEvidence == true ? duration(review?.batterySeconds ?? 0) : "未记录"
+        let hasEvidence = review?.hasEvidence == true
+        let valueText = hasEvidence ? duration(review?.batterySeconds ?? 0) : L("未记录")
 
         return Button {
             guard valid else { return }
@@ -715,12 +732,12 @@ private struct UsageDailyBarChartCard: View {
             }
         } label: {
             VStack(spacing: 3) {
-                Text(date, format: .dateTime.month().day())
+                Text(ProductDateFormatting.localizedMonthDay(from: date, timeZone: calendar.timeZone))
                     .font(.system(size: 11, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Color.bbBlue : Color.bbInk)
                 Text(valueText)
                     .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .rounded).monospacedDigit())
-                    .foregroundStyle(valueText == "未记录" ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(hasEvidence ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -749,9 +766,6 @@ private struct UsageDailyBarChartCard: View {
     }
 
     private func duration(_ seconds: TimeInterval) -> String { UsageTimeFormat.duration(seconds) }
-    private func dateLabel(_ date: Date, format: String) -> String {
-        ProductDateFormatting.string(from: date, format: format, timeZone: calendar.timeZone)
-    }
 }
 
 struct UsageDayTimeline: View {
@@ -824,14 +838,14 @@ struct UsageDayTimeline: View {
         VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    Text("电量与电源")
+                    Text(L("电量与电源"))
                         .font(BBType.cardTitle)
                         .foregroundStyle(Color.bbInk)
                     Spacer()
                     legendStrip
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("电量与电源")
+                    Text(L("电量与电源"))
                         .font(BBType.cardTitle)
                         .foregroundStyle(Color.bbInk)
                     legendStrip
@@ -841,10 +855,10 @@ struct UsageDayTimeline: View {
             Chart {
                 ForEach(day.sleepSummaries) { sleep in
                     RectangleMark(
-                        xStart: .value("休眠开始", sleep.visibleStart),
-                        xEnd: .value("休眠结束", sleep.visibleEnd),
-                        yStart: .value("基线", 0),
-                        yEnd: .value("顶部", 100)
+                        xStart: .value(L("休眠开始"), sleep.visibleStart),
+                        xEnd: .value(L("休眠结束"), sleep.visibleEnd),
+                        yStart: .value(L("基线"), 0),
+                        yEnd: .value(L("顶部"), 100)
                     )
                     .foregroundStyle(
                         Color.bbPurple.opacity(
@@ -861,17 +875,17 @@ struct UsageDayTimeline: View {
                         : Color.secondary.opacity(scheme == .dark ? 0.52 : 0.42)
                     let bridgeSeries = -(bridge.id + 1)
                     LineMark(
-                        x: .value("时间", bridge.start.date),
-                        y: .value("电量", bridge.start.level),
-                        series: .value("连续区间", bridgeSeries)
+                        x: .value(L("时间"), bridge.start.date),
+                        y: .value(L("电量"), bridge.start.level),
+                        series: .value(L("连续区间"), bridgeSeries)
                     )
                     .foregroundStyle(bridgeColor)
                     .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3.5]))
 
                     LineMark(
-                        x: .value("时间", bridge.end.date),
-                        y: .value("电量", bridge.end.level),
-                        series: .value("连续区间", bridgeSeries)
+                        x: .value(L("时间"), bridge.end.date),
+                        y: .value(L("电量"), bridge.end.level),
+                        series: .value(L("连续区间"), bridgeSeries)
                     )
                     .foregroundStyle(bridgeColor)
                     .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3.5]))
@@ -879,16 +893,16 @@ struct UsageDayTimeline: View {
 
                 ForEach(Array(levelSegments.enumerated()), id: \.offset) { _, segment in
                     if segment.count == 1, let only = segment.first {
-                        PointMark(x: .value("时间", only.date), y: .value("电量", only.level))
+                        PointMark(x: .value(L("时间"), only.date), y: .value(L("电量"), only.level))
                             .foregroundStyle(Color.bbMint)
                             .symbolSize(20)
                     } else {
                         ForEach(segment) { point in
                             AreaMark(
-                                x: .value("时间", point.date),
-                                yStart: .value("基线", 0),
-                                yEnd: .value("电量", point.level),
-                                series: .value("连续区间", point.segment)
+                                x: .value(L("时间"), point.date),
+                                yStart: .value(L("基线"), 0),
+                                yEnd: .value(L("电量"), point.level),
+                                series: .value(L("连续区间"), point.segment)
                             )
                             .foregroundStyle(
                                 LinearGradient(
@@ -898,9 +912,9 @@ struct UsageDayTimeline: View {
                                 )
                             )
                             LineMark(
-                                x: .value("时间", point.date),
-                                y: .value("电量", point.level),
-                                series: .value("连续区间", point.segment)
+                                x: .value(L("时间"), point.date),
+                                y: .value(L("电量"), point.level),
+                                series: .value(L("连续区间"), point.segment)
                             )
                             .foregroundStyle(Color.bbMint)
                             .interpolationMethod(.linear)
@@ -910,17 +924,17 @@ struct UsageDayTimeline: View {
                 }
 
                 if selectedSleep != nil, let selectedTime {
-                    RuleMark(x: .value("读取时间", selectedTime))
+                    RuleMark(x: .value(L("读取时间"), selectedTime))
                         .foregroundStyle(Color.bbPurple.opacity(0.6))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
                 } else if let nearest, selectedTime != nil {
-                    RuleMark(x: .value("读取时间", nearest.date))
+                    RuleMark(x: .value(L("读取时间"), nearest.date))
                         .foregroundStyle(Color.bbMint.opacity(0.45))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
-                    PointMark(x: .value("读取时间", nearest.date), y: .value("电量", nearest.level))
+                    PointMark(x: .value(L("读取时间"), nearest.date), y: .value(L("电量"), nearest.level))
                         .foregroundStyle(Color.bbMint.opacity(0.24))
                         .symbolSize(140)
-                    PointMark(x: .value("读取时间", nearest.date), y: .value("电量", nearest.level))
+                    PointMark(x: .value(L("读取时间"), nearest.date), y: .value(L("电量"), nearest.level))
                         .foregroundStyle(Color.bbMint)
                         .symbolSize(44)
                 }
@@ -1019,30 +1033,30 @@ struct UsageDayTimeline: View {
 
             Chart {
                 RectangleMark(
-                    xStart: .value("起始", day.date),
-                    xEnd: .value("结束", day.end),
-                    yStart: .value("状态", 0.28),
-                    yEnd: .value("状态", 0.72)
+                    xStart: .value(L("起始"), day.date),
+                    xEnd: .value(L("结束"), day.end),
+                    yStart: .value(L("状态"), 0.28),
+                    yEnd: .value(L("状态"), 0.72)
                 )
                 .foregroundStyle(Color.secondary.opacity(0.08))
                 .cornerRadius(4)
 
                 ForEach(day.spans) { span in
                     RectangleMark(
-                        xStart: .value("起始", span.start),
-                        xEnd: .value("结束", span.end),
-                        yStart: .value("状态", 0.28),
-                        yEnd: .value("状态", 0.72)
+                        xStart: .value(L("起始"), span.start),
+                        xEnd: .value(L("结束"), span.end),
+                        yStart: .value(L("状态"), 0.28),
+                        yEnd: .value(L("状态"), 0.72)
                     )
                     .foregroundStyle(color(span.activity))
                 }
 
                 if selectedSleep != nil, let selectedTime {
-                    RuleMark(x: .value("读取时间", selectedTime))
+                    RuleMark(x: .value(L("读取时间"), selectedTime))
                         .foregroundStyle(Color.bbPurple.opacity(0.75))
                         .lineStyle(StrokeStyle(lineWidth: 1.25))
                 } else if let nearest, selectedTime != nil {
-                    RuleMark(x: .value("读取时间", nearest.date))
+                    RuleMark(x: .value(L("读取时间"), nearest.date))
                         .foregroundStyle(Color.bbMint.opacity(0.65))
                         .lineStyle(StrokeStyle(lineWidth: 1.25))
                 }
@@ -1072,10 +1086,10 @@ struct UsageDayTimeline: View {
             }
             .chartPlotStyle { $0.clipped() }
             .frame(height: 44)
-            .accessibilityLabel("当天电源状态，空白表示没有记录")
+            .accessibilityLabel(L("当天电源状态，空白表示没有记录"))
 
             if day.levels.isEmpty {
-                Text("电量读数暂缺，已记录的使用时长仍会保留。")
+                Text(L("电量读数暂缺，已记录的使用时长仍会保留。"))
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1085,11 +1099,11 @@ struct UsageDayTimeline: View {
 
     private var legendStrip: some View {
         HStack(spacing: 10) {
-            legend(.batteryScreenOn, "亮屏")
-            legend(.batteryScreenOff, "息屏")
-            legend(.onPower, "接电")
-            legend(.sleep, "休眠")
-            legend(.unknown, "未记录")
+            legend(.batteryScreenOn, L("亮屏"))
+            legend(.batteryScreenOff, L("息屏"))
+            legend(.onPower, L("接电"))
+            legend(.sleep, L("休眠"))
+            legend(.unknown, L("未记录"))
         }
     }
 
@@ -1128,11 +1142,11 @@ struct UsageDayTimeline: View {
 
     private func activityLabel(_ activity: UsageActivity) -> String {
         switch activity {
-        case .batteryScreenOn: "亮屏"
-        case .batteryScreenOff: "息屏"
-        case .onPower: "接电"
-        case .sleep: "休眠"
-        case .unknown: "未记录"
+        case .batteryScreenOn: L("亮屏")
+        case .batteryScreenOff: L("息屏")
+        case .onPower: L("接电")
+        case .sleep: L("休眠")
+        case .unknown: L("未记录")
         }
     }
 
@@ -1144,8 +1158,10 @@ struct UsageDayTimeline: View {
     }
 
     private func sleepHoverTooltip(_ sleep: UsageSleepSummary) -> some View {
-        let startStr = sleepTimeText(sleep.sleepStart, prefix: sleep.startsBeforeDay ? "昨 " : "")
-        let endStr = sleepTimeText(sleep.sleepEnd, prefix: sleep.endsAfterDay ? "次日 " : "")
+        let startTime = ProductDateFormatting.string(from: sleep.sleepStart, format: "HH:mm", timeZone: calendar.timeZone)
+        let endTime = ProductDateFormatting.string(from: sleep.sleepEnd, format: "HH:mm", timeZone: calendar.timeZone)
+        let startStr = sleep.startsBeforeDay ? Lf("昨 %@", startTime) : startTime
+        let endStr = sleep.endsAfterDay ? Lf("次日 %@", endTime) : endTime
         let durationStr = UsageTimeFormat.duration(sleep.fullDuration)
 
         return VStack(alignment: .leading, spacing: 3) {
@@ -1153,7 +1169,7 @@ struct UsageDayTimeline: View {
                 Circle()
                     .fill(Color.bbPurple)
                     .frame(width: 5, height: 5)
-                Text("休眠 · \(startStr)–\(endStr)")
+                Text(Lf("休眠 · %@–%@", startStr, endStr))
                     .font(BBType.micro.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text("(\(durationStr))")
@@ -1171,7 +1187,7 @@ struct UsageDayTimeline: View {
                         .foregroundStyle(delta > 0 ? Color.bbMint : (delta < 0 ? Color.bbPurple : Color.secondary))
                 }
             } else {
-                Text("休眠前后电量记录不完整")
+                Text(L("休眠前后电量记录不完整"))
                     .font(BBType.micro)
                     .foregroundStyle(.secondary)
             }
@@ -1182,19 +1198,15 @@ struct UsageDayTimeline: View {
         .productSurface(.card, tint: .bbPurple, cornerRadius: 10)
     }
 
-    private func sleepTimeText(_ date: Date, prefix: String) -> String {
-        prefix + ProductDateFormatting.string(from: date, format: "HH:mm", timeZone: calendar.timeZone)
-    }
-
     private func sleepDeltaLabel(delta: Int, drainPerHour: Double?) -> String {
         if delta > 0 {
-            return "+\(delta)% · 休眠充电"
+            return Lf("+%d%% · 休眠充电", delta)
         }
         if delta == 0 {
-            return "无掉电"
+            return L("无掉电")
         }
         if let drainPerHour {
-            return String(format: "%d%% · 约 %.1f%%/时", delta, drainPerHour)
+            return Lf("%d%% · 约 %.1f%%/时", delta, drainPerHour)
         }
         return "\(delta)%"
     }
@@ -1222,7 +1234,7 @@ private struct UsageSessionRow: View {
                                 .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
                                 .foregroundStyle(Color.bbInk)
                             if session.ongoing {
-                                StatusPillBadge(text: "进行中", tint: .bbBlue, showDot: true)
+                                StatusPillBadge(text: L("进行中"), tint: .bbBlue, showDot: true)
                             }
                             if let start = session.startLevel, let end = session.endLevel {
                                 Text("\(BatteryLevelPresentation.percent(start))% → \(BatteryLevelPresentation.percent(end))%")
@@ -1230,16 +1242,22 @@ private struct UsageSessionRow: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Text("亮屏 \(UsageTimeFormat.duration(session.screenOnSeconds)) · 息屏 \(UsageTimeFormat.duration(session.screenOffSeconds))")
+                        Text(
+                            Lf(
+                                "亮屏 %@ · 息屏 %@",
+                                UsageTimeFormat.duration(session.screenOnSeconds),
+                                UsageTimeFormat.duration(session.screenOffSeconds)
+                            )
+                        )
                             .font(BBType.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                         let endMissing = !session.ongoing && session.endIncomplete
                         if session.startIncomplete && endMissing {
-                            StatusPillBadge(text: "起止未完整记录", tint: .bbAmber)
+                            StatusPillBadge(text: L("起止未完整记录"), tint: .bbAmber)
                         } else if session.startIncomplete {
-                            StatusPillBadge(text: "开始未完整记录", tint: .bbAmber)
+                            StatusPillBadge(text: L("开始未完整记录"), tint: .bbAmber)
                         } else if endMissing {
-                            StatusPillBadge(text: "结束未完整记录", tint: .secondary)
+                            StatusPillBadge(text: L("结束未完整记录"), tint: .secondary)
                         }
                     }
 
@@ -1249,16 +1267,16 @@ private struct UsageSessionRow: View {
                         Text(
                             session.powerSeconds > 0
                                 ? String(format: "%.1f W", session.dischargeWh * 3_600 / session.powerSeconds)
-                                : "功率暂缺"
+                                : L("功率暂缺")
                         )
                         .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(Color.bbInk)
                         HStack(spacing: 4) {
                             if session.estimatedSeconds > 0 {
-                                StatusPillBadge(text: "含估算", tint: .bbAmber)
+                                StatusPillBadge(text: L("含估算"), tint: .bbAmber)
                             }
                             if session.coverage < 0.9 {
-                                StatusPillBadge(text: "部分采样", tint: .secondary)
+                                StatusPillBadge(text: L("部分采样"), tint: .secondary)
                             }
                         }
                     }
@@ -1272,19 +1290,19 @@ private struct UsageSessionRow: View {
             }
             .buttonStyle(ProductPressStyle())
             .onHover { hovered = $0 }
-            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityValue(expanded ? L("已展开") : L("已收起"))
 
             if expanded {
                 VStack(alignment: .leading, spacing: 6) {
                     Divider().opacity(0.4)
                     HStack(spacing: 12) {
                         Label(
-                            "功率覆盖 \(Int((session.coverage * 100).rounded()))%",
+                            Lf("功率覆盖 %d%%", Int((session.coverage * 100).rounded())),
                             systemImage: "waveform.path.ecg"
                         )
                         if session.powerSeconds > 0 {
                             Label(
-                                String(format: "累计放电 %.2f Wh", session.dischargeWh),
+                                Lf("累计放电 %.2f Wh", session.dischargeWh),
                                 systemImage: "bolt"
                             )
                         }
@@ -1292,15 +1310,15 @@ private struct UsageSessionRow: View {
                     .font(BBType.captionMedium.monospacedDigit())
                     .foregroundStyle(Color.bbInk.opacity(0.85))
                     if session.startIncomplete && !session.ongoing && session.endIncomplete {
-                        Text("该时段起止均未观测到完整插拔边界（如启动、唤醒、休眠或采样缺口截断）。")
+                        Text(L("该时段起止均未观测到完整插拔边界（如启动、唤醒、休眠或采样缺口截断）。"))
                             .font(BBType.caption)
                             .foregroundStyle(Color.bbAmber)
                     } else if session.startIncomplete {
-                        Text("开始边界未完整记录（应用启动、唤醒或采样缺口时已在离电状态）。")
+                        Text(L("开始边界未完整记录（应用启动、唤醒或采样缺口时已在离电状态）。"))
                             .font(BBType.caption)
                             .foregroundStyle(Color.bbAmber)
                     } else if !session.ongoing && session.endIncomplete {
-                        Text("结束边界未完整记录（因休眠、采样缺口或应用退出提前截断）。")
+                        Text(L("结束边界未完整记录（因休眠、采样缺口或应用退出提前截断）。"))
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1325,5 +1343,17 @@ enum UsageTimeFormat {
         let total = max(0, Int(seconds))
         let minutes = total / 60
         return minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    /// 将时长拆分为「数值 + 单位」段，供遥测行实现「数字粗黑 + 单位灰小」统一排版。
+    static func durationSegments(_ seconds: TimeInterval) -> [(value: String, unit: String)] {
+        guard seconds.isFinite else { return [("0", "m")] }
+        if seconds > 0 && seconds < 60 { return [("<1", "m")] }
+        let total = max(0, Int(seconds))
+        let minutes = total / 60
+        if minutes < 60 {
+            return [("\(minutes)", "m")]
+        }
+        return [("\(minutes / 60)", "h"), ("\(minutes % 60)", "m")]
     }
 }

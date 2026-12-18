@@ -54,8 +54,8 @@ struct PowerAnalysisView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ProductPageHeader(
-                title: "功耗",
-                subtitle: "整机功耗、分项估算与趋势",
+                title: L("功耗"),
+                subtitle: L("整机功耗、分项估算与趋势"),
                 systemImage: "bolt.fill",
                 tint: .bbAmber
             )
@@ -413,11 +413,11 @@ struct PowerAnalysisView: View {
 
     private var historyCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "功耗趋势", systemImage: "waveform.path.ecg", tint: .bbAmber) {
+            SectionHeader(title: L("功耗趋势"), systemImage: "waveform.path.ecg", tint: .bbAmber) {
                 ProductSegmentedControl(
-                    title: "时间范围",
+                    title: L("时间范围"),
                     selection: $timeRange,
-                    options: TimeRange.allCases.map { .init($0, $0.rawValue) },
+                    options: TimeRange.allCases.map { .init($0, L($0.rawValue)) },
                     tint: .bbBlue
                 )
                 .frame(width: 210)
@@ -427,13 +427,13 @@ struct PowerAnalysisView: View {
 
             HStack(spacing: 12) {
                 ChartLegendItem(
-                    label: "整机功耗",
+                    label: L("整机功耗"),
                     color: .bbAmber,
                     value: currentLoadText
                 )
                 if rangeSleepSeconds >= 60 {
                     ChartLegendItem(
-                        label: "休眠",
+                        label: L("休眠"),
                         color: .bbPurple,
                         value: UsageTimeFormat.duration(rangeSleepSeconds)
                     )
@@ -444,10 +444,12 @@ struct PowerAnalysisView: View {
 
             if loadPoints.isEmpty && legacyLoadSnapshots.isEmpty {
                 EmptyChartState(
-                    title: rangeSleepSeconds >= 60 ? "最近 \(displayedTimeRange.rawValue) 主要处于休眠" : "正在建立功耗趋势",
+                    title: rangeSleepSeconds >= 60
+                        ? Lf("最近 %@ 主要处于休眠", L(displayedTimeRange.rawValue))
+                        : L("正在建立功耗趋势"),
                     detail: rangeSleepSeconds >= 60
-                        ? "休眠期间不采集瞬时功耗，唤醒后将继续绘制曲线"
-                        : "有可用功耗数据后这里会持续更新",
+                        ? L("休眠期间不采集瞬时功耗，唤醒后将继续绘制曲线")
+                        : L("有可用功耗数据后这里会持续更新"),
                     systemImage: rangeSleepSeconds >= 60 ? "moon.zzz.fill" : "bolt.slash"
                 )
             } else if !loadPoints.isEmpty {
@@ -482,21 +484,21 @@ struct PowerAnalysisView: View {
             tint: .bbBlue,
             value: hasRangeStats ? String(format: "%.1f", rangeStats.average) : "—",
             unit: "W",
-            label: "平均功耗"
+            label: L("平均功耗")
         )
         StatTile(
             icon: "arrow.up.circle.fill",
             tint: .bbAmber,
             value: hasRangeStats ? String(format: "%.1f", rangeStats.peak) : "—",
             unit: "W",
-            label: "峰值功耗"
+            label: L("峰值功耗")
         )
         StatTile(
             icon: "arrow.down.circle.fill",
             tint: .bbMint,
             value: hasRangeStats ? rangeStats.low.map { String(format: "%.1f", $0) } ?? "—" : "—",
             unit: "W",
-            label: "最低功耗"
+            label: L("最低功耗")
         )
     }
 
@@ -510,7 +512,7 @@ struct PowerAnalysisView: View {
     /// 温度与热状态：展示实时热压力与降频风险 + 电池温度 v5 时长加权趋势。
     private var temperatureCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "温度与热状态", systemImage: "thermometer.medium", tint: .orange) {
+            SectionHeader(title: L("温度与热状态"), systemImage: "thermometer.medium", tint: .orange) {
                 TemperatureSummaryChips(
                     sampler: sampler,
                     peakTemperature: rangeTemperaturePeak,
@@ -520,18 +522,20 @@ struct PowerAnalysisView: View {
             ThermalPressureBanner(sampler: sampler)
             if temperaturePoints.isEmpty {
                 EmptyChartState(
-                    title: rangeSleepSeconds >= 60 ? "最近 \(displayedTimeRange.rawValue) 主要处于休眠" : "正在建立温度趋势",
+                    title: rangeSleepSeconds >= 60
+                        ? Lf("最近 %@ 主要处于休眠", L(displayedTimeRange.rawValue))
+                        : L("正在建立温度趋势"),
                     detail: rangeSleepSeconds >= 60
-                        ? "休眠期间不采集电池温度，唤醒后将继续绘制曲线"
-                        : "持续运行几分钟后会自动绘制电池温度曲线",
+                        ? L("休眠期间不采集电池温度，唤醒后将继续绘制曲线")
+                        : L("持续运行几分钟后会自动绘制电池温度曲线"),
                     systemImage: rangeSleepSeconds >= 60 ? "moon.zzz.fill" : "thermometer"
                 )
             } else {
                 if rangeSleepSeconds >= 60 {
                     HStack(spacing: 12) {
-                        ChartLegendItem(label: "电池温度", color: .orange, value: nil)
+                        ChartLegendItem(label: L("电池温度"), color: .orange, value: nil)
                         ChartLegendItem(
-                            label: "休眠",
+                            label: L("休眠"),
                             color: .bbPurple,
                             value: UsageTimeFormat.duration(rangeSleepSeconds)
                         )
@@ -556,18 +560,18 @@ struct PowerAnalysisView: View {
     private var coverageText: String {
         if !hasRangeStats || rangeStats.coverage <= 0 {
             if rangeSleepSeconds >= 60 {
-                return "休眠 \(UsageTimeFormat.duration(rangeSleepSeconds))"
+                return Lf("休眠 %@", UsageTimeFormat.duration(rangeSleepSeconds))
             }
-            return rangeStats.sampleCount == 1 ? "正在采集数据" : "尚无记录"
+            return rangeStats.sampleCount == 1 ? L("正在采集数据") : L("尚无记录")
         }
         let duration = UsageTimeFormat.duration(rangeStats.coverage)
         let effectiveCoverage = rangeSleepSeconds >= 60 ? rangeActiveCoverage : rangeOverallCoverage
         if effectiveCoverage > 0 && effectiveCoverage < 0.9 {
             return rangeSleepSeconds >= 60
-                ? "活跃已记录 \(duration) · 部分未记录"
-                : "已记录 \(duration) · 部分时段未记录"
+                ? Lf("活跃已记录 %@ · 部分未记录", duration)
+                : Lf("已记录 %@ · 部分时段未记录", duration)
         }
-        return rangeSleepSeconds >= 60 ? "活跃已记录 \(duration)" : "已记录 \(duration)"
+        return rangeSleepSeconds >= 60 ? Lf("活跃已记录 %@", duration) : Lf("已记录 %@", duration)
     }
 
     private var coverageTint: Color {
@@ -580,7 +584,7 @@ struct PowerAnalysisView: View {
     private var dataSourceFootnote: some View {
         HStack(spacing: 6) {
             Image(systemName: "info.circle").font(.system(size: 11))
-            Text("整机功耗优先读取系统功率数据，离电时结合电池放电计算；CPU / GPU / 内存分项为估算值。")
+            Text(L("整机功耗优先读取系统功率数据，离电时结合电池放电计算；CPU / GPU / 内存分项为估算值。"))
                 .font(BBType.caption)
         }
         .foregroundStyle(.secondary)
@@ -598,10 +602,10 @@ private struct TemperatureSummaryChips: View {
     var body: some View {
         HStack(spacing: 6) {
             if let current = sampler.currentTemperature {
-                StatusPillBadge(text: String(format: "当前 %.1f°C", current), tint: .orange)
+                StatusPillBadge(text: Lf("当前 %.1f°C", current), tint: .orange)
             }
             if let peak = peakTemperature {
-                StatusPillBadge(text: "近\(timeRange.rawValue)最高 \(String(format: "%.1f°C", peak))", tint: .bbAmber)
+                StatusPillBadge(text: Lf("近%@最高 %.1f°C", L(timeRange.rawValue), peak), tint: .bbAmber)
             }
         }
     }
@@ -618,7 +622,7 @@ private struct ThermalPressureBanner: View {
                 .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace.downUp.byLayer))
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text("系统热压力：\(level.label)")
+                    Text(Lf("系统热压力：%@", level.label))
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
                     StatusPillBadge(text: level.throttlingBadge, tint: level.tint, showDot: true)
@@ -645,12 +649,21 @@ private struct PowerLoadHero: View {
         let heroTint: Color = sampler.currentPowerAvailable
             ? (sampler.currentPowerIsEstimated ? .bbAmber : .bbBlue)
             : .bbBlue
+        let handshake: AdapterHandshakeDetails? = (sampler.currentSourceKnown && sampler.currentExternalConnected)
+            ? sampler.currentInfo?.adapterDetails
+            : nil
 
-        HStack(alignment: .center, spacing: 20) {
-            leftSummary
-            Spacer(minLength: 12)
-            rightBalanceGrid
-                .frame(maxWidth: 380)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 20) {
+                leftSummary
+                Spacer(minLength: 12)
+                rightBalanceGrid
+                    .frame(maxWidth: 380)
+            }
+
+            if let handshake {
+                AdapterHandshakeStrip(details: handshake)
+            }
         }
         .padding(BBDesign.heroPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -663,7 +676,7 @@ private struct PowerLoadHero: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 BrandSymbol(systemImage: "waveform.path.ecg", tint: .bbBlue, size: 28)
-                Text("整机功耗")
+                Text(L("整机功耗"))
                     .font(BBType.cardTitle)
                     .foregroundStyle(Color.bbInk)
                 if sampler.currentPowerAvailable {
@@ -680,7 +693,7 @@ private struct PowerLoadHero: View {
                         .font(.system(size: 16, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("当前不可用")
+                    Text(L("当前不可用"))
                         .font(.system(size: 24, weight: .bold, design: .rounded))
                         .foregroundStyle(.secondary)
                 }
@@ -698,25 +711,25 @@ private struct PowerLoadHero: View {
             spacing: 8
         ) {
             MetricWellCell(
-                title: "电源输入",
+                title: L("电源输入"),
                 value: inputText,
                 systemImage: "bolt.fill",
                 tint: .bbAmber
             )
             MetricWellCell(
-                title: "电池功率",
+                title: L("电池功率"),
                 value: compactBatteryValue,
                 systemImage: sampler.currentIsCharging ? "battery.100percent.bolt" : "battery.75percent",
                 tint: sampler.currentIsCharging ? .bbAmber : .bbMint
             )
             MetricWellCell(
-                title: "低电量模式",
-                value: sampler.currentLowPowerModeEnabled ? "已开启" : "关闭",
+                title: L("低电量模式"),
+                value: sampler.currentLowPowerModeEnabled ? L("已开启") : L("关闭"),
                 systemImage: "leaf.fill",
                 tint: sampler.currentLowPowerModeEnabled ? .bbAmber : .bbTeal
             )
             MetricWellCell(
-                title: "系统热压力",
+                title: L("系统热压力"),
                 value: sampler.thermalLevel.label,
                 systemImage: sampler.thermalLevel.symbolName,
                 tint: sampler.thermalLevel.tint
@@ -725,7 +738,7 @@ private struct PowerLoadHero: View {
     }
 
     private var sourceText: String {
-        sampler.currentPowerIsEstimated ? "估算" : "实测"
+        sampler.currentPowerIsEstimated ? L("估算") : L("实测")
     }
 
     private var sourceTint: Color {
@@ -734,7 +747,7 @@ private struct PowerLoadHero: View {
 
     private var inputText: String {
         guard sampler.currentSourceKnown else { return "—" }
-        guard sampler.currentExternalConnected else { return "未接电源" }
+        guard sampler.currentExternalConnected else { return L("未接电源") }
         return sampler.currentAdapterInputAvailable
             ? String(format: "%.1f W", sampler.currentAdapterInputPower)
             : "—"
@@ -743,7 +756,7 @@ private struct PowerLoadHero: View {
     private var compactBatteryValue: String {
         guard sampler.currentSourceKnown else { return "—" }
         if sampler.currentExternalConnected && !sampler.currentIsCharging {
-            return "未充电"
+            return L("未充电")
         }
         guard sampler.currentBatteryPowerAvailable else { return "—" }
         let roundedTenths = Int((sampler.currentBatteryPower * 10.0).rounded())
@@ -752,11 +765,11 @@ private struct PowerLoadHero: View {
     }
 
     private var powerSourceLine: String {
-        guard sampler.currentSourceKnown else { return "电源状态读取中" }
+        guard sampler.currentSourceKnown else { return L("电源状态读取中") }
         if !sampler.currentExternalConnected {
-            return "电池供电"
+            return L("电池供电")
         }
-        return sampler.currentIsCharging ? "外接电源充电中" : "外接电源直供"
+        return sampler.currentIsCharging ? L("外接电源充电中") : L("外接电源直供")
     }
 }
 
@@ -776,7 +789,7 @@ private struct ComponentBreakdownCard: View {
         let state = sampler.helperState
 
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "分项功耗", systemImage: "cpu.fill", tint: .bbBlue) {
+            SectionHeader(title: L("分项功耗"), systemImage: "cpu.fill", tint: .bbBlue) {
                 StatusPillBadge(
                     text: headerStatusText(state: state),
                     tint: headerStatusTint(state: state),
@@ -794,7 +807,7 @@ private struct ComponentBreakdownCard: View {
                     componentBar(label: "CPU", value: sampler.cpuPower, icon: "cpu", color: .bbBlue, measured: sampler.cpuPowerAvailable, sampleFresh: sampleFresh)
                     componentBar(label: "GPU", value: sampler.gpuPower, icon: "square.stack.3d.up", color: .bbIce, measured: sampler.gpuPowerAvailable, sampleFresh: sampleFresh)
                     if sampler.dramPowerAvailable {
-                        componentBar(label: "内存", value: sampler.dramPower, icon: "memorychip", color: .bbTeal, measured: sampler.dramPowerAvailable, sampleFresh: sampleFresh)
+                        componentBar(label: L("内存"), value: sampler.dramPower, icon: "memorychip", color: .bbTeal, measured: sampler.dramPowerAvailable, sampleFresh: sampleFresh)
                     }
                 }
                 .productWell(tint: .bbBlue, padding: 12)
@@ -805,7 +818,7 @@ private struct ComponentBreakdownCard: View {
 
                 HStack(spacing: 5) {
                     Image(systemName: "info.circle").font(.system(size: 10.5))
-                    Text("分项功耗为估算值，之和不等于整机功耗（屏幕等其他部件计入整机）；可在「设置」中管理高级采样。")
+                    Text(L("分项功耗为估算值，之和不等于整机功耗（屏幕等其他部件计入整机）；可在「设置」中管理高级采样。"))
                         .font(BBType.caption)
                 }
                 .foregroundStyle(.secondary)
@@ -819,13 +832,13 @@ private struct ComponentBreakdownCard: View {
     }
 
     private func headerStatusText(state: HelperLifecycleState) -> String {
-        if sampler.helperEnabled { return "已开启" }
+        if sampler.helperEnabled { return L("已开启") }
         switch state {
-        case .needsUpdate: return "需要更新"
-        case .error: return "服务异常"
-        case .starting: return "正在开启"
-        case .removing: return "正在移除"
-        default: return "未开启"
+        case .needsUpdate: return L("需要更新")
+        case .error: return L("服务异常")
+        case .starting: return L("正在开启")
+        case .removing: return L("正在移除")
+        default: return L("未开启")
         }
     }
 
@@ -845,10 +858,10 @@ private struct ComponentBreakdownCard: View {
         case .needsUpdate:
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
-                Text("后台辅助服务需要更新，请前往设置重新授权。")
+                Text(L("后台辅助服务需要更新，请前往设置重新授权。"))
                     .font(BBType.caption)
                 Spacer(minLength: 8)
-                Button("前往设置处理", action: onOpenSettings)
+                Button(L("前往设置处理"), action: onOpenSettings)
                     .adaptiveGlassButton(tint: .orange)
                     .controlSize(.small)
             }
@@ -861,7 +874,7 @@ private struct ComponentBreakdownCard: View {
                     .font(BBType.caption)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                Button("前往设置处理", action: onOpenSettings)
+                Button(L("前往设置处理"), action: onOpenSettings)
                     .adaptiveGlassButton(tint: .red)
                     .controlSize(.small)
             }
@@ -883,21 +896,21 @@ private struct ComponentBreakdownCard: View {
         case .needsUpdate:
             wellTint = .orange
             symbol = "arrow.triangle.2.circlepath"
-            title = "后台辅助服务需要更新"
-            detail = "前往「设置」更新并重新授权后，即可恢复 CPU、GPU 与内存分项功耗采样。"
-            actionTitle = "前往设置处理"
+            title = L("后台辅助服务需要更新")
+            detail = L("前往「设置」更新并重新授权后，即可恢复 CPU、GPU 与内存分项功耗采样。")
+            actionTitle = L("前往设置处理")
         case .error(let message):
             wellTint = .red
             symbol = "exclamationmark.triangle.fill"
-            title = "高级采样服务当前不可用"
+            title = L("高级采样服务当前不可用")
             detail = message
-            actionTitle = "前往设置处理"
+            actionTitle = L("前往设置处理")
         default:
             wellTint = .bbBlue
             symbol = "lock.fill"
-            title = "开启高级采样后显示 CPU、GPU 与内存分项估算"
-            detail = "可在「设置」中按需开启；关闭时不影响基础功耗与电池记录。"
-            actionTitle = "前往设置"
+            title = L("开启高级采样后显示 CPU、GPU 与内存分项估算")
+            detail = L("可在「设置」中按需开启；关闭时不影响基础功耗与电池记录。")
+            actionTitle = L("前往设置")
         }
 
         return HStack(spacing: 12) {
@@ -934,7 +947,7 @@ private struct ComponentBreakdownCard: View {
     private func stalenessNote(isStale: Bool) -> some View {
         if isStale {
             StatusPillBadge(
-                text: sampler.componentPowerError ?? "正在等待分项数据更新…",
+                text: sampler.componentPowerError ?? L("正在等待分项数据更新…"),
                 systemImage: "clock.badge.exclamationmark",
                 tint: .bbAmber
             )
@@ -957,7 +970,7 @@ private struct ComponentBreakdownCard: View {
         let isTinyActive = value >= 0.005 && value < 0.05
         let formattedWatts = isTinyActive ? "< 0.1 W" : String(format: "%.1f W", value)
         let readoutText: String = {
-            if !sampleFresh { return "等待读数" }
+            if !sampleFresh { return L("等待读数") }
             if !measured { return "—" }
             if percentVisible {
                 if isTinyActive && roundedPercent == 0 {
@@ -1012,7 +1025,7 @@ private struct ProcessAttributionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "高耗电应用", systemImage: "flame.fill", tint: .bbAmber) {
+            SectionHeader(title: L("高耗电应用"), systemImage: "flame.fill", tint: .bbAmber) {
                 HStack(spacing: 8) {
                     statusPill
                     Button {
@@ -1025,8 +1038,8 @@ private struct ProcessAttributionCard: View {
                     .adaptiveGlassButton()
                     .controlSize(.small)
                     .disabled(!monitor.isActive)
-                    .help("立即刷新当前应用功耗归因")
-                    .accessibilityLabel("刷新高耗电应用")
+                    .help(L("立即刷新当前应用功耗归因"))
+                    .accessibilityLabel(L("刷新高耗电应用"))
                 }
             }
 
@@ -1046,13 +1059,13 @@ private struct ProcessAttributionCard: View {
     private var statusPill: some View {
         switch monitor.state {
         case .idle:
-            StatusPillBadge(text: "按需暂停", tint: .secondary)
+            StatusPillBadge(text: L("按需暂停"), tint: .secondary)
         case .sampling:
-            StatusPillBadge(text: "采集中…", tint: .bbAmber, showDot: true)
+            StatusPillBadge(text: L("采集中…"), tint: .bbAmber, showDot: true)
         case .ready(_, let hasKernelEnergy, let windowSeconds, _):
             let sec = max(1, Int(windowSeconds.rounded()))
             StatusPillBadge(
-                text: hasKernelEnergy ? "近 \(sec) 秒均值" : "CPU · 近 \(sec) 秒",
+                text: hasKernelEnergy ? Lf("近 %d 秒均值", sec) : Lf("CPU · 近 %d 秒", sec),
                 tint: .bbMint,
                 showDot: true
             )
@@ -1062,9 +1075,9 @@ private struct ProcessAttributionCard: View {
     private var footnoteText: String {
         switch monitor.state {
         case .ready(_, false, _, _):
-            return "仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开「功耗」页即停。"
+            return L("仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开「功耗」页即停。")
         default:
-            return "仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开即停。"
+            return L("仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开即停。")
         }
     }
 
@@ -1090,10 +1103,10 @@ private struct ProcessAttributionCard: View {
                 ProgressView()
                     .controlSize(.small)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("正在采样当前应用功耗…")
+                    Text(L("正在采样当前应用功耗…"))
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
-                    Text("无需管理员权限，约 1.5 秒后首次评估，9 秒内平滑稳定")
+                    Text(L("无需管理员权限，约 1.5 秒后首次评估，9 秒内平滑稳定"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1122,13 +1135,13 @@ private struct ProcessAttributionCard: View {
                     HStack(spacing: 11) {
                         BrandSymbol(systemImage: "checkmark.circle.fill", tint: .bbMint, size: 28)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("当前无高耗电应用")
+                            Text(L("当前无高耗电应用"))
                                 .font(BBType.bodyMedium)
                                 .foregroundStyle(Color.bbInk)
                             Text(
                                 hasKernelEnergy
-                                    ? "最近 \(sec) 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒"
-                                    : "最近 \(sec) 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用"
+                                    ? Lf("最近 %d 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒", sec)
+                                    : Lf("最近 %d 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用", sec)
                             )
                                 .font(BBType.caption)
                                 .foregroundStyle(.secondary)
@@ -1216,7 +1229,7 @@ private struct ProcessAttributionCard: View {
                         .font(BBType.micro.monospacedDigit())
                         .foregroundStyle(.secondary)
                 } else if consumer.triggerReason == .highWakeups {
-                    Text("\(Int(consumer.wakeupsPerSecond.rounded())) 次/秒")
+                    Text(Lf("%d 次/秒", Int(consumer.wakeupsPerSecond.rounded())))
                         .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(isHeavy ? Color.orange : Color.bbInk)
                     Text(String(format: "CPU %.0f%%", consumer.cpuPercent))
@@ -1236,27 +1249,27 @@ private struct ProcessAttributionCard: View {
     private func rowSubtitle(_ consumer: ProcessEnergyConsumer, showsWatts: Bool) -> String? {
         var parts: [String] = []
         if consumer.isSystemProcess {
-            parts.append("系统进程")
+            parts.append(L("系统进程"))
         }
         switch consumer.triggerReason {
         case .highPower:
             break
         case .highCPU:
             if !consumer.isSystemProcess {
-                parts.append("持续高 CPU")
+                parts.append(L("持续高 CPU"))
             }
         case .highWakeups:
             if showsWatts {
-                parts.append("高频唤醒 · \(Int(consumer.wakeupsPerSecond.rounded())) 次/秒")
+                parts.append(Lf("高频唤醒 · %d 次/秒", Int(consumer.wakeupsPerSecond.rounded())))
             } else {
-                parts.append("高频唤醒")
+                parts.append(L("高频唤醒"))
             }
         }
         if consumer.processCount > 1 {
-            parts.append("共 \(consumer.processCount) 个进程")
+            parts.append(Lf("共 %d 个进程", consumer.processCount))
         }
         if consumer.triggerReason != .highWakeups, consumer.wakeupsPerSecond >= 400 {
-            parts.append("\(Int(consumer.wakeupsPerSecond.rounded())) 次唤醒/秒")
+            parts.append(Lf("%d 次唤醒/秒", Int(consumer.wakeupsPerSecond.rounded())))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -1269,40 +1282,62 @@ private struct PowerDiagnosticsSection: View {
 
     var body: some View {
         ProductDisclosure {
-            SectionHeader(title: "电源诊断", systemImage: "dial.min.fill", tint: .bbTeal)
+            SectionHeader(title: L("电源诊断"), systemImage: "dial.min.fill", tint: .bbTeal)
         } content: {
             VStack(alignment: .leading, spacing: 12) {
                 LazyVGrid(
                     columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
                     spacing: 8
                 ) {
-                    MetricWellCell(title: "电池电压", value: sampler.currentVoltage > 0 ? String(format: "%.2f V", sampler.currentVoltage / 1_000) : "—", tint: .bbBlue)
+                    MetricWellCell(title: L("电池电压"), value: sampler.currentVoltage > 0 ? String(format: "%.2f V", sampler.currentVoltage / 1_000) : "—", tint: .bbBlue)
                     MetricWellCell(
-                        title: "瞬时电流",
+                        title: L("瞬时电流"),
                         value: (sampler.currentSourceKnown && sampler.currentVoltage > 0)
                             ? String(format: "%.0f mA", sampler.currentAmperage) : "—",
                         tint: .bbBlue
                     )
                     MetricWellCell(
-                        title: "电池温度",
+                        title: L("电池温度"),
                         value: sampler.temperatureMetric.value.map { String(format: "%.1f°C", $0) } ?? "—",
                         tint: .bbAmber
                     )
-                    MetricWellCell(title: "适配器输入功率", value: adapterInputText, tint: .bbAmber)
-                    MetricWellCell(title: "适配器额定功率", value: adapterWattsText, tint: .bbTeal)
-                    MetricWellCell(title: "充电协议", value: sampler.currentInfo?.adapterProtocol ?? "—", tint: .bbTeal)
+                    let handshake = (sampler.currentSourceKnown && sampler.currentExternalConnected)
+                        ? sampler.currentInfo?.adapterDetails
+                        : nil
+                    MetricWellCell(title: L("适配器输入功率"), value: adapterInputText, tint: .bbAmber)
+                    MetricWellCell(
+                        title: handshake?.negotiatedWithWattsLabel != nil ? L("当前握手") : L("适配器额定功率"),
+                        value: handshake?.negotiatedWithWattsLabel ?? adapterWattsText,
+                        tint: .bbTeal
+                    )
+                    if let portLabel = handshake?.portLabel {
+                        MetricWellCell(title: L("供电接口"), value: portLabel, tint: .bbBlue)
+                    }
+                    MetricWellCell(
+                        title: L("握手协议"),
+                        value: (handshake?.protocolName ?? sampler.currentInfo?.adapterProtocol).map { L($0) } ?? "—",
+                        tint: .bbTeal
+                    )
                 }
 
-                Text("数据质量")
+                if let handshake = (sampler.currentSourceKnown && sampler.currentExternalConnected)
+                    ? sampler.currentInfo?.adapterDetails
+                    : nil,
+                   handshake.supportedOptions.count >= 2
+                {
+                    AdapterPowerOptionsDisclosure(details: handshake)
+                }
+
+                Text(L("数据质量"))
                     .font(BBType.captionMedium)
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
 
                 VStack(spacing: 8) {
-                    qualityRow("整机功耗", metric: sampler.loadMetric, valueText: loadQualityValue)
-                    qualityRow("电源输入", metric: sampler.inputPowerMetric, valueText: adapterInputText)
-                    qualityRow("电池功率", metric: sampler.batteryPowerMetric, valueText: batteryPowerQualityValue)
-                    qualityRow("电池温度", metric: sampler.temperatureMetric, valueText: temperatureQualityValue)
+                    qualityRow(L("整机功耗"), metric: sampler.loadMetric, valueText: loadQualityValue)
+                    qualityRow(L("电源输入"), metric: sampler.inputPowerMetric, valueText: adapterInputText)
+                    qualityRow(L("电池功率"), metric: sampler.batteryPowerMetric, valueText: batteryPowerQualityValue)
+                    qualityRow(L("电池温度"), metric: sampler.temperatureMetric, valueText: temperatureQualityValue)
                 }
             }
             .padding(.top, 10)
@@ -1343,11 +1378,11 @@ private struct PowerDiagnosticsSection: View {
                 }
                 if metric.availability == .available {
                     StatusPillBadge(
-                        text: metric.isEstimated ? "估算" : "实测",
+                        text: metric.isEstimated ? L("估算") : L("实测"),
                         tint: metric.isEstimated ? .bbAmber : .bbMint
                     )
                 } else {
-                    StatusPillBadge(text: "不可用", tint: .secondary)
+                    StatusPillBadge(text: L("不可用"), tint: .secondary)
                 }
                 Spacer()
                 Text(qualityTimingText(metric))
@@ -1363,7 +1398,7 @@ private struct PowerDiagnosticsSection: View {
         let stableSeconds = Int(metric.stableFor(asOf: Date()))
         let stable = stableSeconds < 60 ? "\(stableSeconds)s" : "\(stableSeconds / 60)m"
         let readTime = metric.readAt.formatted(.dateTime.hour().minute().second())
-        return "读取于 \(readTime) · \(stable) 未变"
+        return Lf("读取于 %@ · %@ 未变", readTime, stable)
     }
 
     private var adapterWattsText: String {
@@ -1400,7 +1435,7 @@ struct AdvancedSamplingCard: View {
                 BrandSymbol(systemImage: stateIcon(state), tint: stateTint(state), size: 32)
                     .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("高级采样")
+                    Text(L("高级采样"))
                         .font(BBType.cardTitle)
                         .foregroundStyle(Color.bbInk)
                     Text(stateSubtitle(state))
@@ -1431,7 +1466,7 @@ struct AdvancedSamplingCard: View {
             if case .needsUpdate = state {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
-                    Text("后台辅助服务需要更新；再次开启高级采样或合盖继续运行时会请求管理员授权。").font(BBType.caption)
+                    Text(L("后台辅助服务需要更新；再次开启高级采样或合盖继续运行时会请求管理员授权。")).font(BBType.caption)
                 }
                 .foregroundStyle(.orange)
                 .productWell(tint: .orange, padding: 10)
@@ -1445,7 +1480,7 @@ struct AdvancedSamplingCard: View {
                         .font(BBType.caption)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button("重试") {
+                    Button(L("重试")) {
                         Task { @MainActor in
                             await sampler.setAdvancedSamplingEnabled(true)
                         }
@@ -1458,7 +1493,7 @@ struct AdvancedSamplingCard: View {
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
             }
 
-            Text("开启后，查看「功耗」页时自动采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。")
+            Text(L("开启后，查看「功耗」页时自动采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。"))
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1466,7 +1501,7 @@ struct AdvancedSamplingCard: View {
             if showRemovalControl {
                 let hasLegacy = sampler.hasLegacyHelperInstalled
                 let statusBadgeText: String = if hasLegacy {
-                    state == .disabled ? "存在旧版残留" : "\(state.label) · 含旧版残留"
+                    state == .disabled ? L("存在旧版残留") : Lf("%@ · 含旧版残留", state.label)
                 } else {
                     state.label
                 }
@@ -1475,7 +1510,7 @@ struct AdvancedSamplingCard: View {
                 Divider().opacity(0.4)
 
                 HStack(spacing: 8) {
-                    Text("辅助服务状态")
+                    Text(L("辅助服务状态"))
                         .font(BBType.captionMedium)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1484,13 +1519,13 @@ struct AdvancedSamplingCard: View {
 
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(hasLegacy ? "旧版后台辅助服务残留" : "后台辅助服务")
+                        Text(hasLegacy ? L("旧版后台辅助服务残留") : L("后台辅助服务"))
                             .font(BBType.captionMedium)
                             .foregroundStyle(Color.bbInk)
                         Text(
                             hasLegacy
-                                ? "检测到旧版 BatteryBar 后台服务残留，点击右侧按钮可一并移除"
-                                : "高级采样与「休眠控制 · 合盖继续运行」共用此后台服务；移除需管理员授权，移除前将自动停止合盖继续运行"
+                                ? L("检测到旧版 BatteryBar 后台服务残留，点击右侧按钮可一并移除")
+                                : L("高级采样与「休眠控制 · 合盖继续运行」共用此后台服务；移除需管理员授权，移除前将自动停止合盖继续运行")
                         )
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
@@ -1503,7 +1538,7 @@ struct AdvancedSamplingCard: View {
                         HStack(spacing: 5) {
                             Image(systemName: "trash")
                                 .font(.system(size: 10.5, weight: .semibold))
-                            Text("移除辅助服务…")
+                            Text(L("移除辅助服务…"))
                         }
                     }
                     .adaptiveGlassButton(tint: sampler.isHelperInstalled ? .red : nil)
@@ -1515,16 +1550,16 @@ struct AdvancedSamplingCard: View {
         }
         .productCard(accent: stateTint(state))
         .animation(reduceMotion ? nil : ProductMotion.reveal, value: state)
-        .alert("移除辅助服务", isPresented: $confirmRemoveHelper) {
-            Button("移除", role: .destructive) {
+        .alert(L("移除辅助服务"), isPresented: $confirmRemoveHelper) {
+            Button(L("移除"), role: .destructive) {
                 Task { @MainActor in await sampler.removeHelperService() }
             }
-            Button("取消", role: .cancel) {}
+            Button(L("取消"), role: .cancel) {}
         } message: {
             Text(
                 sampler.hasLegacyHelperInstalled
-                    ? "移除辅助服务需要一次管理员授权，将同时清理旧版 BatteryBar 与当前版本的后台服务，并先停止进行中的合盖继续运行。移除后，再次开启高级采样或合盖继续运行时需要重新安装。"
-                    : "移除辅助服务需要一次管理员授权，移除前会自动停止进行中的合盖继续运行并恢复系统默认休眠。移除后，再次开启高级采样或合盖继续运行时需要重新安装。"
+                    ? L("移除辅助服务需要一次管理员授权，将同时清理旧版 BatteryBar 与当前版本的后台服务，并先停止进行中的合盖继续运行。移除后，再次开启高级采样或合盖继续运行时需要重新安装。")
+                    : L("移除辅助服务需要一次管理员授权，移除前会自动停止进行中的合盖继续运行并恢复系统默认休眠。移除后，再次开启高级采样或合盖继续运行时需要重新安装。")
             )
         }
     }
@@ -1560,12 +1595,12 @@ struct AdvancedSamplingCard: View {
 
     private func stateSubtitle(_ state: HelperLifecycleState) -> String {
         switch state {
-        case .disabled: "未开启 · 基础监控照常运行"
-        case .starting: "正在准备后台服务…"
-        case .removing: "正在移除后台服务…"
-        case .enabled: "已开启 · 查看功耗页时按需采样"
-        case .needsUpdate: "后台服务需要更新，开启时将自动升级"
-        case .error: "上次启动未成功，可点击重试"
+        case .disabled: L("未开启 · 基础监控照常运行")
+        case .starting: L("正在准备后台服务…")
+        case .removing: L("正在移除后台服务…")
+        case .enabled: L("已开启 · 查看功耗页时按需采样")
+        case .needsUpdate: L("后台服务需要更新，开启时将自动升级")
+        case .error: L("上次启动未成功，可点击重试")
         }
     }
 }

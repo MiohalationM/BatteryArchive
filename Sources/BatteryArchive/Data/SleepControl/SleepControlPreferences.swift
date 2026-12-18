@@ -14,17 +14,17 @@ enum SleepControlMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .preventIdle: "保持唤醒"
-        case .keepDisplayOn: "屏幕常亮"
-        case .keepAwakeClosedLid: "合盖不休眠"
+        case .preventIdle: L("保持唤醒")
+        case .keepDisplayOn: L("屏幕常亮")
+        case .keepAwakeClosedLid: L("合盖不休眠")
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .preventIdle: "保持唤醒"
-        case .keepDisplayOn: "屏幕常亮"
-        case .keepAwakeClosedLid: "合盖不休眠"
+        case .preventIdle: L("保持唤醒")
+        case .keepDisplayOn: L("屏幕常亮")
+        case .keepAwakeClosedLid: L("合盖不休眠")
         }
     }
 
@@ -53,11 +53,11 @@ enum SleepControlMode: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .preventIdle:
-            "开盖防止休眠，屏幕可自动息屏"
+            L("开盖防止休眠，屏幕可自动息屏")
         case .keepDisplayOn:
-            "开盖防止休眠，屏幕保持常亮"
+            L("开盖防止休眠，屏幕保持常亮")
         case .keepAwakeClosedLid:
-            "插电或离电合盖均不休眠，屏幕按当前策略息屏或常亮"
+            L("插电或离电合盖均不休眠，屏幕按当前策略息屏或常亮")
         }
     }
 
@@ -89,8 +89,8 @@ enum QuickWakeMode: String, CaseIterable, Identifiable, Sendable {
     var shortLabel: String { sleepControlMode.shortLabel }
     var screenLabel: String {
         switch self {
-        case .preventIdle: "允许息屏"
-        case .keepDisplayOn: "保持常亮"
+        case .preventIdle: L("允许息屏")
+        case .keepDisplayOn: L("保持常亮")
         }
     }
     var symbolName: String { sleepControlMode.symbolName }
@@ -122,25 +122,25 @@ enum WakeDuration: Int, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .indefinite: "持续开启"
-        case .fifteenMinutes: "15 分钟"
-        case .halfHour: "30 分钟"
-        case .oneHour: "1 小时"
-        case .twoHours: "2 小时"
-        case .fourHours: "4 小时"
-        case .eightHours: "8 小时"
+        case .indefinite: L("持续开启")
+        case .fifteenMinutes: L("15 分钟")
+        case .halfHour: L("30 分钟")
+        case .oneHour: L("1 小时")
+        case .twoHours: L("2 小时")
+        case .fourHours: L("4 小时")
+        case .eightHours: L("8 小时")
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .indefinite: "常开"
-        case .fifteenMinutes: "15分"
-        case .halfHour: "30分"
-        case .oneHour: "1小时"
-        case .twoHours: "2小时"
-        case .fourHours: "4小时"
-        case .eightHours: "8小时"
+        case .indefinite: L("常开")
+        case .fifteenMinutes: L("15分")
+        case .halfHour: L("30分")
+        case .oneHour: L("1小时")
+        case .twoHours: L("2小时")
+        case .fourHours: L("4小时")
+        case .eightHours: L("8小时")
         }
     }
 }
@@ -210,22 +210,22 @@ enum SleepControlPowerScope: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .batteryAndAC: "插电与离电"
-        case .acOnly: "仅外接电源"
+        case .batteryAndAC: L("插电与离电")
+        case .acOnly: L("仅外接电源")
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .batteryAndAC: "不限电源"
-        case .acOnly: "仅插电"
+        case .batteryAndAC: L("不限电源")
+        case .acOnly: L("仅插电")
         }
     }
 
     var detail: String {
         switch self {
-        case .batteryAndAC: "插电或电池供电时均可使用，离电低电量时仍受自动保护。"
-        case .acOnly: "仅连接外接电源时允许运行，拔电后立即恢复系统默认休眠。"
+        case .batteryAndAC: L("插电或电池供电时均可使用，离电低电量时仍受自动保护。")
+        case .acOnly: L("仅连接外接电源时允许运行，拔电后立即恢复系统默认休眠。")
         }
     }
 }

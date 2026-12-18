@@ -313,8 +313,8 @@ struct HelperInstaller: Sendable {
             installPath,
             plistPath,
             plistContent,
-            forClosedLid ? "\(AppBrand.displayName)需要安装后台辅助服务以启用合盖不休眠"
-                : "\(AppBrand.displayName)需要安装后台辅助服务以读取 CPU/GPU 分项功耗",
+            forClosedLid ? Lf("%@需要安装后台辅助服务以启用合盖不休眠", AppBrand.displayName)
+                : Lf("%@需要安装后台辅助服务以读取 CPU/GPU 分项功耗", AppBrand.displayName),
             expectedSourceSHA256,
             Self.installShellScript,
         ]
@@ -377,7 +377,7 @@ struct HelperInstaller: Sendable {
             "system/\(Self.legacyHelperIdentifier)",
             legacyInstallPath,
             legacyPlistPath,
-            "\(AppBrand.displayName)需要移除后台服务",
+            Lf("%@需要移除后台服务", AppBrand.displayName),
         ]
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice

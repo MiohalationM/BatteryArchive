@@ -266,7 +266,7 @@ final class NotificationManager {
                 sleepTimerExpiredEnabled = false
                 defaults.set(false, forKey: Key.sleepTimerExpired)
             }
-            lastErrorMessage = "系统通知权限已被拒绝，请在系统设置中允许后重试"
+            lastErrorMessage = L("系统通知权限已被拒绝，请在系统设置中允许后重试")
         } else if permissionValid {
             lastErrorMessage = nil
         }
@@ -290,7 +290,7 @@ final class NotificationManager {
         case .denied:
             // 不假装已经开启：保持真实关闭并给出系统设置入口
             applyLowBattery(false)
-            lastErrorMessage = "系统通知权限被拒绝，无法开启低电量提醒；请在系统设置中允许后重试"
+            lastErrorMessage = L("系统通知权限被拒绝，无法开启低电量提醒；请在系统设置中允许后重试")
         case .notDetermined:
             let finalState = await requestAuthorizationAndReadState()
             guard revision == lowBatteryRevision else { return }
@@ -299,7 +299,7 @@ final class NotificationManager {
                 applyLowBattery(true)
             } else {
                 applyLowBattery(false)
-                lastErrorMessage = "未获得有效的系统通知权限，低电量提醒保持关闭"
+                lastErrorMessage = L("未获得有效的系统通知权限，低电量提醒保持关闭")
             }
         default:
             applyLowBattery(true)
@@ -321,7 +321,7 @@ final class NotificationManager {
         switch currentState {
         case .denied:
             applyFullCharge(false)
-            lastErrorMessage = "系统通知权限被拒绝，无法开启充电目标提醒；请在系统设置中允许后重试"
+            lastErrorMessage = L("系统通知权限被拒绝，无法开启充电目标提醒；请在系统设置中允许后重试")
         case .notDetermined:
             let finalState = await requestAuthorizationAndReadState()
             guard revision == fullChargeRevision else { return }
@@ -330,7 +330,7 @@ final class NotificationManager {
                 applyFullCharge(true)
             } else {
                 applyFullCharge(false)
-                lastErrorMessage = "未获得有效的系统通知权限，充电目标提醒保持关闭"
+                lastErrorMessage = L("未获得有效的系统通知权限，充电目标提醒保持关闭")
             }
         default:
             applyFullCharge(true)
@@ -352,7 +352,7 @@ final class NotificationManager {
         switch currentState {
         case .denied:
             applySleepTimerExpired(false)
-            lastErrorMessage = "系统通知权限被拒绝，无法开启休眠定时到期提醒；请在系统设置中允许后重试"
+            lastErrorMessage = L("系统通知权限被拒绝，无法开启休眠定时到期提醒；请在系统设置中允许后重试")
         case .notDetermined:
             let finalState = await requestAuthorizationAndReadState()
             guard revision == sleepTimerExpiredRevision else { return }
@@ -361,7 +361,7 @@ final class NotificationManager {
                 applySleepTimerExpired(true)
             } else {
                 applySleepTimerExpired(false)
-                lastErrorMessage = "未获得有效的系统通知权限，休眠定时到期提醒保持关闭"
+                lastErrorMessage = L("未获得有效的系统通知权限，休眠定时到期提醒保持关闭")
             }
         default:
             applySleepTimerExpired(true)
@@ -435,8 +435,8 @@ final class NotificationManager {
         guard !lowBatteryDeliveryInFlight else { return }
         lowBatteryDeliveryInFlight = true
         let request = makeRequest(
-            title: "电池电量低",
-            body: "电池电量剩余 \(BatteryLevelPresentation.percent(level))%，请连接充电器",
+            title: L("电池电量低"),
+            body: Lf("电池电量剩余 %d%%，请连接充电器", BatteryLevelPresentation.percent(level)),
             identifier: "low-battery",
             category: "LOW_BATTERY"
         )
@@ -457,8 +457,8 @@ final class NotificationManager {
     func sendChargeTargetReached(level: Double, targetPercent: Int) {
         guard !fullChargeDeliveryInFlight else { return }
         fullChargeDeliveryInFlight = true
-        let title = targetPercent >= 100 ? "电池已充满" : "已达到充电目标"
-        let body = "已达到系统设定的 \(targetPercent)% 目标（当前 \(BatteryLevelPresentation.percent(level))%），可以拔掉充电器"
+        let title = targetPercent >= 100 ? L("电池已充满") : L("已达到充电目标")
+        let body = Lf("已达到系统设定的 %d%% 目标（当前 %d%%），可以拔掉充电器", targetPercent, BatteryLevelPresentation.percent(level))
         let request = makeRequest(
             title: title,
             body: body,

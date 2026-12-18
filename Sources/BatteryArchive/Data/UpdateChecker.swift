@@ -124,13 +124,13 @@ enum UpdateCheckError: Error, Equatable, Sendable {
     var userMessage: String {
         switch self {
         case .networkUnavailable:
-            return "无法连接到 GitHub，请检查网络连接后重试。"
+            return L("无法连接到 GitHub，请检查网络连接后重试。")
         case .rateLimited:
-            return "GitHub 接口请求频率暂时受限，请稍后再试或直接前往 Releases 页面查看。"
+            return L("GitHub 接口请求频率暂时受限，请稍后再试或直接前往 Releases 页面查看。")
         case .httpStatus(let code):
-            return "检查更新失败（HTTP \(code)），请稍后再试或直接打开 Releases 页面。"
+            return Lf("检查更新失败（HTTP %d），请稍后再试或直接打开 Releases 页面。", code)
         case .invalidPayload, .untrustedDownloadURL:
-            return "解析版本信息失败，请直接前往 GitHub Releases 页面查看最新版本。"
+            return L("解析版本信息失败，请直接前往 GitHub Releases 页面查看最新版本。")
         }
     }
 }

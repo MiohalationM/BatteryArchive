@@ -36,6 +36,9 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 cp "$BUILD_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/"
 cp "$ICON_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/$ICON_RESOURCE_NAME.icns"
 mkdir -p "$APP_BUNDLE/Contents/Resources/en.lproj" "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj"
+if [ -f "$ICON_DIR/en.lproj/Localizable.strings" ]; then
+    cp "$ICON_DIR/en.lproj/Localizable.strings" "$APP_BUNDLE/Contents/Resources/en.lproj/Localizable.strings"
+fi
 printf '%s\n' '"CFBundleName" = "BatteryArchive";' '"CFBundleDisplayName" = "BatteryArchive";' \
     > "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"
 printf '%s\n' '"CFBundleName" = "BatteryArchive";' '"CFBundleDisplayName" = "BatteryArchive";' \
@@ -70,6 +73,11 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
     <string>$ICON_RESOURCE_NAME</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundleVersion</key>
     <string>$APP_BUILD</string>
     <key>CFBundleShortVersionString</key>

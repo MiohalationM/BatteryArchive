@@ -81,15 +81,22 @@ final class BatteryReader: @unchecked Sendable {
         static let empty = ReadingProvenance()
     }
 
-    /// 适配器额定信息在插拔之间基本不变；缓存可避免每秒重复遍历三类 IORegistry 服务。
+    /// 适配器信息缓存：5 秒短 TTL 避免每次都遍历 IORegistry，同时确保 PD 延迟握手（如 5V→20V 升压）迅速收敛。
     private let adapterCacheLock = NSLock()
     private var adapterCache: (value: AdapterInfo, checkedAt: Date)?
-    private let adapterCacheTTL: TimeInterval = 30
+    private let adapterCacheTTL: TimeInterval = 5
     /// 零特权 AppleSMC 1Hz 实时功率传感器（PSTR / PDTR），不可用时平滑回退 IORegistry。
     private let smcReader = SMCReader()
     /// IORegistry 1Hz 硬件累加器差分追踪器（SMC 不可用时的精准回退通道）。
     private let accumulatorLock = NSLock()
     private var systemLoadAccumulator = SystemLoadAccumulatorTracker()
+
+    /// 电源事件或插拔切换后主动失效适配器缓存，确保换口（如 USB-C ↔ MagSafe 3）即时刷新。
+    func invalidateAdapterCache() {
+        adapterCacheLock.lock()
+        adapterCache = nil
+        adapterCacheLock.unlock()
+    }
 
     /// 休眠前重置硬件累加器基线，避免唤醒后跨休眠产生无效差分。
     func resetPowerAccumulators() {
@@ -399,7 +406,8 @@ final class BatteryReader: @unchecked Sendable {
                 adapterProtocol: adapter.protocolName,
                 nominalCapacity: nominalCap,
                 designCycleCount: designCycles,
-                maxCapacityIsEstimated: fullChargeCapInfo.isEstimated
+                maxCapacityIsEstimated: fullChargeCapInfo.isEstimated,
+                adapterDetails: adapter.handshake
             ),
             provenance
         )
@@ -620,21 +628,30 @@ final class BatteryReader: @unchecked Sendable {
 
     // MARK: - 电源适配器 / 充电协议
 
-    /// 电源适配器信息（仅保留界面真实展示的额定功率与充电协议）
+    /// 电源适配器信息（含物理接口、精确协议版本、当前握手档位与支持档位列表）
     struct AdapterInfo {
         let watts: Double           // 适配器额定功率 (W)
-        let protocolName: String    // 充电协议: "USB-PD", "USB-PD 2.0", "USB-PD 3.0", "未知", "未连接"
+        let protocolName: String    // 充电协议: "USB-PD 3.0", "USB-PD 3.1 EPR", "Type-C", "未知", "未连接"
+        let handshake: AdapterHandshakeDetails?
     }
 
     /// 读取电源适配器/充电协议信息。
-    /// Apple Silicon 上 AppleSmartBattery 节点携带 AdapterDetails 字典
-    /// （含 Watts/AdapterVoltage/Current）和 FedDetails（PD 协议版本）。
+    /// 优先通过 `AdapterProtocolReader` 融合 `IOPortFeaturePowerSource`（MagSafe 3 / USB-C 端口、
+    /// 当前胜出档位、PDO 列表与 E-Marker）和 `AppleSmartBattery`（修正 0-based `FedPdSpecRevision`）。
     func readAdapterInfo() -> AdapterInfo {
         readAdapterInfo(smartBatteryService: 0, isConnected: nil)
     }
 
     private func readAdapterInfo(smartBatteryService: io_registry_entry_t, isConnected: Bool?) -> AdapterInfo {
-        // 方式1: AppleSmartBattery（实测含 AdapterDetails 和 FedDetails；禁止扁平回退读取电池自身 Voltage/Amperage）
+        if let handshake = AdapterProtocolReader.readCurrentHandshake(smartBatteryService: smartBatteryService) {
+            return AdapterInfo(
+                watts: handshake.ratedWatts,
+                protocolName: handshake.protocolName,
+                handshake: handshake
+            )
+        }
+
+        // 方式1: AppleSmartBattery（旧节点回退；禁止扁平回退读取电池自身 Voltage/Amperage）
         // 复用调用方已打开的服务句柄，避免重复 IOServiceGetMatchingService。
         if smartBatteryService != 0 {
             if let info = extractAdapterDetails(from: smartBatteryService, allowFlatFallback: false) {
@@ -672,7 +689,8 @@ final class BatteryReader: @unchecked Sendable {
         let pluggedIn = isConnected ?? (readPowerSource()?.isPluggedIn == true)
         return AdapterInfo(
             watts: 0,
-            protocolName: pluggedIn ? "未知" : "未连接"
+            protocolName: pluggedIn ? L("未知") : L("未连接"),
+            handshake: nil
         )
     }
 
@@ -681,7 +699,7 @@ final class BatteryReader: @unchecked Sendable {
             adapterCacheLock.lock()
             adapterCache = nil
             adapterCacheLock.unlock()
-            return AdapterInfo(watts: 0, protocolName: "未连接")
+            return AdapterInfo(watts: 0, protocolName: L("未连接"), handshake: nil)
         }
 
         adapterCacheLock.lock()
@@ -714,10 +732,11 @@ final class BatteryReader: @unchecked Sendable {
                     .takeRetainedValue() as? [[String: Any]],
                    let firstFed = fedDetails.first(where: { ($0["FedPdSpecRevision"] as? Int ?? 0) > 0 }),
                    let pdRev = firstFed["FedPdSpecRevision"] as? Int {
-                    protocolName = pdRev >= 3 ? "USB-PD 3.0" : (pdRev >= 2 ? "USB-PD 2.0" : "USB-PD")
+                    // FedPdSpecRevision 为 USB-PD 报文头 0-based 编码：1=PD 2.0, 2=PD 3.0, 3=PD 3.1
+                    protocolName = pdRev >= 3 ? "USB-PD 3.1" : (pdRev == 2 ? "USB-PD 3.0" : "USB-PD 2.0")
                 }
                 batteryReaderLogger.info("Adapter: watts=\(watts), protocol=\(protocolName, privacy: .public)")
-                return AdapterInfo(watts: watts, protocolName: protocolName)
+                return AdapterInfo(watts: watts, protocolName: protocolName, handshake: nil)
             }
             batteryReaderLogger.info("Adapter: AdapterDetails dict exists but all values are 0")
         } else {
@@ -731,7 +750,7 @@ final class BatteryReader: @unchecked Sendable {
             ?? Double(readInt(service, "Watts") ?? 0)
         if watts > 0 {
             batteryReaderLogger.info("Adapter(flat): watts=\(watts)")
-            return AdapterInfo(watts: watts, protocolName: "未知")
+            return AdapterInfo(watts: watts, protocolName: L("未知"), handshake: nil)
         }
         return nil
     }

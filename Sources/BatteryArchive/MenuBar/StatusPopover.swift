@@ -37,6 +37,7 @@ enum CustomTimerTab: String, CaseIterable, Identifiable, Hashable {
     case clockTarget = "到时间"
 
     var id: Self { self }
+    var title: String { L(rawValue) }
 }
 
 struct StatusPopover: View {
@@ -49,6 +50,7 @@ struct StatusPopover: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let presentation = sampler.statePresentation
         let level: Double? = sampler.currentLevelKnown ? sampler.currentLevel : nil
         let effectivePolicy = sampler.chargePolicySnapshot.expiring(
@@ -95,9 +97,10 @@ struct StatusPopover: View {
                             .foregroundStyle(Color.bbInk)
                             .lineLimit(1)
                         Text(conciseDetail(presentation: presentation, target: target))
-                            .font(BBType.caption)
+                            .font(BBType.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.84)
                     }
                     Spacer(minLength: 6)
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
@@ -129,7 +132,7 @@ struct StatusPopover: View {
                     popoverRuntimeText(mode: presentation.mode, chargingGoal: chargingGoal)
                     Spacer(minLength: 6)
                     if let target {
-                        Text("上限 \(target)%")
+                        Text(Lf("上限 %d%%", target))
                             .font(BBType.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -156,7 +159,7 @@ struct StatusPopover: View {
                     HStack(spacing: 5) {
                         Image(systemName: "macwindow")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("打开概览")
+                        Text(L("打开概览"))
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
@@ -171,7 +174,7 @@ struct StatusPopover: View {
                     HStack(spacing: 5) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("功耗分析")
+                        Text(L("功耗分析"))
                             .font(.system(size: 12, weight: .medium))
                     }
                     .frame(maxWidth: .infinity)
@@ -189,7 +192,7 @@ struct StatusPopover: View {
                 }
                 .adaptiveCapsuleGlassButton()
                 .controlSize(.regular)
-                .accessibilityLabel("打开设置")
+                .accessibilityLabel(L("打开设置"))
             }
             .geometryGroup()
         }
@@ -202,6 +205,7 @@ struct StatusPopover: View {
             }
         }
         .environment(sampler)
+        .environment(\.locale, AppLanguagePreferences.shared.effectiveLocale)
     }
 
     private func headerBadge(
@@ -209,7 +213,7 @@ struct StatusPopover: View {
         level: Double?
     ) -> (text: String, icon: String?, tint: Color) {
         if presentation.mode == .battery, let level, BatteryLevelPresentation.percent(level) <= 20 {
-            return ("低电量", "exclamationmark.triangle.fill", .red)
+            return (L("低电量"), "exclamationmark.triangle.fill", .red)
         }
         if sampler.thermalLevel.mayThrottle {
             return (sampler.thermalLevel.compactPopoverBadge, sampler.thermalLevel.symbolName, sampler.thermalLevel.tint)
@@ -218,10 +222,10 @@ struct StatusPopover: View {
             return (session.compactModeLabel, session.mode.symbolName, .bbAmber)
         }
         if presentation.mode == .charging {
-            return ("充电中", nil, .bbAmber)
+            return (L("充电中"), nil, .bbAmber)
         }
         if presentation.mode == .unknown {
-            return ("读取中", nil, .secondary)
+            return (L("读取中"), nil, .secondary)
         }
         if let session = sleepControl.activeSession {
             return (session.compactModeLabel, session.mode.symbolName, .bbBlue)
@@ -229,7 +233,7 @@ struct StatusPopover: View {
         // 避免与下方主标题重复“电池供电 / 电源供电”，顶栏胶囊补充电池健康快览。
         let health = sampler.healthMetric
         if health.percent > 0 {
-            return ("健康 \(Int(health.percent.rounded()))%", "battery.100percent", .bbMint)
+            return (Lf("健康 %d%%", Int(health.percent.rounded())), "battery.100percent", .bbMint)
         }
         return (compactStateLabel(presentation.mode), nil, presentation.tint)
     }
@@ -238,16 +242,19 @@ struct StatusPopover: View {
     private func popoverRuntimeText(mode: PowerStatePresentation.Mode, chargingGoal: Int?) -> some View {
         if mode == .battery {
             if let estimate = sampler.dischargeEstimate ?? sampler.systemReportedEstimate {
-                let suffix = estimate.basis == .systemReported ? " · 系统估算" : ""
+                let baseText = Lf("预计可用 %@", UsageTimeFormat.duration(estimate.valueHours * 3_600))
+                let labelText = estimate.basis == .systemReported
+                    ? Lf("%@ · 系统估算", baseText)
+                    : baseText
                 Label(
-                    "预计可用 \(UsageTimeFormat.duration(estimate.valueHours * 3_600))\(suffix)",
+                    labelText,
                     systemImage: "clock"
                 )
                 .font(BBType.caption)
                 .foregroundStyle(Color.bbMint)
                 .lineLimit(1)
             } else {
-                Label("续航估算中", systemImage: "clock")
+                Label(L("续航估算中"), systemImage: "clock")
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)
             }
@@ -255,10 +262,14 @@ struct StatusPopover: View {
             if let estimate = sampler.preferredChargeEstimate,
                let goal = estimate.goalPercent {
                 let duration = UsageTimeFormat.duration(estimate.valueHours * 3_600)
-                let targetText = Int(goal) >= 100 ? "充满" : "达 \(Int(goal))%"
-                let suffix = estimate.basis == .systemReported ? " · 系统估算" : ""
+                let baseText = Int(goal) >= 100
+                    ? Lf("预计 %@ 后充满", duration)
+                    : Lf("预计 %@ 后达 %d%%", duration, Int(goal))
+                let labelText = estimate.basis == .systemReported
+                    ? Lf("%@ · 系统估算", baseText)
+                    : baseText
                 Label(
-                    "预计 \(duration) 后\(targetText)\(suffix)",
+                    labelText,
                     systemImage: "bolt.badge.clock"
                 )
                 .font(BBType.caption)
@@ -266,9 +277,9 @@ struct StatusPopover: View {
                 .lineLimit(1)
             } else {
                 let pendingText: String = if let chargingGoal, chargingGoal < 100 {
-                    "达 \(chargingGoal)% 时间估算中"
+                    Lf("达 %d%% 时间估算中", chargingGoal)
                 } else {
-                    "充满时间估算中"
+                    L("充满时间估算中")
                 }
                 Label(pendingText, systemImage: "bolt.badge.clock")
                     .font(BBType.caption)
@@ -276,26 +287,37 @@ struct StatusPopover: View {
                     .lineLimit(1)
             }
         } else if mode == .external {
-            Label("外接电源直供", systemImage: "powerplug.fill")
-                .font(BBType.caption)
+            let externalLabel: String = if let compact = sampler.currentInfo?.adapterDetails?.compactPopoverInlinePortPower {
+                Lf("外接电源直供 · %@", compact)
+            } else {
+                L("外接电源直供")
+            }
+            Label(externalLabel, systemImage: "powerplug.fill")
+                .font(BBType.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.88)
         }
     }
 
     private func conciseDetail(presentation: PowerStatePresentation, target: Int?) -> String {
         switch presentation.mode {
+        case .charging:
+            if let subtitle = sampler.currentInfo?.adapterDetails?.compactPopoverSubtitle {
+                return subtitle
+            }
+            return presentation.detail
         case .external:
             if sampler.currentChargingBehaviorObservation?.reason == .thermalProtection {
-                return "温度保护暂停充电"
+                return L("温度保护暂停充电")
             }
             if let behavior = sampler.currentChargingBehaviorObservation, behavior.state == .otherConfirmedPause {
                 return behavior.displayLabel
             }
             if let target, sampler.currentLevel.isFinite, sampler.currentLevel >= Double(target) {
-                return target == 100 ? "电池已充满 · 未充电" : "已达上限 \(target)% · 未充电"
+                return target == 100 ? L("电池已充满 · 未充电") : Lf("已达上限 %d%% · 未充电", target)
             }
-            return "电池当前未充电"
+            return L("电池当前未充电")
         default:
             return presentation.detail
         }
@@ -309,10 +331,10 @@ struct StatusPopover: View {
 
     private func compactStateLabel(_ mode: PowerStatePresentation.Mode) -> String {
         switch mode {
-        case .charging: "充电中"
-        case .battery: "电池供电"
-        case .external: "电源供电"
-        case .unknown: "读取中"
+        case .charging: L("充电中")
+        case .battery: L("电池供电")
+        case .external: L("电源供电")
+        case .unknown: L("读取中")
         }
     }
 }
@@ -325,12 +347,13 @@ private struct PopoverTelemetrySection: View {
     @Environment(UsageReportModel.self) private var reports
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let known = sampler.currentSourceKnown
         VStack(spacing: 3) {
             PopoverTelemetryRow(
                 icon: "waveform.path.ecg",
                 tint: .bbBlue,
-                label: "整机功耗",
+                label: L("整机功耗"),
                 value: known && sampler.currentPowerAvailable
                     ? String(format: "%.1f", sampler.currentWattage) : "—",
                 unit: known && sampler.currentPowerAvailable ? "W" : "",
@@ -340,7 +363,7 @@ private struct PopoverTelemetrySection: View {
                 PopoverTelemetryRow(
                     icon: "bolt.fill",
                     tint: .bbAmber,
-                    label: "电源输入",
+                    label: L("电源输入"),
                     value: sampler.currentAdapterInputAvailable
                         ? String(format: "%.1f", sampler.currentAdapterInputPower) : "—",
                     unit: sampler.currentAdapterInputAvailable ? "W" : "",
@@ -350,7 +373,7 @@ private struct PopoverTelemetrySection: View {
                 PopoverTelemetryRow(
                     icon: "battery.75percent",
                     tint: .bbMint,
-                    label: known ? "电池放出" : "电池功率",
+                    label: known ? L("电池放出") : L("电池功率"),
                     value: known && sampler.currentBatteryPowerAvailable
                         ? String(format: "%.1f", sampler.currentBatteryPower) : "—",
                     unit: known && sampler.currentBatteryPowerAvailable ? "W" : "",
@@ -361,7 +384,7 @@ private struct PopoverTelemetrySection: View {
             PopoverTelemetryRow(
                 icon: thermal.mayThrottle ? thermal.symbolName : "thermometer.medium",
                 tint: thermal.mayThrottle ? thermal.tint : .bbAmber,
-                label: "电池温度",
+                label: L("电池温度"),
                 value: sampler.currentTemperature.map { String(format: "%.1f", $0) } ?? "—",
                 unit: sampler.currentTemperature == nil ? "" : "°C",
                 badge: (
@@ -374,9 +397,9 @@ private struct PopoverTelemetrySection: View {
             PopoverTelemetryRow(
                 icon: "clock.fill",
                 tint: .bbMint,
-                label: "今日离电",
-                value: reports.displayTodayBatterySeconds.map { UsageTimeFormat.duration($0) } ?? "—",
-                unit: "",
+                label: L("今日离电"),
+                segments: reports.displayTodayBatterySeconds.map { UsageTimeFormat.durationSegments($0) }
+                    ?? [("—", "")],
                 action: requestOpenMainWindow.map { open in { open(.battery) } }
             )
         }
@@ -388,14 +411,50 @@ private struct PopoverTelemetryRow: View {
     let icon: String
     let tint: Color
     let label: String
-    let value: String
-    let unit: String
+    let segments: [(value: String, unit: String)]
     var badge: (text: String, tint: Color, emphasized: Bool)? = nil
-    var action: (() -> Void)?
+    var action: (() -> Void)? = nil
     var expanded: Bool? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
+
+    init(
+        icon: String,
+        tint: Color,
+        label: String,
+        value: String,
+        unit: String,
+        badge: (text: String, tint: Color, emphasized: Bool)? = nil,
+        action: (() -> Void)? = nil,
+        expanded: Bool? = nil
+    ) {
+        self.icon = icon
+        self.tint = tint
+        self.label = label
+        self.segments = [(value, unit)]
+        self.badge = badge
+        self.action = action
+        self.expanded = expanded
+    }
+
+    init(
+        icon: String,
+        tint: Color,
+        label: String,
+        segments: [(value: String, unit: String)],
+        badge: (text: String, tint: Color, emphasized: Bool)? = nil,
+        action: (() -> Void)? = nil,
+        expanded: Bool? = nil
+    ) {
+        self.icon = icon
+        self.tint = tint
+        self.label = label
+        self.segments = segments
+        self.badge = badge
+        self.action = action
+        self.expanded = expanded
+    }
 
     var body: some View {
         Group {
@@ -411,60 +470,70 @@ private struct PopoverTelemetryRow: View {
     }
 
     private var rowContent: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 20, height: 20)
-                .background(
-                    tint.opacity(hovered ? (scheme == .dark ? 0.24 : 0.18) : (scheme == .dark ? 0.16 : 0.11)),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-            Text(label)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Color.bbInk.opacity(hovered ? 0.98 : 0.84))
-                .lineLimit(1)
+        HStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 20, height: 20)
+                    .background(
+                        tint.opacity(hovered ? (scheme == .dark ? 0.24 : 0.18) : (scheme == .dark ? 0.16 : 0.11)),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                Text(label)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(Color.bbInk.opacity(hovered ? 0.98 : 0.84))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
             Spacer(minLength: 6)
-            if let badge {
-                HStack(spacing: 3.5) {
-                    if badge.emphasized {
-                        Circle()
-                            .fill(badge.tint)
-                            .frame(width: 4.5, height: 4.5)
+            HStack(spacing: 6) {
+                if let badge {
+                    HStack(spacing: 3.5) {
+                        if badge.emphasized {
+                            Circle()
+                                .fill(badge.tint)
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                        Text(badge.text)
+                            .font(.system(size: 10, weight: badge.emphasized ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
                     }
-                    Text(badge.text)
-                        .font(.system(size: 10, weight: badge.emphasized ? .semibold : .medium))
-                        .lineLimit(1)
+                    .foregroundStyle(badge.tint)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        badge.tint.opacity(
+                            badge.emphasized
+                                ? (scheme == .dark ? 0.20 : 0.12)
+                                : (scheme == .dark ? 0.14 : 0.085)
+                        ),
+                        in: Capsule()
+                    )
+                    .animation(reduceMotion ? nil : ProductMotion.selection, value: badge.text)
                 }
-                .foregroundStyle(badge.tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    badge.tint.opacity(
-                        badge.emphasized
-                            ? (scheme == .dark ? 0.20 : 0.12)
-                            : (scheme == .dark ? 0.14 : 0.085)
-                    ),
-                    in: Capsule()
-                )
-                .animation(reduceMotion ? nil : ProductMotion.selection, value: badge.text)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 2.5) {
-                Text(value)
-                    .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color.bbInk)
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(BBType.caption)
-                        .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 4.5) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        HStack(alignment: .firstTextBaseline, spacing: segments.count > 1 ? 1.5 : 2.5) {
+                            Text(segment.value)
+                                .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(Color.bbInk)
+                            if !segment.unit.isEmpty {
+                                Text(segment.unit)
+                                    .font(BBType.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
-            }
-            .fixedSize()
-            if action != nil {
-                Image(systemName: expanded == true ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color.secondary.opacity(hovered ? 0.85 : 0.28))
-                    .offset(x: hovered && !reduceMotion ? 1.5 : 0)
+                .fixedSize()
+                if action != nil {
+                    Image(systemName: expanded == true ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color.secondary.opacity(hovered ? 0.85 : 0.28))
+                        .offset(x: hovered && !reduceMotion ? 1.5 : 0)
+                }
             }
         }
         .padding(.horizontal, 6)
@@ -613,6 +682,7 @@ struct SleepControlPopoverSection: View {
     }
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let prefs = sleepControl.preferences
         let tick = sleepControl.displayClockTick
         let running = sleepControl.activeSession
@@ -646,7 +716,7 @@ struct SleepControlPopoverSection: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text("合盖期间留意散热，手动睡眠前请先关闭")
+                        Text(L("合盖期间留意散热，手动睡眠前请先关闭"))
                             .font(BBType.micro)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -730,27 +800,27 @@ struct SleepControlPopoverSection: View {
     ) -> some View {
         let iconTint: Color = running == nil && !isUnconfirmed ? .bbBlue : accent
         let primaryTitle: String = {
-            if isUnconfirmed { return "休眠恢复未确认" }
-            guard let running else { return "保持唤醒" }
+            if isUnconfirmed { return L("休眠恢复未确认") }
+            guard let running else { return L("保持唤醒") }
             return running.activeModeTitle
         }()
 
         let secondaryText: String = {
             if sleepControl.state == .starting || sleepControl.isClosedLidTransitionInFlight {
-                return "正在启用合盖不休眠…"
+                return L("正在启用合盖不休眠…")
             }
-            if sleepControl.state == .stopping { return "正在恢复默认休眠…" }
-            if isUnconfirmed { return "后台服务将自动重试" }
+            if sleepControl.state == .stopping { return L("正在恢复默认休眠…") }
+            if isUnconfirmed { return L("后台服务将自动重试") }
             guard let running else {
-                return "未开启"
+                return L("未开启")
             }
             if running.isTimed {
                 return running.remainingTimeLabel(at: tick, nowDate: sleepControl.currentDate)
             }
             if running.isClosedLidActive {
-                return "\(running.screenBehaviorLabel) · 持续开启"
+                return Lf("%@ · 持续开启", running.screenBehaviorLabel)
             }
-            return running.mode == .preventIdle ? "允许息屏 · 持续开启" : "持续开启"
+            return running.mode == .preventIdle ? Lf("%@ · 持续开启", L("允许息屏")) : L("持续开启")
         }()
 
         let toggleBinding = Binding<Bool>(
@@ -813,8 +883,8 @@ struct SleepControlPopoverSection: View {
             .buttonStyle(ProductPressStyle())
             .disabled(isBusy)
             .onHover { headerHovered = $0 }
-            .accessibilityLabel(running == nil ? "开启休眠控制" : "停止休眠控制")
-            .accessibilityHint("单次点击即可按默认零特权模式快速启停")
+            .accessibilityLabel(running == nil ? L("开启休眠控制") : L("停止休眠控制"))
+            .accessibilityHint(L("单次点击即可按默认零特权模式快速启停"))
 
             // 保持原生 NSSwitch 始终占位，忙态时仅覆盖居中 ProgressView，杜绝宽度差引起顶行横向跳动。
             ZStack {
@@ -824,7 +894,7 @@ struct SleepControlPopoverSection: View {
                     .controlSize(.small)
                     .opacity(isBusy ? 0 : 1)
                     .allowsHitTesting(!isBusy)
-                    .accessibilityLabel("休眠控制开关")
+                    .accessibilityLabel(L("休眠控制开关"))
                 if isBusy {
                     ProgressView()
                         .controlSize(.small)
@@ -869,7 +939,7 @@ struct SleepControlPopoverSection: View {
             .buttonStyle(ProductPressStyle())
             .geometryGroup()
             .onHover { chevronHovered = $0 }
-            .accessibilityLabel(isExpanded ? "收起休眠控制选项" : "展开模式与定时选项")
+            .accessibilityLabel(isExpanded ? L("收起休眠控制选项") : L("展开模式与定时选项"))
         }
         .geometryGroup()
     }
@@ -955,17 +1025,17 @@ struct SleepControlPopoverSection: View {
 
         let closedLidSubtitle: String = {
             if sleepControl.state == .stopping {
-                return "正在恢复默认休眠…"
+                return L("正在恢复默认休眠…")
             }
             if closedLidBusy {
-                return "正在配置后台服务…"
+                return L("正在配置后台服务…")
             }
             if keepDisplayOn {
                 return sleepControl.hasExternalDisplay
-                    ? "合盖外接屏常亮，后台继续运行"
-                    : "合盖后台继续运行（无外接屏）"
+                    ? L("合盖外接屏常亮，后台继续运行")
+                    : L("合盖后台继续运行（无外接屏）")
             }
-            return "合盖立即息屏，后台继续运行"
+            return L("合盖立即息屏，后台继续运行")
         }()
 
         let closedLidBinding = Binding<Bool>(
@@ -978,7 +1048,7 @@ struct SleepControlPopoverSection: View {
         return VStack(alignment: .leading, spacing: 8) {
             // 1. 屏幕策略：允许息屏 / 保持常亮（单滑块弹簧跟手滑移 + 悬停微反馈，与主窗口分段器动效统一）
             HStack(alignment: .center, spacing: 8) {
-                Text("屏幕")
+                Text(L("屏幕"))
                     .font(BBType.captionMedium)
                     .foregroundStyle(Color.bbInk)
                     .lineLimit(1)
@@ -989,8 +1059,8 @@ struct SleepControlPopoverSection: View {
                         set: { setScreenKeepOn($0, prefs: prefs, runningSession: runningSession) }
                     ),
                     options: [
-                        ProductSegment(false, "允许息屏"),
-                        ProductSegment(true, "保持常亮"),
+                        ProductSegment(false, L("允许息屏")),
+                        ProductSegment(true, L("保持常亮")),
                     ],
                     selectedTint: activeTint,
                     height: 22,
@@ -1016,7 +1086,7 @@ struct SleepControlPopoverSection: View {
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("合盖不休眠")
+                        Text(L("合盖不休眠"))
                             .font(.system(size: 12, weight: isClosedLidRunning ? .semibold : .medium))
                             .foregroundStyle(Color.bbInk)
                             .lineLimit(1)
@@ -1034,7 +1104,7 @@ struct SleepControlPopoverSection: View {
                             .controlSize(.small)
                             .opacity(closedLidBusy ? 0 : 1)
                             .allowsHitTesting(!closedLidBusy && !isBusy)
-                            .accessibilityLabel("合盖不休眠")
+                            .accessibilityLabel(L("合盖不休眠"))
                         if closedLidBusy {
                             ProgressView()
                                 .controlSize(.small)
@@ -1069,17 +1139,17 @@ struct SleepControlPopoverSection: View {
             let chipTint: Color = activeTint
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 6) {
-                    Text("定时")
+                    Text(L("定时"))
                         .font(BBType.micro)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     if let running = runningSession, running.isTimed {
                         HStack(spacing: 4) {
-                            quickExtendPill(label: "+15分", seconds: 900, tint: chipTint, isBusy: isBusy)
-                            quickExtendPill(label: "+30分", seconds: 1800, tint: chipTint, isBusy: isBusy)
+                            quickExtendPill(label: L("+15分"), seconds: 900, tint: chipTint, isBusy: isBusy)
+                            quickExtendPill(label: L("+30分"), seconds: 1800, tint: chipTint, isBusy: isBusy)
                         }
                     } else {
-                        Text(runningSession == nil ? "点击直接开启" : "当前常开")
+                        Text(runningSession == nil ? L("点击直接开启") : L("当前常开"))
                             .font(BBType.micro)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1137,7 +1207,7 @@ struct SleepControlPopoverSection: View {
         ) {
             Task { await sleepControl.extendRunningSession(by: seconds) }
         }
-        .accessibilityLabel("延长\(seconds / 60)分钟")
+        .accessibilityLabel(Lf("延长%d分钟", seconds / 60))
     }
 
     private func applySchedule(
@@ -1209,7 +1279,7 @@ struct SleepControlPopoverSection: View {
             applySchedule(.from(duration), prefs: prefs, runningSession: runningSession)
         }
         .accessibilityAddTraits(isActiveChip ? .isSelected : [])
-        .accessibilityLabel(runningSession == nil ? "按\(duration.label)开启" : "切换为\(duration.label)")
+        .accessibilityLabel(runningSession == nil ? Lf("按%@开启", duration.label) : Lf("切换为%@", duration.label))
     }
 
     private func customDurationChip(
@@ -1218,7 +1288,7 @@ struct SleepControlPopoverSection: View {
         chipTint: Color
     ) -> some View {
         let activeCustomLabel = runningSession?.customChipLabel(nowDate: sleepControl.currentDate)
-        let title = activeCustomLabel ?? "自定义…"
+        let title = activeCustomLabel ?? L("自定义…")
         let isCustomActive = activeCustomLabel != nil
         let isHighlighted = isCustomActive || isCustomTimerExpanded
 
@@ -1255,7 +1325,7 @@ struct SleepControlPopoverSection: View {
             }
         }
         .accessibilityAddTraits(isCustomActive ? .isSelected : [])
-        .accessibilityLabel(isCustomActive ? "自定义定时：\(title)" : "展开自定义定时")
+        .accessibilityLabel(isCustomActive ? Lf("自定义定时：%@", title) : L("展开自定义定时"))
     }
 
     private func customTimerSubWell(
@@ -1283,7 +1353,7 @@ struct SleepControlPopoverSection: View {
                         }
                     }
                 ),
-                options: CustomTimerTab.allCases.map { ProductSegment($0, $0.rawValue) },
+                options: CustomTimerTab.allCases.map { ProductSegment($0, $0.title) },
                 selectedTint: Color.bbInk,
                 height: 21,
                 horizontalPadding: 6,
@@ -1295,7 +1365,7 @@ struct SleepControlPopoverSection: View {
                 VStack(alignment: .leading, spacing: 8) {
                     // 快捷补充时长胶囊：15 分钟 & 8 小时
                     HStack(spacing: 5) {
-                        Text("快捷")
+                        Text(L("快捷"))
                             .font(BBType.micro)
                             .foregroundStyle(.secondary)
                         quickCustomPresetPill(.fifteenMinutes, prefs: prefs, runningSession: runningSession, isBusy: isBusy, chipTint: chipTint)
@@ -1306,7 +1376,7 @@ struct SleepControlPopoverSection: View {
                     // 小时（0–24）与分钟（0–55，步长 5）紧凑步进器 + 应用按钮
                     HStack(spacing: 5) {
                         compactStepper(
-                            valueText: "\(customHours) 时",
+                            valueText: Lf("%d 时", customHours),
                             canDecrement: customHours > 0,
                             canIncrement: customHours < 24,
                             decrement: {
@@ -1321,12 +1391,12 @@ struct SleepControlPopoverSection: View {
                                     customMinutes = 0
                                 }
                             },
-                            decrementLabel: "减少 1 小时",
-                            incrementLabel: "增加 1 小时"
+                            decrementLabel: L("减少 1 小时"),
+                            incrementLabel: L("增加 1 小时")
                         )
 
                         compactStepper(
-                            valueText: "\(customMinutes) 分",
+                            valueText: Lf("%d 分", customMinutes),
                             canDecrement: customHours > 0 ? customMinutes > 0 : customMinutes > 5,
                             canIncrement: customHours < 24 && customMinutes < 55,
                             decrement: {
@@ -1337,8 +1407,8 @@ struct SleepControlPopoverSection: View {
                                 guard customHours < 24 else { return }
                                 customMinutes = min(55, customMinutes + 5)
                             },
-                            decrementLabel: "减少 5 分钟",
-                            incrementLabel: "增加 5 分钟"
+                            decrementLabel: L("减少 5 分钟"),
+                            incrementLabel: L("增加 5 分钟")
                         )
 
                         Spacer(minLength: 2)
@@ -1372,13 +1442,13 @@ struct SleepControlPopoverSection: View {
                     compact: false
                 )
                 let dayClockPrefix = calendar.isDate(resolvedTarget, inSameDayAs: now)
-                    ? "今天 \(rawClock)"
+                    ? Lf("今天 %@", rawClock)
                     : rawClock
                 let approxDuration = SleepControlPolicy.formattedRemainingDuration(remainingSeconds: deltaSeconds)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Text("结束时间")
+                        Text(L("结束时间"))
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 4)
@@ -1413,7 +1483,7 @@ struct SleepControlPopoverSection: View {
                         Image(systemName: "clock")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(chipTint)
-                        Text("\(dayClockPrefix) · 约 \(approxDuration)")
+                        Text(Lf("%@ · 约 %@", dayClockPrefix, approxDuration))
                             .font(BBType.micro.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1507,7 +1577,7 @@ struct SleepControlPopoverSection: View {
         action: @escaping () -> Void
     ) -> some View {
         PopoverInteractivePill(
-            title: "应用",
+            title: L("应用"),
             font: .system(size: 11, weight: .semibold),
             tint: tint,
             style: .tintedAction,
@@ -1538,7 +1608,7 @@ struct SleepControlPopoverSection: View {
                     frameSize: CGSize(width: 18, height: 18),
                     cornerRadius: 5,
                     enabled: true,
-                    accessibilityLabel: "关闭提示",
+                    accessibilityLabel: L("关闭提示"),
                     action: dismiss
                 )
             }

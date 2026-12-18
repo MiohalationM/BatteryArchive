@@ -41,10 +41,10 @@ extension EstimationResult {
     /// 结果来源的中文标注（UI 必须随估算一起展示）
     var basisDisplayName: String {
         switch basis {
-        case .systemReported: "系统估算"
-        case .historicalSlope: "历史趋势"
-        case .batteryPower: "功率估算"
-        case .fused: "综合估算"
+        case .systemReported: L("系统估算")
+        case .historicalSlope: L("历史趋势")
+        case .batteryPower: L("功率估算")
+        case .fused: L("综合估算")
         }
     }
 }
@@ -60,9 +60,9 @@ enum ConfidenceBand: String, Equatable {
 
     var displayName: String {
         switch self {
-        case .high: "高"
-        case .medium: "中"
-        case .low: "低"
+        case .high: L("高")
+        case .medium: L("中")
+        case .low: L("低")
         }
     }
 }
@@ -93,14 +93,22 @@ enum RuntimeEstimator {
     static let minimumDisplayConfidence = 0.40
     /// 两路速率差异超过该倍数视为互相矛盾
     static let contradictionRatio = 2.0
-    /// 恒压（CV）阶段起点百分比（主流锂电/MacBook 约 80% 进入降功率阶段）。
-    static let cvKneePercent = 80.0
-    /// CV 阶段线性降功率斜率（80%→100% 从 1.0 线性降至 0.15，贴近苹果实测尾段涓流）。
-    static let cvTaperSlopePerPercent = 0.0425
-    /// CV 阶段相对恒流功率的最低比例下限（100% 末端约 15% 恒流功率）。
-    static let cvMinimumTaperFactor = 0.15
-    /// 物理 CV 涓流下限速率（%/h，约 0.10C）：低于该速率的慢充或重负载边充边用未触及电芯恒压限流，不额外折损。
-    static let cvFloorRatePercentPerHour = 10.0
+    /// 恒压（CV）阶段拐点上下限：按实时充电倍率 C-rate（%/h ÷ 100）连续浮动。
+    /// 低倍率慢充（≤0.30C）约 86% 进入 CV；高倍率快充（≥1.10C，如 70W–140W）因内阻压降更大，约 76% 提前进入 CV。
+    static let cvMinKneePercent = 76.0
+    static let cvMaxKneePercent = 86.0
+    static let cvLowCRateAnchor = 0.30
+    static let cvKneeSlopePerCRate = 12.5
+    /// CV 阶段末端相对恒流功率的最低比例下限（约 0.06C 锂电标准恒压截止电流，贴近苹果 95%→100% 均衡涓流）。
+    static let cvMinimumTaperFactor = 0.06
+    /// 物理 CV 涓流下限速率（%/h，约 0.06C）：低于该速率的极慢充或重负载边充边用未触及恒压截止，不额外折损。
+    static let cvFloorRatePercentPerHour = 6.0
+    /// 离电功率证据的指数时间衰减半衰期（秒）：最近 6 分钟权重最高，负载切换时响应快一倍且抗单秒尖峰。
+    static let dischargePowerHalfLifeSeconds: TimeInterval = 360
+    /// 离电功率证据的最低有效积分时长（秒）：5 分钟起算，5–15 分钟内置信度平滑爬坡。
+    static let dischargePowerMinimumSeconds: TimeInterval = 300
+    /// 满充 100% 目标下进入深度均衡涓流段（≥90%）时优先锚定硬件 BMS 电量计（AvgTimeToFull）的门槛。
+    static let deepTrickleBMSAnchorLevel = 90.0
     /// 合法充电速率上限（%/h）：覆盖 MacBook 70W–140W 快充（~90–110%/h），同时拒绝 SMC 跳变异常值。
     static let maximumValidChargeRatePercentPerHour = 120.0
 
@@ -180,7 +188,7 @@ enum RuntimeEstimator {
                 coverage: min(a.coverage, b.coverage),
                 lowerHours: max(0, input.currentLevel / highRate),
                 upperHours: input.currentLevel / lowRate,
-                failureReason: contradicted ? "两路证据差异较大" : nil
+                failureReason: contradicted ? L("两路证据差异较大") : nil
             )
         case let (.some(a), .none):
             return gated(single(a, level: input.currentLevel))
@@ -258,9 +266,26 @@ enum RuntimeEstimator {
         let dischargeWh = recent.reduce(0) { $0 + $1.batteryDischargeWh }
         let seconds = recent.reduce(0) { $0 + $1.batteryDischargeSeconds }
         let coverage = clamp01(seconds / (15 * 60))
-        // 有效时长不足 10 分钟：证据太薄，宁可校准
-        guard seconds >= 600, dischargeWh > 0 else { return nil }
-        let averageWatts = dischargeWh * 3600 / seconds
+        // 有效时长不足 5 分钟：证据太薄，宁可校准
+        guard seconds >= dischargePowerMinimumSeconds, dischargeWh > 0 else { return nil }
+
+        // 指数时间衰减加权平均（EWMA，半衰期 6 分钟）：
+        // 恒定负载下数学等价于算术平均，负载切换（如编译→浏览）时响应快一倍且不因单秒尖峰抖动。
+        let decayLambda = log(2.0) / dischargePowerHalfLifeSeconds
+        var weightedEnergyWh = 0.0
+        var weightedSeconds = 0.0
+        for item in recent {
+            let midpoint = item.windowStart.addingTimeInterval(30)
+            let age = max(0, input.now.timeIntervalSince(midpoint))
+            let decay = exp(-decayLambda * age)
+            weightedEnergyWh += item.batteryDischargeWh * decay
+            weightedSeconds += item.batteryDischargeSeconds * decay
+        }
+        let averageWatts: Double = if weightedSeconds > 0, weightedEnergyWh > 0 {
+            weightedEnergyWh * 3600 / weightedSeconds
+        } else {
+            dischargeWh * 3600 / seconds
+        }
 
         // fullEnergyWh 仅当容量与合理电压均真实可用；禁止默认 11.1V
         guard input.fullChargeCapacityMah > 0, input.voltageMV > 0 else { return nil }
@@ -366,7 +391,7 @@ enum RuntimeEstimator {
             evidenceDuration: span,
             coverage: coverage,
             goalPercent: goal,
-            failureReason: input.currentLevel > 80 ? "涓流/优化充电阶段" : nil
+            failureReason: input.currentLevel > 80 ? L("涓流/优化充电阶段") : nil
         ))
     }
 
@@ -461,14 +486,21 @@ enum RuntimeEstimator {
             evidenceDuration: evidenceDuration,
             coverage: coverage,
             goalPercent: goal,
-            failureReason: input.currentLevel > 80 ? "涓流充电阶段" : nil
+            failureReason: input.currentLevel > 80 ? L("涓流充电阶段") : nil
         ))
     }
 
-    /// 统一 CC–CV 充电时长积分（小时）：
-    /// - 80% 以下按恒流（CC）线性积分；
-    /// - 80% 以上按锂电恒压（CV）降功率曲线精确对数积分，同时受物理涓流下限 `cvFloorRatePercentPerHour` 约束
-    ///   （当实测充电速率本身已 ≤10%/h 时退化为线性，符合低倍率充电不提前触发 CV 限流的物理特性）；
+    /// 按充电倍率 C-rate（ccRate / 100）连续计算恒压降流拐点（76%–86%），适配任意机型、协议与充电瓦数。
+    static func adaptiveCVKneePercent(forCCRate ccRate: Double) -> Double {
+        let cRate = ccRate / 100.0
+        let raw = cvMaxKneePercent - cvKneeSlopePerCRate * (cRate - cvLowCRateAnchor)
+        return min(cvMaxKneePercent, max(cvMinKneePercent, raw))
+    }
+
+    /// 统一 C-Rate 自适应 CC–CV 充电时长积分（小时）：
+    /// - 拐点以下按恒流（CC）线性积分；
+    /// - 拐点以上按锂电恒压（CV）一阶指数衰减对应的对数积分（拐点随 C-rate 在 76%–86% 连续浮动，
+    ///   末端截止倍率 0.06C，低于 6%/h 的低倍率充电自动退化为线性）；
     /// - `observedAtLevel` 为观测到 `observedRatePercentPerHour` 时的代表电量（实时功率取当前电量，历史斜率取窗口中位电量）。
     static func chargeHoursWithCCCV(
         from start: Double,
@@ -484,28 +516,39 @@ enum RuntimeEstimator {
         }
 
         let anchorLevel = min(max(0, observedAtLevel), start)
-        let anchorTaper = rawCVTaperFactor(at: anchorLevel)
-        let ccRate = observedRate / anchorTaper
+        var ccRate = observedRate
+        for _ in 0..<16 {
+            let knee = adaptiveCVKneePercent(forCCRate: ccRate)
+            let taper = rawCVTaperFactor(at: anchorLevel, knee: knee)
+            let nextCCRate = observedRate / taper
+            if abs(nextCCRate - ccRate) < 1e-6 {
+                ccRate = nextCCRate
+                break
+            }
+            ccRate = nextCCRate
+        }
         guard ccRate.isFinite, ccRate > 0 else { return nil }
 
+        let knee = adaptiveCVKneePercent(forCCRate: ccRate)
+        let taperSlope = (1.0 - cvMinimumTaperFactor) / (100.0 - knee)
         let floorRate = min(observedRate, cvFloorRatePercentPerHour)
         let effectiveFloorFactor = max(cvMinimumTaperFactor, min(1.0, floorRate / ccRate))
 
         var hours = 0.0
-        if start < cvKneePercent {
-            let ccEnd = min(goal, cvKneePercent)
+        if start < knee {
+            let ccEnd = min(goal, knee)
             hours += (ccEnd - start) / ccRate
         }
 
-        if goal > cvKneePercent {
-            let cvStart = max(start, cvKneePercent)
-            let floorKnee = cvKneePercent + (1.0 - effectiveFloorFactor) / cvTaperSlopePerPercent
+        if goal > knee {
+            let cvStart = max(start, knee)
+            let floorKnee = knee + (1.0 - effectiveFloorFactor) / taperSlope
             if cvStart < floorKnee {
                 let segEnd = min(goal, floorKnee)
-                let t0 = max(effectiveFloorFactor, 1.0 - cvTaperSlopePerPercent * (cvStart - cvKneePercent))
-                let t1 = max(effectiveFloorFactor, 1.0 - cvTaperSlopePerPercent * (segEnd - cvKneePercent))
+                let t0 = max(effectiveFloorFactor, 1.0 - taperSlope * (cvStart - knee))
+                let t1 = max(effectiveFloorFactor, 1.0 - taperSlope * (segEnd - knee))
                 if t0 > t1 {
-                    hours += (1.0 / (ccRate * cvTaperSlopePerPercent)) * log(t0 / t1)
+                    hours += (1.0 / (ccRate * taperSlope)) * log(t0 / t1)
                 }
             }
             if goal > floorKnee {
@@ -517,10 +560,10 @@ enum RuntimeEstimator {
         return hours.isFinite && hours > 0 ? hours : nil
     }
 
-    private static func rawCVTaperFactor(at soc: Double) -> Double {
-        soc <= cvKneePercent
-            ? 1.0
-            : max(cvMinimumTaperFactor, 1.0 - cvTaperSlopePerPercent * (soc - cvKneePercent))
+    private static func rawCVTaperFactor(at soc: Double, knee: Double) -> Double {
+        guard soc > knee else { return 1.0 }
+        let taperSlope = (1.0 - cvMinimumTaperFactor) / (100.0 - knee)
+        return max(cvMinimumTaperFactor, 1.0 - taperSlope * (soc - knee))
     }
 
     /// IOPowerSources 系统充满剩余时间（独立证据，严格仅在目标为 100% 时启用，
@@ -549,22 +592,63 @@ enum RuntimeEstimator {
 
     /// 充电估算展示优先级：
     /// - 无 App 估算时回退到系统 100% 充满估算；
+    /// - 目标为 100% 且处于 90% 以上深度均衡涓流尾段时，硬件 BMS 电量计掌握电芯真实内阻与均衡截止电流，优先系统值；
     /// - 目标为 100% 且 App 估算仅依赖未聚合单点实时功率（`batteryPower` 且 `evidenceDuration < 120`）时，
     ///   若系统提供了充满估算则优先系统值，避免冷启动单点高功率波动低估涓流耗时；
     /// - 其余情况（历史斜率、已聚合 ≥120 秒功率证据或 80/85/90/95% 自定义上限）优先 App 估算。
     static func preferredChargeEstimate(
         app: EstimationResult?,
-        system: EstimationResult?
+        system: EstimationResult?,
+        currentLevel: Double? = nil
     ) -> EstimationResult? {
         guard let app else { return system }
         if let system,
            let goal = app.goalPercent,
-           goal >= 100,
-           app.basis == .batteryPower,
-           app.evidenceDuration < 120 {
-            return system
+           goal >= 100
+        {
+            if let currentLevel, currentLevel >= deepTrickleBMSAnchorLevel {
+                return system
+            }
+            if app.basis == .batteryPower, app.evidenceDuration < 120 {
+                return system
+            }
         }
         return app
+    }
+
+    /// 启动首读恢复连续状态起点：若磁盘最近快照距今 ≤ `maxStartupGapSeconds`（默认 90 秒）且供电/充电状态一致，
+    /// 沿连续无缺口的同态快照向前回溯至该段起点（最多回溯 60 分钟）；碰到缺口（>130 秒）或状态切换立即停止。
+    /// 绝不跨休眠、长离线或插拔变化伪造连续性。
+    static func restoredContinuityStart(
+        snapshots: [BatterySnapshot],
+        now: Date,
+        externalConnected: Bool,
+        isCharging: Bool,
+        maxStartupGapSeconds: TimeInterval = 90,
+        maxLookbackSeconds: TimeInterval = 3600,
+        maxInterPointGapSeconds: TimeInterval = 130
+    ) -> Date {
+        let cutoff = now.addingTimeInterval(-maxLookbackSeconds)
+        let ordered = snapshots
+            .filter { $0.timestamp >= cutoff && $0.timestamp <= now }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard let latest = ordered.last,
+              now.timeIntervalSince(latest.timestamp) <= maxStartupGapSeconds,
+              latest.externalConnected == externalConnected,
+              latest.isCharging == isCharging
+        else { return now }
+
+        var earliest = latest.timestamp
+        var next = latest.timestamp
+        for snap in ordered.dropLast().reversed() {
+            guard snap.externalConnected == externalConnected,
+                  snap.isCharging == isCharging,
+                  next.timeIntervalSince(snap.timestamp) <= maxInterPointGapSeconds
+            else { break }
+            earliest = snap.timestamp
+            next = snap.timestamp
+        }
+        return earliest
     }
 
     // MARK: - 纯函数工具

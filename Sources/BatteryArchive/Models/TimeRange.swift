@@ -6,6 +6,8 @@ enum TimeRange: String, CaseIterable, Sendable {
     case day6 = "6小时"
     case day24 = "24小时"
 
+    var displayLabel: String { L(rawValue) }
+
     var hours: Double {
         switch self {
         case .hour1: return 1

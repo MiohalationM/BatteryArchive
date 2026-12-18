@@ -412,8 +412,8 @@ struct ProductDisclosure<Label: View, Content: View>: View {
             }
             .buttonStyle(ProductPressStyle())
             .onHover { isHovered = $0 }
-            .accessibilityValue(isExpanded ? "已展开" : "已收起")
-            .accessibilityHint(isExpanded ? "点击收起详情" : "点击展开详情")
+            .accessibilityValue(isExpanded ? L("已展开") : L("已收起"))
+            .accessibilityHint(isExpanded ? L("点击收起详情") : L("点击展开详情"))
 
             if isExpanded {
                 content()

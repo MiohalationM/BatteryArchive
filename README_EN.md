@@ -6,7 +6,7 @@
 
 **Native macOS menu-bar battery health, usage & power monitor**
 
-100% Local · Zero Dependencies · Zero Privilege by Default · Native macOS Feel
+100% Local · Zero Dependencies · Zero Privilege by Default · English & 中文 · Native macOS Feel
 
 <p>
   <a href="https://github.com/MiohalationM/BatteryArchive/actions/workflows/build.yml">
@@ -50,31 +50,31 @@
   <tr>
     <td width="50%" valign="top">
       <h4>🔋 Native Menu Bar Readout & Instant Panel</h4>
-      <p>Tabular battery percentage tuned to match macOS's system battery icon (with optional live wattage); place it right beside the system battery and click for a zero-delay floating panel.</p>
+      <p>Tuned to match macOS's menu bar typography and auto light/dark inversion with three styles (Percentage, Power Only, or Both with signed <code>+W / -W</code>); click for a zero-delay floating panel.</p>
     </td>
     <td width="50%" valign="top">
-      <h4>☕ Orthogonal Sleep & Closed-Lid Control</h4>
-      <p>Independent Display and Closed-Lid toggles with quick presets, target-time timers, one-click extensions, low-battery/thermal protection, and crash/reboot sleep recovery.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h4>⚡ Power Analysis, Thermal State & High-Energy Apps</h4>
-      <p>Live system wattage, thermal pressure & throttling risk, 24h trends with sleep shading, zero-privilege on-demand high-energy app attribution, plus optional CPU / GPU / DRAM breakdown.</p>
-    </td>
-    <td width="50%" valign="top">
-      <h4>📊 Battery Usage & Permanent Health Archive</h4>
-      <p>Daily screen-on/off battery timelines with overnight sleep-drop summaries, plus a permanent local archive of battery capacity and cycle count history.</p>
+      <h4>🔌 Zero-Privilege Charger Protocol & PDO Tiers</h4>
+      <p>Detects active <code>USB-C</code> / <code>MagSafe 3</code> ports, <code>USB-PD 2.0 / 3.0 / 3.1 EPR / PPS</code> handshakes, E-Marker cables, negotiated wattage, and expandable adapter power tiers.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>⏱️ Limit-Aware Runtime & Charge Estimates</h4>
-      <p>Remaining battery runtime on discharge, and a calibrated CC–CV charge model supporting both 100% and macOS <code>80%–100%</code> charge limits.</p>
+      <h4>⚡ 1Hz Power Analysis, Thermal State & Top Apps</h4>
+      <p>Zero-privilege live system wattage, thermal pressure & throttling risk, 24h trends with sleep shading, on-demand high-energy app attribution, plus optional CPU / GPU / DRAM breakdown.</p>
     </td>
     <td width="50%" valign="top">
-      <h4>🔒 Private, Lightweight & Zero-Telemetry</h4>
-      <p>Zero privilege and zero network traffic by default—everything stays on your Mac. Opt-in GitHub Releases update checks and notifications only when you enable them.</p>
+      <h4>☕ Intuitive Sleep & Closed-Lid Control</h4>
+      <p>Three mutually exclusive modes (Prevent Idle / Keep Display On / Closed-Lid Awake) with presets, target-time timers, one-click extensions, low-battery/thermal guards, and crash recovery.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>📊 Usage Timeline, Permanent Archive & Smart Estimates</h4>
+      <p>Daily screen-on/off timelines with sleep-drop bridges and a permanent local health archive; EWMA discharge runtime and C-rate adaptive CC–CV charge estimates for <code>80%–100%</code> limits.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🌐 Bilingual, Private & Lightweight</h4>
+      <p>Follows macOS language automatically with instant English / Simplified Chinese switching in Settings. Zero telemetry and zero network traffic except opt-in GitHub update checks.</p>
     </td>
   </tr>
 </table>
@@ -151,7 +151,7 @@ Open-source builds are ad-hoc signed (not notarized by Apple). Allow launch with
 <details>
 <summary>Permissions & local data retention</summary>
 
-- **Zero privilege by default**: Battery status, power, temperature, thermal pressure, high-energy app attribution, and health history require no admin password and install no background service.
+- **Zero privilege by default**: Battery status, charger protocol/PDO tiers, 1Hz system wattage, temperature, thermal pressure, high-energy app attribution, and health history require no admin password and install no background service.
 - **On-demand helper**: Requested only if you enable **Closed-Lid Mode** or **Advanced Sampling**. Exits automatically when idle and can be removed anytime in **Settings**.
 - **Data retention**: Health history and daily summaries are kept permanently; 5-minute usage details for 30 days; 1-minute power snapshots for 24 hours—all stored locally.
 

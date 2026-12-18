@@ -8,6 +8,7 @@ struct AboutPanelView: View {
     @State private var appeared = false
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let shown = appeared || reduceMotion
         ZStack {
             AppBackdrop()
@@ -30,7 +31,7 @@ struct AboutPanelView: View {
 
                 StatusPillBadge(text: AppBrand.tagline, tint: .bbBlue)
 
-                Text("版本 v\(AppBrand.currentVersion) (\(AppBrand.currentBuild)) · \(AppBrand.licenseName)")
+                Text(Lf("版本 v%@ (%@) · %@", AppBrand.currentVersion, AppBrand.currentBuild, AppBrand.licenseName))
                     .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
@@ -61,6 +62,7 @@ struct AboutPanelView: View {
             .padding(24)
         }
         .frame(width: 380, height: 272)
+        .environment(\.locale, AppLanguagePreferences.shared.effectiveLocale)
         .onAppear {
             guard !appeared else { return }
             withAnimation(reduceMotion ? nil : ProductMotion.reveal) {

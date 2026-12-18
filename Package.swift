@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "BatteryArchive",
+    defaultLocalization: "en",
     platforms: [.macOS(.v14)],
     targets: [
         // App 与特权 Helper 共用的纯解析/归一化逻辑，保持协议两端口径一致并可单测。
@@ -19,6 +20,7 @@ let package = Package(
             resources: [
                 .copy("Resources/AppIcon.png"),
                 .copy("Resources/AppIcon.icns"),
+                .copy("Resources/en.lproj"),
             ],
             linkerSettings: [
                 .linkedFramework("IOKit"),

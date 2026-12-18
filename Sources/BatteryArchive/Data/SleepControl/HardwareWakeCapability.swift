@@ -15,12 +15,12 @@ struct HardwareWakeCapability: Equatable, Sendable {
     var unsupportedClosedLidReason: String? {
         if supportsClosedLid { return nil }
         if !hasInternalBattery && !hasClamshellSensor {
-            return "当前为台式机型，无需合盖继续运行。"
+            return L("当前为台式机型，无需合盖继续运行。")
         }
         if !hasClamshellSensor {
-            return "未检测到笔记本机盖传感器，无法使用合盖继续运行。"
+            return L("未检测到笔记本机盖传感器，无法使用合盖继续运行。")
         }
-        return "未检测到内置电池，无法使用合盖继续运行。"
+        return L("未检测到内置电池，无法使用合盖继续运行。")
     }
 
     static func detect() -> Self {

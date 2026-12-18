@@ -54,38 +54,39 @@ struct PowerStatePresentation: Equatable {
     static func resolve(external: Bool?, charging: Bool, level: Double,
                         target: Int?, behavior: ChargingBehaviorObservation?) -> Self {
         guard let external else {
-            return .init(mode: .unknown, title: "正在读取供电状态", detail: "有效读数就绪后自动更新", symbol: "battery.0percent")
+            return .init(mode: .unknown, title: L("正在读取供电状态"), detail: L("有效读数就绪后自动更新"), symbol: "battery.0percent")
         }
         if !external {
-            return .init(mode: .battery, title: "电池供电", detail: "正在使用电池", symbol: "battery.75percent")
+            return .init(mode: .battery, title: L("电池供电"), detail: L("正在使用电池"), symbol: "battery.75percent")
         }
         let validTarget = target.flatMap { (80...100).contains($0) ? $0 : nil }
         if charging {
-            return .init(mode: .charging, title: "电源供电 · 正在充电",
-                         detail: validTarget.map { "充电目标 \($0)%" } ?? "正在向电池充电",
+            return .init(mode: .charging, title: L("电源供电 · 正在充电"),
+                         detail: validTarget.map { Lf("充电目标 %d%%", $0) } ?? L("正在向电池充电"),
                          symbol: "battery.100percent.bolt")
         }
         if behavior?.reason == .thermalProtection {
-            return .init(mode: .external, title: "电源供电", detail: "系统因温度保护暂停充电", symbol: "powerplug.fill")
+            return .init(mode: .external, title: L("电源供电"), detail: L("系统因温度保护暂停充电"), symbol: "powerplug.fill")
         }
         if let behavior, behavior.state == .otherConfirmedPause {
-            return .init(mode: .external, title: "电源供电", detail: behavior.displayLabel, symbol: "powerplug.fill")
+            return .init(mode: .external, title: L("电源供电"), detail: behavior.displayLabel, symbol: "powerplug.fill")
         }
         let detail: String
         if let validTarget, level.isFinite, level >= Double(validTarget) {
-            detail = validTarget == 100 ? "电池已充满" : "已达充电上限 \(validTarget)% · 电池未充电"
+            detail = validTarget == 100 ? L("电池已充满") : Lf("已达充电上限 %d%% · 电池未充电", validTarget)
         } else if let validTarget {
-            detail = "电池当前未充电 · 充电上限 \(validTarget)%"
+            detail = Lf("电池当前未充电 · 充电上限 %d%%", validTarget)
         } else {
-            detail = "电池当前未充电"
+            detail = L("电池当前未充电")
         }
-        return .init(mode: .external, title: "电源供电", detail: detail, symbol: "powerplug.fill")
+        return .init(mode: .external, title: L("电源供电"), detail: detail, symbol: "powerplug.fill")
     }
 }
 
 enum HistoryPeriod: String, CaseIterable, Identifiable {
     case day = "日", month = "月", all = "累计"
     var id: Self { self }
+    var displayLabel: String { L(rawValue) }
 }
 
 enum HistoryCalendar {
@@ -119,15 +120,11 @@ enum HistoryCalendar {
 
     static func title(period: HistoryPeriod, selection: Date, first: Date, now: Date,
                       calendar: Calendar) -> String {
-        if period == .all { return "开始记录至今" }
-        let format = period == .month ? "yyyy年M月" : "M月d日 EEEE"
-        let label = ProductDateFormatting.string(
-            from: selection,
-            format: format,
-            timeZone: calendar.timeZone,
-            localeIdentifier: "zh_CN"
-        )
-        return period == .day && calendar.isDate(selection, inSameDayAs: now) ? "今天 · \(label)" : label
+        if period == .all { return L("开始记录至今") }
+        let label = period == .month
+            ? ProductDateFormatting.localizedYearMonth(from: selection, timeZone: calendar.timeZone)
+            : ProductDateFormatting.localizedDayWithWeekday(from: selection, timeZone: calendar.timeZone)
+        return period == .day && calendar.isDate(selection, inSameDayAs: now) ? Lf("今天 · %@", label) : label
     }
 }
 
@@ -175,5 +172,59 @@ enum ProductDateFormatting {
         localeIdentifier: String? = nil
     ) -> String {
         cache.format(date, format: format, timeZone: timeZone, localeIdentifier: localeIdentifier)
+    }
+
+    static func localizedDayWithWeekday(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "EEE, MMM d" : "M月d日 EEEE",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
+    }
+
+    static func localizedYearMonth(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "MMM yyyy" : "yyyy年M月",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
+    }
+
+    static func localizedYearMonthDay(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "MMM d, yyyy" : "yyyy年M月d日",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
+    }
+
+    static func localizedMonthDay(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "MMM d" : "M月d日",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
+    }
+
+    static func localizedMonthDayTime(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "MMM d, HH:mm" : "M月d日 HH:mm",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
+    }
+
+    static func localizedWeekdayShort(from date: Date, timeZone: TimeZone) -> String {
+        string(
+            from: date,
+            format: L10n.isEnglish ? "EEE" : "EE",
+            timeZone: timeZone,
+            localeIdentifier: L10n.localeIdentifier
+        )
     }
 }

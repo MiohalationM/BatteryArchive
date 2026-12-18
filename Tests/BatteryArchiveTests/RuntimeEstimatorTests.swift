@@ -695,6 +695,18 @@ import Testing
         #expect(RuntimeEstimator.preferredChargeEstimate(app: customApp, system: customSystem) == customApp)
         // 即使传入非空系统 100% 估算，非 100% 目标也绝不采用系统值
         #expect(RuntimeEstimator.preferredChargeEstimate(app: customApp, system: system35) == customApp)
+        #expect(RuntimeEstimator.preferredChargeEstimate(app: customApp, system: system35, currentLevel: 92) == customApp)
+
+        // 目标 100% 且进入 ≥90% 深度均衡涓流段时，优先硬件 BMS 电量计（AvgTimeToFull）
+        let pickedDeepTrickle = try #require(
+            RuntimeEstimator.preferredChargeEstimate(app: aggregatedApp, system: system35, currentLevel: 92)
+        )
+        #expect(pickedDeepTrickle == system35)
+        // 89% 仍在普通 CV 段，保持已聚合 App 估算
+        let pickedBelow90 = try #require(
+            RuntimeEstimator.preferredChargeEstimate(app: aggregatedApp, system: system35, currentLevel: 89)
+        )
+        #expect(pickedBelow90 == aggregatedApp)
     }
 
     @Test func historicalChargeSlopeAppliesCVTaperAboveEightyAndAcceptsFastCharge() throws {
@@ -746,8 +758,8 @@ import Testing
         }
         let fastEst = try #require(RuntimeEstimator.chargeEstimate(fast))
         #expect(fastEst.basis == .historicalSlope)
-        // 60→80% 需 12 分钟，80→100% 需约 26.8 分钟 → 合计约 38.8 分钟（远高于纯直线 24 分钟）
-        #expect(fastEst.valueHours > 0.60 && fastEst.valueHours < 0.72)
+        // C-Rate 自适应拐点（1.0C 约 77.25% 进入 CV）+ 0.06C 末端均衡涓流：60→100% 约 51 分钟（远高于纯直线 24 分钟）
+        #expect(fastEst.valueHours > 0.78 && fastEst.valueHours < 0.92)
 
         // 超过 120%/h 的异常斜率依然直接拒绝
         var overLimit = fast
@@ -759,19 +771,29 @@ import Testing
     }
 
     @Test func ccCVIntegralIsContinuousMonotonicAndAccountsForWindowMidpoint() throws {
-        // 1. 跨越 cvFloorRatePercentPerHour（10%/h）边界连续且无跳变
-        for start in [50.0, 85.0, 95.0] {
-            let below = try #require(RuntimeEstimator.chargeHoursWithCCCV(
-                from: start, to: 100, observedRatePercentPerHour: 9.999, observedAtLevel: start
-            ))
-            let atBoundary = try #require(RuntimeEstimator.chargeHoursWithCCCV(
-                from: start, to: 100, observedRatePercentPerHour: 10.0, observedAtLevel: start
-            ))
-            let above = try #require(RuntimeEstimator.chargeHoursWithCCCV(
-                from: start, to: 100, observedRatePercentPerHour: 10.001, observedAtLevel: start
-            ))
-            #expect(abs(below - atBoundary) < 1e-3)
-            #expect(abs(above - atBoundary) < 1e-3)
+        // 0. C-Rate 自适应拐点：慢充（30%/h）晚进 CV，中功率（60%/h）约 82%，快充（110%/h）约 76% 提前进 CV
+        let slowKnee = RuntimeEstimator.adaptiveCVKneePercent(forCCRate: 30)
+        let midKnee = RuntimeEstimator.adaptiveCVKneePercent(forCCRate: 60)
+        let fastKnee = RuntimeEstimator.adaptiveCVKneePercent(forCCRate: 110)
+        #expect(abs(slowKnee - 86.0) < 1e-6)
+        #expect(midKnee < slowKnee && fastKnee < midKnee)
+        #expect(abs(fastKnee - 76.0) < 1e-6)
+
+        // 1. 跨越 cvFloorRatePercentPerHour（6%/h）及 10%/h 边界连续且无跳变
+        for boundary in [RuntimeEstimator.cvFloorRatePercentPerHour, 10.0] {
+            for start in [50.0, 85.0, 95.0] {
+                let below = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                    from: start, to: 100, observedRatePercentPerHour: boundary - 0.001, observedAtLevel: start
+                ))
+                let atBoundary = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                    from: start, to: 100, observedRatePercentPerHour: boundary, observedAtLevel: start
+                ))
+                let above = try #require(RuntimeEstimator.chargeHoursWithCCCV(
+                    from: start, to: 100, observedRatePercentPerHour: boundary + 0.001, observedAtLevel: start
+                ))
+                #expect(abs(below - atBoundary) < 2e-3)
+                #expect(abs(above - atBoundary) < 2e-3)
+            }
         }
 
         // 2. 对任意起点，充电速率越高预测耗时严格单调不增
@@ -802,5 +824,95 @@ import Testing
         #expect(est.failureReason == "涓流/优化充电阶段")
         let naiveLinearHours = (100.0 - 85.0) / 40.0 // 0.375h = 22.5m
         #expect(est.valueHours > naiveLinearHours * 1.6)
+    }
+
+    @Test func dischargePowerUsesEWMAWeightingAndFiveMinuteWarmup() throws {
+        // 1. 5 分钟离电即可出中等偏低置信度估算，4 分钟仍拒绝
+        var fiveMin = RuntimeEstimator.Inputs()
+        fiveMin.now = t0.addingTimeInterval(300)
+        fiveMin.currentLevel = 60
+        fiveMin.externalConnected = false
+        fiveMin.minuteAggregates = dischargeAggregates(watts: 6, minutes: 5)
+        fiveMin.fullChargeCapacityMah = 5000
+        fiveMin.voltageMV = 12_000
+        let est5 = try #require(RuntimeEstimator.dischargeEstimate(fiveMin))
+        #expect(est5.basis == .batteryPower)
+        #expect(est5.confidence >= RuntimeEstimator.minimumDisplayConfidence && est5.confidence < 0.50)
+
+        var fourMin = fiveMin
+        fourMin.now = t0.addingTimeInterval(240)
+        fourMin.minuteAggregates = dischargeAggregates(watts: 6, minutes: 4)
+        #expect(RuntimeEstimator.batteryPowerEvidence(fourMin) == nil)
+
+        // 2. 负载切换（前 10 分钟 24W 编译 → 最近 5 分钟 6W 浏览）：EWMA 加权功耗必须显著低于等权算术均值 18W
+        var transition = RuntimeEstimator.Inputs()
+        transition.now = t0.addingTimeInterval(900)
+        transition.currentLevel = 60
+        transition.externalConnected = false
+        transition.fullChargeCapacityMah = 5000 // 60 Wh
+        transition.voltageMV = 12_000
+        transition.minuteAggregates = (0..<15).map { minute in
+            let watts = minute < 10 ? 24.0 : 6.0
+            return MinuteAggregate(
+                windowStart: t0.addingTimeInterval(TimeInterval(minute * 60)),
+                systemEnergyWh: watts * 60 / 3600,
+                systemPowerAverage: watts,
+                systemPowerPeak: watts,
+                systemCoverage: 1,
+                batteryChargeSeconds: 0,
+                batteryDischargeWh: watts * 60 / 3600,
+                batteryDischargeSeconds: 60,
+                temperatureAverage: 30,
+                temperatureMaximum: 31,
+                temperatureCoverage: 1
+            )
+        }
+        let ewma = try #require(RuntimeEstimator.batteryPowerEvidence(transition))
+        let impliedWatts = ewma.ratePercentPerHour * 60.0 / 100.0
+        #expect(impliedWatts < 15.0)   // 远低于等权均值 18W
+        #expect(impliedWatts > 10.0)   // 仍保留部分近期惯性，不被单分钟跳变完全带偏
+    }
+
+    @Test func restoredContinuityStartRecoversContinuousEpisodeAndCutsOnGapOrStateChange() {
+        // 1. 连续 20 分钟充电后热重启（最近快照距今 25 秒）→ 完整恢复起点
+        let now = t0.addingTimeInterval(1225)
+        let continuous = (0...20).map { minute in
+            snapshot(TimeInterval(minute * 60), 50 + Double(minute), externalConnected: true, isCharging: true)
+        }
+        let restored = RuntimeEstimator.restoredContinuityStart(
+            snapshots: continuous,
+            now: now,
+            externalConnected: true,
+            isCharging: true
+        )
+        #expect(restored == t0)
+
+        // 2. 中间混入离电或长缺口（>130s）→ 截断到断点之后的连续段起点
+        var withEarlierBreak = continuous
+        withEarlierBreak[8] = snapshot(480, 58, externalConnected: false, isCharging: false)
+        let afterBreak = RuntimeEstimator.restoredContinuityStart(
+            snapshots: withEarlierBreak,
+            now: now,
+            externalConnected: true,
+            isCharging: true
+        )
+        #expect(afterBreak == t0.addingTimeInterval(9 * 60))
+
+        // 3. 离线超过 90 秒（如休眠或长时间关闭）→ 绝不伪造连续性，返回 now
+        let staleNow = t0.addingTimeInterval(1200 + 180)
+        #expect(RuntimeEstimator.restoredContinuityStart(
+            snapshots: continuous,
+            now: staleNow,
+            externalConnected: true,
+            isCharging: true
+        ) == staleNow)
+
+        // 4. 重启期间拔了电源（当前离电、末快照充电）→ 立即截断，返回 now
+        #expect(RuntimeEstimator.restoredContinuityStart(
+            snapshots: continuous,
+            now: now,
+            externalConnected: false,
+            isCharging: false
+        ) == now)
     }
 }

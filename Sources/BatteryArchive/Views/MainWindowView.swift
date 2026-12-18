@@ -14,11 +14,11 @@ extension EnvironmentValues {
 extension ProductSection {
     var title: String {
         switch self {
-        case .overview: "概览"
-        case .energy: "功耗"
-        case .battery: "电池"
-        case .settings: "设置"
-        case .about: "关于"
+        case .overview: L("概览")
+        case .energy: L("功耗")
+        case .battery: L("电池")
+        case .settings: L("设置")
+        case .about: L("关于")
         }
     }
 
@@ -51,6 +51,8 @@ struct MainWindowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let languagePrefs = AppLanguagePreferences.shared
+        let _ = languagePrefs.revision
         HStack(spacing: 0) {
             ProductSidebar(
                 selection: Binding(get: { navigation.section }, set: { navigation.section = $0 }),
@@ -73,6 +75,7 @@ struct MainWindowView: View {
         .background { AppBackdrop() }
         .background { navigationShortcuts }
         .frame(minWidth: 840, minHeight: 580)
+        .environment(\.locale, languagePrefs.effectiveLocale)
         .onAppear {
             sampler.setPowerPageVisible(navigation.section == .energy)
         }
@@ -266,7 +269,7 @@ struct ProductSidebar<Status: View>: View {
                 Circle()
                     .fill(Color.bbBlue)
                     .frame(width: 6.5, height: 6.5)
-                    .accessibilityLabel("有新版本可用")
+                    .accessibilityLabel(L("有新版本可用"))
             }
         }
         .padding(.horizontal, 11)
@@ -298,6 +301,7 @@ private struct SidebarBatteryStatus: View {
     @State private var hovered = false
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let presentation = sampler.statePresentation
         let level: Double? = sampler.currentLevelKnown ? sampler.currentLevel : nil
         let displayPercent = level.map { BatteryLevelPresentation.percent($0) }
@@ -327,7 +331,7 @@ private struct SidebarBatteryStatus: View {
                         .animation(reduceMotion ? nil : ProductMotion.reading, value: presentation.mode)
                 }
                 BatteryChargeGauge(level: level, mode: presentation.mode, targetPercent: target, height: 5)
-                Text(presentation.mode == .charging ? "正在充电" : presentation.title)
+                Text(presentation.mode == .charging ? L("正在充电") : presentation.title)
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -343,6 +347,6 @@ private struct SidebarBatteryStatus: View {
         .buttonStyle(ProductPressStyle())
         .onHover { hovered = $0 }
         .accessibilityElement(children: .combine)
-        .accessibilityHint("点击返回概览")
+        .accessibilityHint(L("点击返回概览"))
     }
 }

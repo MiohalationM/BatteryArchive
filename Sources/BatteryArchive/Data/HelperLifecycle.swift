@@ -13,12 +13,12 @@ enum HelperLifecycleState: Equatable, Sendable {
     /// UI 短标签（纯映射，供状态行与测试断言使用）
     var label: String {
         switch self {
-        case .disabled: return "已关闭"
-        case .starting: return "启动中"
-        case .removing: return "移除中"
-        case .enabled: return "已启用"
-        case .needsUpdate: return "需要更新"
-        case .error: return "出错"
+        case .disabled: return L("已关闭")
+        case .starting: return L("启动中")
+        case .removing: return L("移除中")
+        case .enabled: return L("已启用")
+        case .needsUpdate: return L("需要更新")
+        case .error: return L("出错")
         }
     }
 
@@ -161,10 +161,10 @@ final class HelperLifecycleController {
         switch installedState {
         case .needsUpdate:
             state = .needsUpdate
-            lastErrorMessage = "后台辅助服务需要更新；再次开启高级采样或合盖继续运行时会请求管理员授权"
+            lastErrorMessage = L("后台辅助服务需要更新；再次开启高级采样或合盖继续运行时会请求管理员授权")
         case .notInstalled:
             state = .disabled
-            lastErrorMessage = enabled ? "后台辅助服务未安装；再次开启高级采样时会请求管理员授权" : nil
+            lastErrorMessage = enabled ? L("后台辅助服务未安装；再次开启高级采样时会请求管理员授权") : nil
         case .current:
             state = enabled ? .enabled : .disabled
             lastErrorMessage = nil
@@ -192,8 +192,8 @@ final class HelperLifecycleController {
         if ok {
             state = .enabled
         } else {
-            state = .error("安装失败或已取消")
-            lastErrorMessage = "安装后台辅助服务失败，或被取消管理员授权；采样保持关闭"
+            state = .error(L("安装失败或已取消"))
+            lastErrorMessage = L("安装后台辅助服务失败，或被取消管理员授权；采样保持关闭")
         }
         return ok
     }
@@ -253,8 +253,8 @@ final class HelperLifecycleController {
             state = .disabled
             lastErrorMessage = nil
         } else {
-            state = .error("移除失败")
-            lastErrorMessage = "移除后台辅助服务失败，或被取消管理员授权"
+            state = .error(L("移除失败"))
+            lastErrorMessage = L("移除后台辅助服务失败，或被取消管理员授权")
         }
         return ok
     }

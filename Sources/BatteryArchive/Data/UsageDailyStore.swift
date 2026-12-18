@@ -62,7 +62,7 @@ final class UsageDailyStore {
                     } catch {
                         // Preserve damaged checkpoints; one bad day must not stop other days.
                         unreadableFiles.insert(name)
-                        loadError = "部分日使用汇总不可读，累计可能不完整：\(error.localizedDescription)"
+                        loadError = Lf("部分日使用汇总不可读，累计可能不完整：%@", error.localizedDescription)
                     }
                 }
             }
@@ -90,7 +90,7 @@ final class UsageDailyStore {
             }
         } catch {
             directoryUnreadable = true
-            loadError = "日使用汇总读取失败，累计可能不完整：\(error.localizedDescription)"
+            loadError = Lf("日使用汇总读取失败，累计可能不完整：%@", error.localizedDescription)
         }
     }
 
@@ -111,14 +111,14 @@ final class UsageDailyStore {
     private static func persistedRecoveryLoadError(for recovered: [UsageDailySummary]) -> String {
         guard let earliest = recovered.min(by: { $0.firstRecord < $1.firstRecord }),
               let latest = recovered.max(by: { $0.appliedThrough < $1.appliedThrough }) else {
-            return "部分日汇总文件损坏，已从明细持久化恢复可读范围（原文件已保留）"
+            return L("部分日汇总文件损坏，已从明细持久化恢复可读范围（原文件已保留）")
         }
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.locale = L10n.locale
         formatter.timeZone = TimeZone(identifier: earliest.timeZoneID) ?? .current
         formatter.dateFormat = "MM-dd HH:mm"
         let rangeText = "\(formatter.string(from: earliest.firstRecord))–\(formatter.string(from: latest.appliedThrough))"
-        return "部分日汇总文件损坏，已从明细持久化恢复可读范围（\(rangeText)，原文件已保留）"
+        return Lf("部分日汇总文件损坏，已从明细持久化恢复可读范围（%@，原文件已保留）", rangeText)
     }
 
     func include(_ bucket: UsageBucket, allowRecovery: Bool = false) {

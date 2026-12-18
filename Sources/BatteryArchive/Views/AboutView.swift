@@ -6,10 +6,11 @@ struct AboutView: View {
     @Environment(UpdateChecker.self) private var updateChecker
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         VStack(spacing: 0) {
             ProductPageHeader(
-                title: "关于",
-                subtitle: "版本信息、软件更新与开源项目",
+                title: L("关于"),
+                subtitle: L("版本信息、软件更新与开源项目"),
                 systemImage: "info.circle.fill",
                 tint: .bbBlue
             )
@@ -34,6 +35,7 @@ struct AboutContentStack: View {
     @State private var copyFeedbackTask: Task<Void, Never>?
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
             brandHeroCard
             softwareUpdateCard
@@ -76,7 +78,7 @@ struct AboutContentStack: View {
                 HStack(spacing: 6) {
                     metaChip(icon: "laptopcomputer", text: AppBrand.minimumSystemVersion)
                     metaChip(icon: "doc.text", text: AppBrand.licenseName)
-                    metaChip(icon: "lock.shield", text: "本机优先")
+                    metaChip(icon: "lock.shield", text: L("本机优先"))
                 }
                 .padding(.top, 2)
             }
@@ -90,12 +92,12 @@ struct AboutContentStack: View {
                     Image(systemName: copiedDiagnostics ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 11, weight: .semibold))
                         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                    Text(copiedDiagnostics ? "已拷贝" : "拷贝环境信息")
+                    Text(copiedDiagnostics ? L("已拷贝") : L("拷贝环境信息"))
                 }
             }
             .adaptiveGlassButton(tint: copiedDiagnostics ? .bbMint : nil)
             .controlSize(.small)
-            .help("拷贝应用版本、macOS 版本与芯片架构信息，便于反馈问题")
+            .help(L("拷贝应用版本、macOS 版本与芯片架构信息，便于反馈问题"))
         }
         .productCard(padding: 20, accent: .bbBlue)
     }
@@ -135,7 +137,7 @@ struct AboutContentStack: View {
     private var softwareUpdateCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             SectionHeader(
-                title: "软件更新",
+                title: L("软件更新"),
                 systemImage: "arrow.triangle.2.circlepath.circle.fill",
                 tint: updateAccent
             ) {
@@ -154,7 +156,7 @@ struct AboutContentStack: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        Text(updateChecker.isChecking ? "正在检查…" : "检查更新")
+                        Text(updateChecker.isChecking ? L("正在检查…") : L("检查更新"))
                     }
                 }
                 .adaptiveGlassButton(tint: .bbBlue)
@@ -168,10 +170,10 @@ struct AboutContentStack: View {
 
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("自动检查更新")
+                    Text(L("自动检查更新"))
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
-                    Text("默认关闭；开启后最多每 24 小时向 GitHub Releases 查询一次最新版本，绝不上传任何本机数据")
+                    Text(L("默认关闭；开启后最多每 24 小时向 GitHub Releases 查询一次最新版本，绝不上传任何本机数据"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -194,7 +196,7 @@ struct AboutContentStack: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .accessibilityLabel("自动检查更新")
+                .accessibilityLabel(L("自动检查更新"))
             }
         }
         .productCard(accent: updateAccent)
@@ -208,7 +210,7 @@ struct AboutContentStack: View {
             HStack(spacing: 12) {
                 BrandSymbol(systemImage: "sparkles", tint: .bbBlue, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("当前版本 v\(AppBrand.currentVersion) (Build \(AppBrand.currentBuild))")
+                    Text(Lf("当前版本 v%@ (Build %@)", AppBrand.currentVersion, AppBrand.currentBuild))
                         .font(BBType.bodyMedium.monospacedDigit())
                         .foregroundStyle(Color.bbInk)
                     Text(lastCheckedCaption)
@@ -216,7 +218,7 @@ struct AboutContentStack: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Button("Releases 页面") {
+                Button(L("Releases 页面")) {
                     NSWorkspace.shared.open(AppBrand.releasesURL)
                 }
                 .adaptiveGlassButton()
@@ -230,10 +232,10 @@ struct AboutContentStack: View {
                     .controlSize(.small)
                     .frame(width: 30, height: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("正在检查新版本…")
+                    Text(L("正在检查新版本…"))
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
-                    Text("正在连接 GitHub Releases 查询 \(AppBrand.repositoryDisplayPath)")
+                    Text(Lf("正在连接 GitHub Releases 查询 %@", AppBrand.repositoryDisplayPath))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -245,16 +247,23 @@ struct AboutContentStack: View {
             HStack(spacing: 12) {
                 BrandSymbol(systemImage: "checkmark.circle.fill", tint: .bbMint, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已是最新版本")
+                    Text(L("已是最新版本"))
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
-                    Text("当前 v\(AppBrand.currentVersion) 与最新正式版 v\(latestVersion.description) 一致 · 检查于 \(formattedCheckTime(checkedAt))")
+                    Text(
+                        Lf(
+                            "当前 v%@ 与最新正式版 v%@ 一致 · 检查于 %@",
+                            AppBrand.currentVersion,
+                            latestVersion.description,
+                            formattedCheckTime(checkedAt)
+                        )
+                    )
                         .font(BBType.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                Button("更新日志") {
+                Button(L("更新日志")) {
                     NSWorkspace.shared.open(releaseURL)
                 }
                 .adaptiveGlassButton()
@@ -269,13 +278,13 @@ struct AboutContentStack: View {
                     BrandSymbol(systemImage: "arrow.down.circle.fill", tint: .bbBlue, size: 32)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 7) {
-                            Text("发现新版本 \(release.tagName)")
+                            Text(Lf("发现新版本 %@", release.tagName))
                                 .font(BBType.cardTitle.monospacedDigit())
                                 .foregroundStyle(Color.bbInk)
                             if isSkipped {
-                                StatusPillBadge(text: "已跳过", tint: .secondary)
+                                StatusPillBadge(text: L("已跳过"), tint: .secondary)
                             } else {
-                                StatusPillBadge(text: "可更新", tint: .bbBlue)
+                                StatusPillBadge(text: L("可更新"), tint: .bbBlue)
                             }
                         }
                         Text(releaseMetadataLine(release: release, checkedAt: checkedAt))
@@ -297,13 +306,13 @@ struct AboutContentStack: View {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down.to.line")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(release.dmgDownloadURL != nil ? "下载安装包 (.dmg)" : "前往下载")
+                            Text(release.dmgDownloadURL != nil ? L("下载安装包 (.dmg)") : L("前往下载"))
                         }
                     }
                     .adaptiveGlassButton(tint: .bbBlue)
                     .controlSize(.small)
 
-                    Button("查看发布说明") {
+                    Button(L("查看发布说明")) {
                         NSWorkspace.shared.open(release.releasePageURL)
                     }
                     .adaptiveGlassButton()
@@ -312,13 +321,13 @@ struct AboutContentStack: View {
                     Spacer(minLength: 8)
 
                     if isSkipped {
-                        Button("取消跳过") {
+                        Button(L("取消跳过")) {
                             updateChecker.clearSkippedVersion()
                         }
                         .adaptiveGlassButton()
                         .controlSize(.small)
                     } else {
-                        Button("跳过此版本") {
+                        Button(L("跳过此版本")) {
                             updateChecker.skipVersion(release)
                         }
                         .buttonStyle(.plain)
@@ -339,12 +348,12 @@ struct AboutContentStack: View {
                         .font(BBType.captionMedium)
                         .foregroundStyle(Color.bbInk)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("检查时间：\(formattedCheckTime(checkedAt))")
+                    Text(Lf("检查时间：%@", formattedCheckTime(checkedAt)))
                         .font(BBType.micro.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Button("前往 Releases") {
+                Button(L("前往 Releases")) {
                     NSWorkspace.shared.open(AppBrand.releasesURL)
                 }
                 .adaptiveGlassButton(tint: .bbAmber)
@@ -356,9 +365,9 @@ struct AboutContentStack: View {
 
     private var lastCheckedCaption: String {
         guard let last = updateChecker.lastCheckedAt else {
-            return "尚未检查更新 · 点击右上角按钮检查最新正式版"
+            return L("尚未检查更新 · 点击右上角按钮检查最新正式版")
         }
-        return "上次检查：\(formattedCheckTime(last))"
+        return Lf("上次检查：%@", formattedCheckTime(last))
     }
 
     private func releaseNotesWell(_ notes: String) -> some View {
@@ -399,7 +408,7 @@ struct AboutContentStack: View {
                 }
             }
             if hasMoreLines {
-                Text("更多变更请点击下方「查看发布说明」查看完整日志…")
+                Text(L("更多变更请点击下方「查看发布说明」查看完整日志…"))
                     .font(BBType.micro)
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
@@ -423,18 +432,16 @@ struct AboutContentStack: View {
     private func releaseMetadataLine(release: ReleaseInfo, checkedAt: Date) -> String {
         var parts = ["v\(AppBrand.currentVersion) → v\(release.version.description)"]
         if let published = release.publishedAt {
-            let dateStr = ProductDateFormatting.string(
+            let dateStr = ProductDateFormatting.localizedYearMonthDay(
                 from: published,
-                format: "yyyy年M月d日",
-                timeZone: .current,
-                localeIdentifier: "zh_CN"
+                timeZone: .current
             )
-            parts.append("发布于 \(dateStr)")
+            parts.append(Lf("发布于 %@", dateStr))
         }
         if let size = release.formattedAssetSize {
             parts.append("DMG \(size)")
         } else {
-            parts.append("检查于 \(formattedCheckTime(checkedAt))")
+            parts.append(Lf("检查于 %@", formattedCheckTime(checkedAt)))
         }
         return parts.joined(separator: " · ")
     }
@@ -442,17 +449,16 @@ struct AboutContentStack: View {
     private func formattedCheckTime(_ date: Date) -> String {
         let calendar = Calendar.current
         if calendar.isDateInToday(date) {
-            return "今天 " + ProductDateFormatting.string(
+            let timeStr = ProductDateFormatting.string(
                 from: date,
                 format: "HH:mm",
                 timeZone: calendar.timeZone
             )
+            return Lf("今天 %@", timeStr)
         }
-        return ProductDateFormatting.string(
+        return ProductDateFormatting.localizedMonthDayTime(
             from: date,
-            format: "M月d日 HH:mm",
-            timeZone: calendar.timeZone,
-            localeIdentifier: "zh_CN"
+            timeZone: calendar.timeZone
         )
     }
 
@@ -461,7 +467,7 @@ struct AboutContentStack: View {
     private var projectLinksCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(
-                title: "开源项目与支持",
+                title: L("开源项目与支持"),
                 systemImage: "chevron.left.forwardslash.chevron.right",
                 tint: .bbTeal
             )
@@ -470,7 +476,7 @@ struct AboutContentStack: View {
                 AboutLinkRow(
                     icon: "shippingbox.fill",
                     tint: .bbBlue,
-                    title: "GitHub 项目主页",
+                    title: L("GitHub 项目主页"),
                     subtitle: AppBrand.repositoryDisplayPath,
                     url: AppBrand.repositoryURL
                 )
@@ -478,24 +484,24 @@ struct AboutContentStack: View {
                 AboutLinkRow(
                     icon: "tag.fill",
                     tint: .bbMint,
-                    title: "版本发布与更新日志",
-                    subtitle: "下载历史版本 DMG 与查看 SHA-256 校验和",
+                    title: L("版本发布与更新日志"),
+                    subtitle: L("下载历史版本 DMG 与查看 SHA-256 校验和"),
                     url: AppBrand.releasesURL
                 )
                 Divider().opacity(0.36).padding(.leading, 44)
                 AboutLinkRow(
                     icon: "ladybug.fill",
                     tint: .bbAmber,
-                    title: "反馈问题与功能建议",
-                    subtitle: "在 GitHub Issues 提交 Bug 报告或讨论新想法",
+                    title: L("反馈问题与功能建议"),
+                    subtitle: L("在 GitHub Issues 提交 Bug 报告或讨论新想法"),
                     url: AppBrand.issuesURL
                 )
                 Divider().opacity(0.36).padding(.leading, 44)
                 AboutLinkRow(
                     icon: "doc.text.fill",
                     tint: .bbTeal,
-                    title: "开源协议（\(AppBrand.licenseName)）",
-                    subtitle: "纯原生 Swift 实现，零第三方依赖，可自由使用与修改",
+                    title: Lf("开源协议（%@）", AppBrand.licenseName),
+                    subtitle: L("纯原生 Swift 实现，零第三方依赖，可自由使用与修改"),
                     url: AppBrand.licenseURL
                 )
             }
@@ -507,7 +513,7 @@ struct AboutContentStack: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.bbTeal)
                     .padding(.top, 1.5)
-                Text("隐私承诺：所有电量、功耗与电池健康记录均仅保存在本机。仅在你点击「检查更新」或手动开启「自动检查更新」时，才会向 GitHub 发起只读版本查询，无遥测、无账号、无统计上报。")
+                Text(L("隐私承诺：所有电量、功耗与电池健康记录均仅保存在本机。仅在你点击「检查更新」或手动开启「自动检查更新」时，才会向 GitHub 发起只读版本查询，无遥测、无账号、无统计上报。"))
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -601,6 +607,6 @@ private struct AboutLinkRow: View {
         }
         .buttonStyle(ProductPressStyle())
         .onHover { hovered = $0 }
-        .accessibilityHint("在浏览器中打开 \(url.absoluteString)")
+        .accessibilityHint(Lf("在浏览器中打开 %@", url.absoluteString))
     }
 }

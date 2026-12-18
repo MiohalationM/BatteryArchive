@@ -39,12 +39,12 @@ struct ChargePolicySnapshot: Equatable {
 
     var statusLabel: String {
         switch status {
-        case .configured: targetPercent.map { "\($0)%" } ?? "目标未知"
-        case .noActiveLimit: "未设置"
-        case .conflictingPolicies: "策略冲突"
-        case .unknownPolicy: "暂不可用"
-        case .unavailable: "暂不可用"
-        case .stale: "读取已过期"
+        case .configured: targetPercent.map { "\($0)%" } ?? L("目标未知")
+        case .noActiveLimit: L("未设置")
+        case .conflictingPolicies: L("策略冲突")
+        case .unknownPolicy: L("暂不可用")
+        case .unavailable: L("暂不可用")
+        case .stale: L("读取已过期")
         }
     }
 

@@ -103,9 +103,9 @@ final class UsageHistoryStore {
             prune(now: now)
             try dailyStore.flush()
             if expiredLines >= 60, dailyStore.canDiscardDetailedHistory { try compact() }
-            lastError = rejectedOverlap ? "使用记录时间重叠，已跳过重叠区间并保存其余记录" : nil
+            lastError = rejectedOverlap ? L("使用记录时间重叠，已跳过重叠区间并保存其余记录") : nil
         } catch {
-            lastError = "使用记录未能完整保存：\(error.localizedDescription)"
+            lastError = Lf("使用记录未能完整保存：%@", error.localizedDescription)
         }
     }
 
@@ -134,7 +134,7 @@ final class UsageHistoryStore {
                 }
             }
         } catch {
-            page.error = "使用历史暂不可读取：\(error.localizedDescription)"
+            page.error = Lf("使用历史暂不可读取：%@", error.localizedDescription)
         }
         return page
     }
@@ -174,7 +174,7 @@ final class UsageHistoryStore {
             try dailyStore.flush()
             prune(now: now)
         } catch {
-            lastError = "使用历史暂不可读取：\(error.localizedDescription)"
+            lastError = Lf("使用历史暂不可读取：%@", error.localizedDescription)
         }
     }
 

@@ -186,7 +186,11 @@ final class PowerSampler {
     /// 充电剩余时间展示优先级：100% 目标且仅有未聚合单点实时功率时优先采用系统估算，
     /// 历史斜率、已聚合功率证据或自定义充电上限仍优先 App 估算。
     var preferredChargeEstimate: EstimationResult? {
-        RuntimeEstimator.preferredChargeEstimate(app: chargeEstimate, system: systemReportedChargeEstimate)
+        RuntimeEstimator.preferredChargeEstimate(
+            app: chargeEstimate,
+            system: systemReportedChargeEstimate,
+            currentLevel: currentLevelKnown ? currentLevel : nil
+        )
     }
 
     /// 最近完成的分钟聚合环形缓冲（估算器输入，硬上限）
@@ -242,6 +246,8 @@ final class PowerSampler {
     @ObservationIgnored private var isPowerPageVisible: Bool = false
     @ObservationIgnored private var chargeCompletionTracker = ChargeCompletionTracker()
     @ObservationIgnored private var estimateStateSince = Date()
+    /// 标记本次启动是否已完成首次有效供电状态的连续性恢复，仅在冷启动首读时允许回溯磁盘快照。
+    @ObservationIgnored private var hasEstablishedInitialContinuity = false
     @ObservationIgnored private let isDisplayAwake: @Sendable () -> Bool
     /// 高级采样开关持久化键
     private static let helperEnabledKey = "BatteryArchiveHelperEnabled"
@@ -297,6 +303,7 @@ final class PowerSampler {
         lastUsageExternal = nil
 
         let reading = reader.readBatteryReading()
+        hasEstablishedInitialContinuity = false
         estimateStateSince = Date()
 
         // 首次启动时若窗口已经停留在功耗页（如启动直达功耗页），同步拉起按需归因采样。
@@ -510,9 +517,10 @@ final class PowerSampler {
         }
     }
 
-    /// IOPS 电源变化也检查慢变策略；普通热状态/低电量模式通知不启动 pmset。
+    /// IOPS 电源变化也检查慢变策略并失效适配器缓存（确保 USB-C ↔ MagSafe 3 换口即时更新）。
     private func handlePowerSourceEvent() {
         guard isStarted else { return }
+        reader.invalidateAdapterCache()
         chargePolicyMonitor.refreshIfNeeded(force: true)
         handleSystemEvent()
     }
@@ -1116,7 +1124,18 @@ final class PowerSampler {
         let known = external != nil
         lastBaseSampleMonotonic = known ? ProcessInfo.processInfo.systemUptime : nil
         if known != currentSourceKnown || (known && (external != currentExternalConnected || ps.isCharging != currentIsCharging)) {
-            estimateStateSince = readAt
+            if !hasEstablishedInitialContinuity, known, let external {
+                hasEstablishedInitialContinuity = true
+                estimateStateSince = RuntimeEstimator.restoredContinuityStart(
+                    snapshots: dataStore.localSnapshots(limit: 120),
+                    now: readAt,
+                    externalConnected: external,
+                    isCharging: ps.isCharging
+                )
+            } else {
+                if known { hasEstablishedInitialContinuity = true }
+                estimateStateSince = readAt
+            }
         }
         if !known { invalidateChargingObservationContinuity(at: readAt) }
         if known {
@@ -1155,11 +1174,7 @@ final class PowerSampler {
         // currentInfo 只承载界面使用的元数据。电压、电流、温度和功率已有独立
         // 可观察字段；若把这些高频值也纳入 BatteryInfo 等值比较，会平白多触发
         // 一次读取该属性的视图更新。
-        if shouldPublishMetadata(info) {
-            currentInfo = info
-            // 容量信息更新时，若系统健康值尚未取得，同步刷新容量比估算占位
-            if !healthMetric.sourceIsSystem { applyFallbackHealth() }
-        }
+        publishMetadataIfNeeded(info)
         // 检查策略快照在当前采样时刻的有效性；一旦超过 TTL 立即降级为 stale，
         // 防止过期目标继续渗透到完成证据、通知和充电估算中。
         // chargePolicyRevision 由 ChargePolicyMonitor 单一维护，短暂 stale 后刷新同目标不破坏长充电会话的完成证据。
@@ -1525,6 +1540,13 @@ final class PowerSampler {
         chargeCompletionTracker.reset()
     }
 
+    func publishMetadataIfNeeded(_ info: BatteryInfo?) {
+        guard shouldPublishMetadata(info) else { return }
+        currentInfo = info
+        // 容量信息更新时，若系统健康值尚未取得，同步刷新容量比估算占位
+        if !healthMetric.sourceIsSystem { applyFallbackHealth() }
+    }
+
     private func shouldPublishMetadata(_ info: BatteryInfo?) -> Bool {
         guard let info else { return currentInfo != nil }
         guard let currentInfo else { return true }
@@ -1539,6 +1561,7 @@ final class PowerSampler {
             || info.chargeStatus != currentInfo.chargeStatus
             || info.adapterWatts != currentInfo.adapterWatts
             || info.adapterProtocol != currentInfo.adapterProtocol
+            || info.adapterDetails != currentInfo.adapterDetails
     }
 
     private func sampleStorage() {

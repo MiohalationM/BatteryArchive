@@ -69,12 +69,12 @@ final class LoginItemState {
 
     var statusSubtitle: String {
         switch status {
-        case .enabled: "已在登录项中启用"
-        case .notRegistered: "关闭"
-        case .requiresApproval: "需要在系统设置中允许"
+        case .enabled: L("已在登录项中启用")
+        case .notRegistered: L("关闭")
+        case .requiresApproval: L("需要在系统设置中允许")
         // .notFound（BTM 无记录）不等于永久不支持：首次安装未注册即此状态，
         // 展示为未注册并允许用户开启；不要把它当环境错误禁用开关。
-        case .notFound: "关闭（尚未注册）"
+        case .notFound: L("关闭（尚未注册）")
         }
     }
 
@@ -144,7 +144,9 @@ final class LoginItemState {
     }
 
     static func describe(_ error: Error, target: Bool) -> String {
-        let action = target ? "开启" : "关闭"
-        return "\(action)开机自启动失败：\(error.localizedDescription)"
+        if target {
+            return Lf("开启开机自启动失败：%@", error.localizedDescription)
+        }
+        return Lf("关闭开机自启动失败：%@", error.localizedDescription)
     }
 }

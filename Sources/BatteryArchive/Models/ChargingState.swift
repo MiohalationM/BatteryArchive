@@ -12,9 +12,9 @@ enum ChargingStatusPresentation {
         }
         if let targetPercent, (80...100).contains(targetPercent),
            level.isFinite, level >= Double(targetPercent) {
-            return targetPercent == 100 ? "电池已充满 · 接电供电" : "已达设定上限 \(targetPercent)% · 接电供电"
+            return targetPercent == 100 ? L("电池已充满 · 接电供电") : Lf("已达设定上限 %d%% · 接电供电", targetPercent)
         }
-        return "已接电，未充电"
+        return L("已接电，未充电")
     }
 }
 
@@ -36,9 +36,9 @@ enum ChargingBehaviorState: String, Codable, Equatable, Sendable {
 
     var displayLabel: String {
         switch self {
-        case .observedCharging: "正在充电"
-        case .otherConfirmedPause: "系统已暂停充电"
-        case .reasonUnknown: "未充电 · 原因未确认"
+        case .observedCharging: L("正在充电")
+        case .otherConfirmedPause: L("系统已暂停充电")
+        case .reasonUnknown: L("未充电 · 原因未确认")
         }
     }
 }
@@ -59,8 +59,8 @@ enum ChargingPauseReason: String, Codable, Equatable, Sendable {
 
     var displayLabel: String {
         switch self {
-        case .thermalProtection: "温度保护"
-        case .unknown: "原因未确认"
+        case .thermalProtection: L("温度保护")
+        case .unknown: L("原因未确认")
         }
     }
 }
@@ -74,7 +74,7 @@ struct ChargingBehaviorObservation: Codable, Equatable, Sendable {
 
     var displayLabel: String {
         if state == .otherConfirmedPause {
-            return reason == .thermalProtection ? "因温度保护暂停充电" : "系统已暂停充电"
+            return reason == .thermalProtection ? L("因温度保护暂停充电") : L("系统已暂停充电")
         }
         return state.displayLabel
     }

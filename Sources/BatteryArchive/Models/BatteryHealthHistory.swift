@@ -127,6 +127,7 @@ enum HealthTrendMetric: String, CaseIterable, Identifiable, Sendable {
     case cycleCount = "循环次数"
 
     var id: Self { self }
+    var displayLabel: String { L(rawValue) }
 }
 
 enum HealthTrendRange: String, CaseIterable, Identifiable, Sendable {
@@ -136,6 +137,7 @@ enum HealthTrendRange: String, CaseIterable, Identifiable, Sendable {
     case all = "全部"
 
     var id: Self { self }
+    var displayLabel: String { L(rawValue) }
 }
 
 struct BatteryHealthTrendSummary: Equatable, Sendable {

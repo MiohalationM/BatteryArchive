@@ -71,41 +71,41 @@ enum WakeTerminationReason: Equatable, Sendable {
         case .manual:
             return ""
         case .expired:
-            return "休眠控制已到期，已恢复系统默认休眠"
+            return L("休眠控制已到期，已恢复系统默认休眠")
         case .lowBattery(let threshold, let closedLid):
             return closedLid
-                ? "电量降至 \(threshold)% 以下，已恢复合盖休眠"
-                : "电量降至 \(threshold)% 以下，已自动停止保持唤醒"
+                ? Lf("电量降至 %d%% 以下，已恢复合盖休眠", threshold)
+                : Lf("电量降至 %d%% 以下，已自动停止保持唤醒", threshold)
         case .acDisconnected(let closedLid):
             return closedLid
-                ? "已拔掉外接电源，合盖继续运行已自动停止"
-                : "已拔掉外接电源，保持唤醒已自动停止"
+                ? L("已拔掉外接电源，合盖继续运行已自动停止")
+                : L("已拔掉外接电源，保持唤醒已自动停止")
         case .thermalProtection:
-            return "系统温度过高，已自动恢复合盖休眠以保护硬件"
+            return L("系统温度过高，已自动恢复合盖休眠以保护硬件")
         case .systemSleep:
-            return "系统进入睡眠，保持唤醒已自动结束"
+            return L("系统进入睡眠，保持唤醒已自动结束")
         case .occupied:
-            return "系统休眠已被其他程序禁用，无法接管"
+            return L("系统休眠已被其他程序禁用，无法接管")
         case .unknownPower:
-            return "无法确认供电状态，合盖继续运行已安全停止"
+            return L("无法确认供电状态，合盖继续运行已安全停止")
         case .externalRestore:
-            return "系统休眠设置已由其他方式恢复"
+            return L("系统休眠设置已由其他方式恢复")
         case .disconnected:
-            return "与后台辅助服务连接中断，已恢复默认休眠"
+            return L("与后台辅助服务连接中断，已恢复默认休眠")
         case .helperInstallFailed:
-            return "后台辅助服务安装失败或管理员授权已取消"
+            return L("后台辅助服务安装失败或管理员授权已取消")
         case .helperBusy:
-            return "后台辅助服务正在处理其他操作，请稍后重试"
+            return L("后台辅助服务正在处理其他操作，请稍后重试")
         case .helperNeedsUpdate:
-            return "后台辅助服务版本不匹配，请重新开启以更新"
+            return L("后台辅助服务版本不匹配，请重新开启以更新")
         case .helperUnavailable(let detail):
-            return detail.isEmpty ? "无法连接后台辅助服务" : detail
+            return detail.isEmpty ? L("无法连接后台辅助服务") : detail
         case .unsupportedHardware(let detail):
             return detail
         case .assertionFailed:
-            return "macOS 未能创建保持唤醒断言"
+            return L("macOS 未能创建保持唤醒断言")
         case .restoreUnconfirmed:
-            return "无法确认休眠已恢复，后台辅助服务将自动重试"
+            return L("无法确认休眠已恢复，后台辅助服务将自动重试")
         }
     }
 
@@ -114,40 +114,40 @@ enum WakeTerminationReason: Equatable, Sendable {
         switch self {
         case .lowBattery(let threshold, let closedLid):
             return (
-                title: closedLid ? "合盖继续运行已自动停止" : "保持唤醒已自动停止",
+                title: closedLid ? L("合盖继续运行已自动停止") : L("保持唤醒已自动停止"),
                 body: closedLid
-                    ? "电量已降至 \(threshold)% 保护阈值，系统合盖休眠已恢复。"
-                    : "电量已降至 \(threshold)% 保护阈值，已恢复系统默认休眠。",
+                    ? Lf("电量已降至 %d%% 保护阈值，系统合盖休眠已恢复。", threshold)
+                    : Lf("电量已降至 %d%% 保护阈值，已恢复系统默认休眠。", threshold),
                 identifier: "sleep-control-low-battery"
             )
         case .acDisconnected(let closedLid):
             return (
-                title: closedLid ? "合盖继续运行已自动停止" : "保持唤醒已自动停止",
-                body: "检测到已断开外接电源，按当前电源策略已恢复系统默认休眠。",
+                title: closedLid ? L("合盖继续运行已自动停止") : L("保持唤醒已自动停止"),
+                body: L("检测到已断开外接电源，按当前电源策略已恢复系统默认休眠。"),
                 identifier: "sleep-control-ac-disconnected"
             )
         case .thermalProtection:
             return (
-                title: "温度过高 · 合盖继续运行已停止",
-                body: "系统进入高热压力状态，已自动恢复合盖休眠以保护硬件。",
+                title: L("温度过高 · 合盖继续运行已停止"),
+                body: L("系统进入高热压力状态，已自动恢复合盖休眠以保护硬件。"),
                 identifier: "sleep-control-thermal"
             )
         case .unknownPower:
             return (
-                title: "合盖继续运行已安全停止",
-                body: "持续无法读取有效供电状态，已自动恢复系统默认休眠。",
+                title: L("合盖继续运行已安全停止"),
+                body: L("持续无法读取有效供电状态，已自动恢复系统默认休眠。"),
                 identifier: "sleep-control-unknown-power"
             )
         case .disconnected:
             return (
-                title: "合盖继续运行已中断",
-                body: "与后台辅助服务的连接意外断开，系统合盖休眠已自动恢复。",
+                title: L("合盖继续运行已中断"),
+                body: L("与后台辅助服务的连接意外断开，系统合盖休眠已自动恢复。"),
                 identifier: "sleep-control-disconnected"
             )
         case .restoreUnconfirmed:
             return (
-                title: "合盖休眠恢复未确认",
-                body: "暂时无法确认系统休眠是否已恢复，后台辅助服务将持续尝试自动恢复。",
+                title: L("合盖休眠恢复未确认"),
+                body: L("暂时无法确认系统休眠是否已恢复，后台辅助服务将持续尝试自动恢复。"),
                 identifier: "sleep-control-restore-unconfirmed"
             )
         default:
@@ -312,14 +312,14 @@ enum SleepControlPolicy {
             switch mode {
             case .preventIdle:
                 return isRunning
-                    ? "系统保持运行，闲置期间屏幕可按系统设置自动息屏。"
-                    : "阻止闲置休眠，屏幕可按系统设置自动息屏。"
+                    ? L("系统保持运行，闲置期间屏幕可按系统设置自动息屏。")
+                    : L("阻止闲置休眠，屏幕可按系统设置自动息屏。")
             case .keepDisplayOn:
                 return isRunning
-                    ? "系统与屏幕均保持常亮，不会因闲置自动息屏。"
-                    : "闲置期间同时保持系统运行与屏幕常亮。"
+                    ? L("系统与屏幕均保持常亮，不会因闲置自动息屏。")
+                    : L("闲置期间同时保持系统运行与屏幕常亮。")
             case .keepAwakeClosedLid:
-                return capability.unsupportedClosedLidReason ?? "当前机型不支持合盖继续运行。"
+                return capability.unsupportedClosedLidReason ?? L("当前机型不支持合盖继续运行。")
             }
         }
 
@@ -331,24 +331,24 @@ enum SleepControlPolicy {
             if externalDisplayConnected {
                 if onAC {
                     return isRunning
-                        ? "已插电连外接屏：系统防休眠且可息屏，合盖进入系统原生合盖模式。"
-                        : "已插电连外接屏：开盖防休眠可息屏，合盖将进入系统原生合盖模式。"
+                        ? L("已插电连外接屏：系统防休眠且可息屏，合盖进入系统原生合盖模式。")
+                        : L("已插电连外接屏：开盖防休眠可息屏，合盖将进入系统原生合盖模式。")
                 } else if onBattery {
                     return isRunning
-                        ? "离电连外接屏：开盖防休眠可息屏；离电合盖仍会休眠，需用「合盖运行」。"
-                        : "离电连外接屏：开盖防闲置休眠；离电合盖仍会休眠，需选「合盖运行」。"
+                        ? L("离电连外接屏：开盖防休眠可息屏；离电合盖仍会休眠，需用「合盖运行」。")
+                        : L("离电连外接屏：开盖防闲置休眠；离电合盖仍会休眠，需选「合盖运行」。")
                 } else {
-                    return "开盖防闲置休眠，屏幕可自动息屏；仅插电连外接屏时合盖可继续运行。"
+                    return L("开盖防闲置休眠，屏幕可自动息屏；仅插电连外接屏时合盖可继续运行。")
                 }
             } else {
                 if onBattery {
                     return isRunning
-                        ? "离电开盖防闲置休眠，屏幕可自动息屏；未连外接屏，合盖仍会休眠。"
-                        : "离电开盖防闲置休眠，屏幕可自动息屏；无外接屏合盖仍会休眠。"
+                        ? L("离电开盖防闲置休眠，屏幕可自动息屏；未连外接屏，合盖仍会休眠。")
+                        : L("离电开盖防闲置休眠，屏幕可自动息屏；无外接屏合盖仍会休眠。")
                 } else {
                     return isRunning
-                        ? "开盖防闲置休眠，屏幕可自动息屏；未连外接屏，合盖仍会休眠。"
-                        : "开盖防闲置休眠，屏幕可自动息屏；无外接屏合盖仍会休眠。"
+                        ? L("开盖防闲置休眠，屏幕可自动息屏；未连外接屏，合盖仍会休眠。")
+                        : L("开盖防闲置休眠，屏幕可自动息屏；无外接屏合盖仍会休眠。")
                 }
             }
 
@@ -356,32 +356,32 @@ enum SleepControlPolicy {
             if externalDisplayConnected {
                 if onAC {
                     return isRunning
-                        ? "已插电连外接屏：屏幕保持常亮，合盖进入原生合盖模式且外接屏常亮。"
-                        : "已插电连外接屏：开盖全屏常亮，合盖进入原生合盖模式且外接屏常亮。"
+                        ? L("已插电连外接屏：屏幕保持常亮，合盖进入原生合盖模式且外接屏常亮。")
+                        : L("已插电连外接屏：开盖全屏常亮，合盖进入原生合盖模式且外接屏常亮。")
                 } else if onBattery {
                     return isRunning
-                        ? "离电连外接屏：开盖屏幕常亮；离电合盖仍会休眠，需用「合盖运行」。"
-                        : "离电连外接屏：开盖保持屏幕常亮；离电合盖仍会休眠，需选「合盖运行」。"
+                        ? L("离电连外接屏：开盖屏幕常亮；离电合盖仍会休眠，需用「合盖运行」。")
+                        : L("离电连外接屏：开盖保持屏幕常亮；离电合盖仍会休眠，需选「合盖运行」。")
                 } else {
-                    return "开盖保持系统与屏幕常亮；仅插电连外接屏时合盖可保持外接屏常亮。"
+                    return L("开盖保持系统与屏幕常亮；仅插电连外接屏时合盖可保持外接屏常亮。")
                 }
             } else {
                 if onBattery {
                     return isRunning
-                        ? "离电开盖保持系统与屏幕常亮；未连外接屏，合盖仍会休眠。"
-                        : "离电开盖保持系统与屏幕常亮；无外接屏合盖仍会休眠。"
+                        ? L("离电开盖保持系统与屏幕常亮；未连外接屏，合盖仍会休眠。")
+                        : L("离电开盖保持系统与屏幕常亮；无外接屏合盖仍会休眠。")
                 } else {
                     return isRunning
-                        ? "开盖保持系统与屏幕常亮；未连外接屏，合盖仍会休眠。"
-                        : "开盖保持系统与屏幕常亮；无外接屏合盖仍会休眠。"
+                        ? L("开盖保持系统与屏幕常亮；未连外接屏，合盖仍会休眠。")
+                        : L("开盖保持系统与屏幕常亮；无外接屏合盖仍会休眠。")
                 }
             }
 
         case .keepAwakeClosedLid:
             if closedLidSleepExternalDisplay {
-                return "合盖立即息屏，后台继续运行"
+                return L("合盖立即息屏，后台继续运行")
             } else {
-                return "合盖保持亮屏，不进入休眠"
+                return L("合盖保持亮屏，不进入休眠")
             }
         }
     }
@@ -396,12 +396,12 @@ enum SleepControlPolicy {
         switch powerScope {
         case .acOnly:
             return includesThermal
-                ? "仅外接电源 · 拔电或过热自动恢复"
-                : "仅外接电源 · 拔电自动恢复"
+                ? L("仅外接电源 · 拔电或过热自动恢复")
+                : L("仅外接电源 · 拔电自动恢复")
         case .batteryAndAC:
             return includesThermal
-                ? "插电/离电可用 · ≤\(threshold)% 或过热自动恢复"
-                : "插电/离电可用 · ≤\(threshold)% 自动恢复"
+                ? Lf("插电/离电可用 · ≤%d%% 或过热自动恢复", threshold)
+                : Lf("插电/离电可用 · ≤%d%% 自动恢复", threshold)
         }
     }
 
@@ -433,7 +433,7 @@ enum SleepControlPolicy {
         case .restoreFailed:
             return .restoreUnconfirmed
         case .active, .failed, .unavailable:
-            return .helperUnavailable("无法启用合盖继续运行，请稍后重试")
+            return .helperUnavailable(L("无法启用合盖继续运行，请稍后重试"))
         }
     }
 
@@ -442,15 +442,15 @@ enum SleepControlPolicy {
     /// - 其余精确到分钟/小时（与 UI 分钟刷新节奏一致）。
     static func formattedRemainingDuration(remainingSeconds: TimeInterval) -> String {
         if remainingSeconds < 60 {
-            return "不足 1 分钟"
+            return L("不足 1 分钟")
         }
         let clamped = max(1, Int(ceil(remainingSeconds / 60.0)))
         if clamped.isMultiple(of: 60) {
-            return "\(clamped / 60) 小时"
+            return Lf("%d 小时", clamped / 60)
         } else if clamped > 60 {
-            return "\(clamped / 60) 小时 \(clamped % 60) 分钟"
+            return Lf("%d 小时 %d 分钟", clamped / 60, clamped % 60)
         } else {
-            return "\(clamped) 分钟"
+            return Lf("%d 分钟", clamped)
         }
     }
 
@@ -458,15 +458,15 @@ enum SleepControlPolicy {
     /// 如 `"不足 1 分钟"`、`"42 分钟"`、`"1小时15分"`、`"8 小时"`。
     static func formattedCompactRemaining(remainingSeconds: TimeInterval) -> String {
         if remainingSeconds < 60 {
-            return "不足 1 分钟"
+            return L("不足 1 分钟")
         }
         let clamped = max(1, Int(ceil(remainingSeconds / 60.0)))
         if clamped.isMultiple(of: 60) {
-            return "\(clamped / 60) 小时"
+            return Lf("%d 小时", clamped / 60)
         } else if clamped > 60 {
-            return "\(clamped / 60)小时\(clamped % 60)分"
+            return Lf("%d小时%d分", clamped / 60, clamped % 60)
         } else {
-            return "\(clamped) 分钟"
+            return Lf("%d 分钟", clamped)
         }
     }
 
@@ -487,7 +487,7 @@ enum SleepControlPolicy {
             return timeString
         }
         if date > now {
-            return compact ? "明 \(timeString)" : "明天 \(timeString)"
+            return compact ? Lf("明 %@", timeString) : Lf("明天 %@", timeString)
         }
         return timeString
     }

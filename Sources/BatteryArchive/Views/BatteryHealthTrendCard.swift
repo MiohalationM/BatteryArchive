@@ -72,16 +72,17 @@ struct BatteryHealthTrendCard: View {
     }
 
     var body: some View {
+        let _ = AppLanguagePreferences.shared.revision
         let filtered = cached.filtered
         let summary = cached.summary
         let entries = cached.entries
 
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "健康度趋势", systemImage: "chart.xyaxis.line", tint: .bbMint) {
+            SectionHeader(title: L("健康度趋势"), systemImage: "chart.xyaxis.line", tint: .bbMint) {
                 ProductSegmentedControl(
-                    title: "趋势指标",
+                    title: L("趋势指标"),
                     selection: metricBinding,
-                    options: HealthTrendMetric.allCases.map { .init($0, $0.rawValue) },
+                    options: HealthTrendMetric.allCases.map { .init($0, L($0.rawValue)) },
                     tint: .bbMint
                 )
                 .frame(width: 244)
@@ -89,9 +90,9 @@ struct BatteryHealthTrendCard: View {
 
             HStack(spacing: 10) {
                 ProductSegmentedControl(
-                    title: "时间范围",
+                    title: L("时间范围"),
                     selection: rangeBinding,
-                    options: HealthTrendRange.allCases.map { .init($0, $0.rawValue) },
+                    options: HealthTrendRange.allCases.map { .init($0, L($0.rawValue)) },
                     tint: .bbBlue
                 )
                 .frame(width: 236)
@@ -103,13 +104,13 @@ struct BatteryHealthTrendCard: View {
                    designCycles > 0
                 {
                     StatusPillBadge(
-                        text: "循环进度 \(endCycles) / \(designCycles)",
+                        text: Lf("循环进度 %d / %d", endCycles, designCycles),
                         systemImage: "arrow.2.circlepath",
                         tint: .bbBlue
                     )
                 } else if summary.recordCount > 0 {
                     StatusPillBadge(
-                        text: "已记录 \(summary.recordCount) 天",
+                        text: Lf("已记录 %d 天", summary.recordCount),
                         systemImage: "calendar",
                         tint: .bbMint
                     )
@@ -122,20 +123,20 @@ struct BatteryHealthTrendCard: View {
 
             if records.isEmpty {
                 EmptyChartState(
-                    title: "正在建立健康度基线",
-                    detail: "获取有效电池健康读数后将按天永久保存在本机，并自动绘制长期变化曲线",
+                    title: L("正在建立健康度基线"),
+                    detail: L("获取有效电池健康读数后将按天永久保存在本机，并自动绘制长期变化曲线"),
                     systemImage: "chart.xyaxis.line"
                 )
             } else if entries.isEmpty {
                 EmptyChartState(
-                    title: "所选范围内暂无记录",
-                    detail: "切换到更长时间范围或「全部」以查看历史健康度记录",
+                    title: L("所选范围内暂无记录"),
+                    detail: L("切换到更长时间范围或「全部」以查看历史健康度记录"),
                     systemImage: "calendar.badge.clock"
                 )
             } else if !cached.hasPlottableData {
                 EmptyChartState(
-                    title: "当前范围暂无该项读数",
-                    detail: "已保存基础记录，系统提供有效读数后会自动显示趋势",
+                    title: L("当前范围暂无该项读数"),
+                    detail: L("已保存基础记录，系统提供有效读数后会自动显示趋势"),
                     systemImage: "chart.xyaxis.line"
                 )
             } else {
@@ -152,7 +153,7 @@ struct BatteryHealthTrendCard: View {
                     Image(systemName: "checkmark.seal.fill")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Color.bbMint)
-                    Text("已记录今日健康基线，持续使用后会自动绘制变化曲线；电池健康永久保存在本机。")
+                    Text(L("已记录今日健康基线，持续使用后会自动绘制变化曲线；电池健康永久保存在本机。"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -160,7 +161,7 @@ struct BatteryHealthTrendCard: View {
                 .productWell(tint: .bbMint, padding: 10)
             }
 
-            Text("最大容量来自 macOS 系统报告，满充容量比为当前满充容量与设计容量之比，两者口径略有差异；记录按天永久保存在本机。")
+            Text(L("最大容量来自 macOS 系统报告，满充容量比为当前满充容量与设计容量之比，两者口径略有差异；记录按天永久保存在本机。"))
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -264,22 +265,22 @@ struct BatteryHealthTrendCard: View {
         if filteredCount >= 2 {
             if let delta = summary.healthDeltaPercent, delta.isFinite {
                 if abs(delta) < 0.05 {
-                    return ("健康度变化", "稳定", "")
+                    return (L("健康度变化"), L("稳定"), "")
                 }
                 let formatted = abs(delta - delta.rounded()) < 0.05
                     ? String(format: "%+.0f", delta)
                     : String(format: "%+.1f", delta)
-                return ("健康度变化", formatted, "%")
+                return (L("健康度变化"), formatted, "%")
             }
             if let end = summary.endHealthPercent, end.isFinite {
-                return ("最大容量", String(format: "%.0f", end), "%")
+                return (L("最大容量"), String(format: "%.0f", end), "%")
             }
-            return ("健康度变化", "—", "")
+            return (L("健康度变化"), "—", "")
         }
         if let end = summary.endHealthPercent, end.isFinite {
-            return ("最大容量", String(format: "%.0f", end), "%")
+            return (L("最大容量"), String(format: "%.0f", end), "%")
         }
-        return ("最大容量", "—", "")
+        return (L("最大容量"), "—", "")
     }
 
     private func cycleSummaryTileValues(
@@ -288,12 +289,12 @@ struct BatteryHealthTrendCard: View {
     ) -> (label: String, value: String, unit: String) {
         if filteredCount >= 2, let delta = summary.cycleDelta {
             let value = delta > 0 ? "+\(delta)" : "\(delta)"
-            return ("循环增量", value, "次")
+            return (L("循环增量"), value, L("次"))
         }
         if let end = summary.endCycleCount {
-            return ("循环次数", "\(end)", "次")
+            return (L("循环次数"), "\(end)", L("次"))
         }
-        return ("循环次数", "—", "")
+        return (L("循环次数"), "—", "")
     }
 
     private func capacitySummaryTileValues(
@@ -302,12 +303,12 @@ struct BatteryHealthTrendCard: View {
     ) -> (label: String, value: String, unit: String) {
         if filteredCount >= 2, let delta = summary.capacityDeltaMah {
             let value = delta > 0 ? "+\(delta)" : "\(delta)"
-            return ("容量变化", value, "mAh")
+            return (L("容量变化"), value, "mAh")
         }
         if let end = summary.endCapacityMah {
-            return ("当前满充容量", "\(end)", "mAh")
+            return (L("当前满充容量"), "\(end)", "mAh")
         }
-        return ("当前满充容量", "—", "")
+        return (L("当前满充容量"), "—", "")
     }
 
     // MARK: - 图例与当前选中摘要
@@ -318,44 +319,44 @@ struct BatteryHealthTrendCard: View {
             switch metric {
             case .healthPercent:
                 ChartLegendItem(
-                    label: "最大容量",
+                    label: L("最大容量"),
                     color: .bbMint,
                     value: summary.endHealthPercent.map { String(format: "%.0f%%", $0) }
                 )
                 dashedLegendItem(
-                    label: "满充容量比",
+                    label: L("满充容量比"),
                     color: .bbSlateBlue.opacity(0.72),
                     value: latestRatio.map { String(format: "%.1f%%", $0) }
                 )
             case .capacityMah:
                 ChartLegendItem(
-                    label: "满充容量",
+                    label: L("满充容量"),
                     color: .bbMint,
                     value: summary.endCapacityMah.map { "\($0) mAh" }
                 )
                 if let design = summary.designCapacityMah, design > 0 {
                     dashedLegendItem(
-                        label: "设计容量",
+                        label: L("设计容量"),
                         color: .bbBlue.opacity(0.75),
                         value: "\(design) mAh"
                     )
                 }
             case .cycleCount:
                 ChartLegendItem(
-                    label: "累计循环",
+                    label: L("累计循环"),
                     color: .bbBlue,
-                    value: summary.endCycleCount.map { "\($0) 次" }
+                    value: summary.endCycleCount.map { Lf("%d 次", $0) }
                 )
             }
 
             Spacer(minLength: 8)
 
             if summary.recordCount >= 2 {
-                Text("已记录 \(summary.recordCount) 天")
+                Text(Lf("已记录 %d 天", summary.recordCount))
                     .font(BBType.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else if summary.recordCount == 1 {
-                Text("已建基线 · 永久本机保存")
+                Text(L("已建基线 · 永久本机保存"))
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)
             }
@@ -402,13 +403,13 @@ struct BatteryHealthTrendCard: View {
 
             if let selectedEntry {
                 if let yVal = primaryYValue(for: selectedEntry.record) {
-                    RuleMark(x: .value("选中", selectedEntry.date))
+                    RuleMark(x: .value(L("选中"), selectedEntry.date))
                         .foregroundStyle(accent.opacity(0.45))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
-                    PointMark(x: .value("日期", selectedEntry.date), y: .value("值", yVal))
+                    PointMark(x: .value(L("日期"), selectedEntry.date), y: .value(L("值"), yVal))
                         .foregroundStyle(accent.opacity(0.22))
                         .symbolSize(160)
-                    PointMark(x: .value("日期", selectedEntry.date), y: .value("值", yVal))
+                    PointMark(x: .value(L("日期"), selectedEntry.date), y: .value(L("值"), yVal))
                         .foregroundStyle(accent)
                         .symbolSize(54)
                         .annotation(
@@ -419,7 +420,7 @@ struct BatteryHealthTrendCard: View {
                             selectionTooltip(selectedEntry, accent: accent)
                         }
                 } else {
-                    RuleMark(x: .value("选中", selectedEntry.date))
+                    RuleMark(x: .value(L("选中"), selectedEntry.date))
                         .foregroundStyle(accent.opacity(0.45))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3]))
                         .annotation(
@@ -555,17 +556,17 @@ struct BatteryHealthTrendCard: View {
         // 次级参考线：满充容量比 %（轻虚线）
         if ratioPoints.count == 1, let only = ratioPoints.first {
             PointMark(
-                x: .value("日期", only.date),
-                y: .value("满充容量比", only.value)
+                x: .value(L("日期"), only.date),
+                y: .value(L("满充容量比"), only.value)
             )
             .foregroundStyle(Color.bbSlateBlue.opacity(0.60))
             .symbolSize(28)
         } else {
             ForEach(ratioPoints) { point in
                 LineMark(
-                    x: .value("日期", point.date),
-                    y: .value("满充容量比", point.value),
-                    series: .value("系列", "满充容量比")
+                    x: .value(L("日期"), point.date),
+                    y: .value(L("满充容量比"), point.value),
+                    series: .value(L("系列"), L("满充容量比"))
                 )
                 .foregroundStyle(Color.bbSlateBlue.opacity(0.55))
                 .interpolationMethod(.linear)
@@ -577,9 +578,9 @@ struct BatteryHealthTrendCard: View {
         if systemPoints.count >= 2 {
             ForEach(systemPoints) { point in
                 LineMark(
-                    x: .value("日期", point.date),
-                    y: .value("最大容量", point.value),
-                    series: .value("系列", "最大容量")
+                    x: .value(L("日期"), point.date),
+                    y: .value(L("最大容量"), point.value),
+                    series: .value(L("系列"), L("最大容量"))
                 )
                 .foregroundStyle(Color.bbMint)
                 .interpolationMethod(.stepEnd)
@@ -589,8 +590,8 @@ struct BatteryHealthTrendCard: View {
 
         ForEach(systemNodes) { point in
             PointMark(
-                x: .value("日期", point.date),
-                y: .value("最大容量", point.value)
+                x: .value(L("日期"), point.date),
+                y: .value(L("最大容量"), point.value)
             )
             .foregroundStyle(Color.bbMint)
             .symbolSize(nodeSize)
@@ -609,11 +610,11 @@ struct BatteryHealthTrendCard: View {
         }
 
         if let design = designCapacity, design > 0 {
-            RuleMark(y: .value("设计容量", Double(design)))
+            RuleMark(y: .value(L("设计容量"), Double(design)))
                 .foregroundStyle(Color.bbBlue.opacity(0.55))
                 .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [5, 4]))
                 .annotation(position: .top, alignment: .trailing, spacing: 3) {
-                    Text("设计 \(design) mAh")
+                    Text(Lf("设计 %d mAh", design))
                         .font(BBType.micro.monospacedDigit())
                         .foregroundStyle(Color.bbBlue)
                         .padding(.horizontal, 6)
@@ -627,18 +628,18 @@ struct BatteryHealthTrendCard: View {
 
         if capacityPoints.count == 1, let only = capacityPoints.first {
             PointMark(
-                x: .value("日期", only.date),
-                y: .value("满充容量", only.value)
+                x: .value(L("日期"), only.date),
+                y: .value(L("满充容量"), only.value)
             )
             .foregroundStyle(Color.bbMint)
             .symbolSize(46)
         } else {
             ForEach(capacityPoints) { point in
                 AreaMark(
-                    x: .value("日期", point.date),
-                    yStart: .value("基线", yDomain.lowerBound),
-                    yEnd: .value("满充容量", point.value),
-                    series: .value("系列", "满充容量")
+                    x: .value(L("日期"), point.date),
+                    yStart: .value(L("基线"), yDomain.lowerBound),
+                    yEnd: .value(L("满充容量"), point.value),
+                    series: .value(L("系列"), L("满充容量"))
                 )
                 .foregroundStyle(
                     LinearGradient(
@@ -650,9 +651,9 @@ struct BatteryHealthTrendCard: View {
                 .interpolationMethod(.linear)
 
                 LineMark(
-                    x: .value("日期", point.date),
-                    y: .value("满充容量", point.value),
-                    series: .value("系列", "满充容量")
+                    x: .value(L("日期"), point.date),
+                    y: .value(L("满充容量"), point.value),
+                    series: .value(L("系列"), L("满充容量"))
                 )
                 .foregroundStyle(Color.bbMint)
                 .interpolationMethod(.linear)
@@ -662,8 +663,8 @@ struct BatteryHealthTrendCard: View {
             if capacityPoints.count <= 35 {
                 ForEach(capacityPoints) { point in
                     PointMark(
-                        x: .value("日期", point.date),
-                        y: .value("满充容量", point.value)
+                        x: .value(L("日期"), point.date),
+                        y: .value(L("满充容量"), point.value)
                     )
                     .foregroundStyle(Color.bbMint)
                     .symbolSize(18)
@@ -683,9 +684,9 @@ struct BatteryHealthTrendCard: View {
         if cyclePoints.count >= 2 {
             ForEach(cyclePoints) { point in
                 LineMark(
-                    x: .value("日期", point.date),
-                    y: .value("循环次数", point.value),
-                    series: .value("系列", "循环次数")
+                    x: .value(L("日期"), point.date),
+                    y: .value(L("循环次数"), point.value),
+                    series: .value(L("系列"), L("循环次数"))
                 )
                 .foregroundStyle(Color.bbBlue)
                 .interpolationMethod(.stepEnd)
@@ -695,8 +696,8 @@ struct BatteryHealthTrendCard: View {
 
         ForEach(cycleNodes) { point in
             PointMark(
-                x: .value("日期", point.date),
-                y: .value("循环次数", point.value)
+                x: .value(L("日期"), point.date),
+                y: .value(L("循环次数"), point.value)
             )
             .foregroundStyle(Color.bbBlue)
             .symbolSize(nodeSize)
@@ -719,31 +720,29 @@ struct BatteryHealthTrendCard: View {
 
     private func selectionTooltip(_ entry: PlotEntry, accent: Color) -> some View {
         let record = entry.record
-        let dateText = ProductDateFormatting.string(
+        let dateText = ProductDateFormatting.localizedYearMonthDay(
             from: entry.date,
-            format: "yyyy年M月d日",
-            timeZone: calendar.timeZone,
-            localeIdentifier: "zh_CN"
+            timeZone: calendar.timeZone
         )
         return VStack(alignment: .leading, spacing: 3) {
             Text(dateText)
                 .font(BBType.micro.monospacedDigit())
                 .foregroundStyle(.secondary)
             if let pct = record.systemHealthPercent {
-                Text(String(format: "最大容量 %.0f%%", pct))
+                Text(Lf("最大容量 %.0f%%", pct))
                     .font(.system(size: 11.5, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(Color.bbInk)
             }
             if let fcc = record.fullChargeCapacityMah {
-                Text("满充 \(fcc) mAh")
+                Text(Lf("满充 %d mAh", fcc))
                     .font(BBType.micro.monospacedDigit())
                     .foregroundStyle(Color.bbMint)
             }
-            Text("循环 \(record.cycleCount) 次")
+            Text(Lf("循环 %d 次", record.cycleCount))
                 .font(BBType.micro.monospacedDigit())
                 .foregroundStyle(Color.bbBlue)
             if let peakTemp = record.peakTemperatureC {
-                Text(String(format: "峰值温度 %.1f°C", peakTemp))
+                Text(Lf("峰值温度 %.1f°C", peakTemp))
                     .font(BBType.micro.monospacedDigit())
                     .foregroundStyle(Color.bbAmber)
             }
@@ -821,7 +820,7 @@ struct BatteryHealthTrendCard: View {
             from: date,
             format: spanDays > 300 ? "yy/M" : "M/d",
             timeZone: calendar.timeZone,
-            localeIdentifier: "zh_CN"
+            localeIdentifier: L10n.localeIdentifier
         )
     }
 
@@ -832,7 +831,7 @@ struct BatteryHealthTrendCard: View {
         case .capacityMah:
             "\(Int(value.rounded())) mAh"
         case .cycleCount:
-            "\(Int(value.rounded())) 次"
+            Lf("%d 次", Int(value.rounded()))
         }
     }
 

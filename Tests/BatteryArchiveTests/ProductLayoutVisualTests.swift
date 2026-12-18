@@ -1342,8 +1342,8 @@ import Testing
               Text(charging ? "电源供电 · 正在充电" : "电池供电")
                 .font(.system(size: 14.5, weight: .bold))
                 .foregroundStyle(Color.bbInk)
-              Text(charging ? "充电目标 95%" : "正在使用电池")
-                .font(BBType.caption)
+              Text(charging ? "USB-C · PD 3.0 · 45W" : "正在使用电池")
+                .font(BBType.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
@@ -1473,6 +1473,14 @@ import Testing
           .foregroundStyle(Color.bbInk.opacity(0.84))
         Spacer(minLength: 8)
         HStack(alignment: .center, spacing: 6) {
+          if let badgeText {
+            Text(badgeText)
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(badgeTint)
+              .padding(.horizontal, 5.5)
+              .padding(.vertical, 2)
+              .background(badgeTint.opacity(scheme == .dark ? 0.16 : 0.10), in: Capsule())
+          }
           HStack(alignment: .firstTextBaseline, spacing: 2.5) {
             Text(value)
               .font(.system(size: 13.5, weight: .semibold, design: .rounded).monospacedDigit())
@@ -1480,14 +1488,6 @@ import Testing
             if !unit.isEmpty {
               Text(unit).font(BBType.caption).foregroundStyle(.secondary)
             }
-          }
-          if let badgeText {
-            Text(badgeText)
-              .font(.system(size: 10, weight: .semibold))
-              .foregroundStyle(badgeTint)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(badgeTint.opacity(scheme == .dark ? 0.18 : 0.12), in: Capsule())
           }
         }
       }

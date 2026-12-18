@@ -6,20 +6,18 @@ struct OverviewView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let todayLabel = ProductDateFormatting.string(
+        let todayLabel = ProductDateFormatting.localizedDayWithWeekday(
             from: reports.today?.date ?? Date(),
-            format: "M月d日 EEEE",
-            timeZone: reports.calendar.timeZone,
-            localeIdentifier: "zh_CN"
+            timeZone: reports.calendar.timeZone
         )
         VStack(spacing: 0) {
-            ProductPageHeader(title: "概览", subtitle: "此刻的状态，今天的记录")
+            ProductPageHeader(title: L("概览"), subtitle: L("此刻的状态，今天的记录"))
             ScrollView {
                 VStack(alignment: .leading, spacing: BBDesign.sectionSpacing) {
                     CurrentPowerCard()
 
                     HStack(alignment: .firstTextBaseline) {
-                        Text("今日记录")
+                        Text(L("今日记录"))
                             .font(BBType.sectionTitle)
                             .foregroundStyle(Color.bbInk)
                         Spacer()
@@ -66,8 +64,8 @@ struct OverviewView: View {
         let durationText = hasEvidence ? UsageTimeFormat.duration(totalBattery) : "—"
 
         return VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "电池使用", systemImage: "battery.75percent", tint: .bbMint) {
-                CardActionChip(title: "详情", tint: .bbBlue) {
+            SectionHeader(title: L("电池使用"), systemImage: "battery.75percent", tint: .bbMint) {
+                CardActionChip(title: L("详情"), tint: .bbBlue) {
                     withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
                         navigation.go(.battery)
                     }
@@ -97,13 +95,13 @@ struct OverviewView: View {
                     .frame(height: 6)
 
                     HStack(spacing: 12) {
-                        legendDot(color: .bbMint, text: "亮屏 \(UsageTimeFormat.duration(screenOn))")
-                        legendDot(color: .bbSlateBlue, text: "息屏 \(UsageTimeFormat.duration(screenOff))")
+                        legendDot(color: .bbMint, text: Lf("亮屏 %@", UsageTimeFormat.duration(screenOn)))
+                        legendDot(color: .bbSlateBlue, text: Lf("息屏 %@", UsageTimeFormat.duration(screenOff)))
                     }
                 } else if hasEvidence {
-                    StatusPillBadge(text: "今日全程接电", tint: .bbBlue)
+                    StatusPillBadge(text: L("今日全程接电"), tint: .bbBlue)
                 } else {
-                    StatusPillBadge(text: "等待使用记录", tint: .secondary)
+                    StatusPillBadge(text: L("等待使用记录"), tint: .secondary)
                 }
             }
         }
@@ -142,8 +140,8 @@ private struct TodayPowerCard: View {
         let hasData = summary.averageWatts != nil
 
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "今日功耗", systemImage: "waveform.path.ecg", tint: .bbAmber) {
-                CardActionChip(title: "详情", tint: .bbBlue) {
+            SectionHeader(title: L("今日功耗"), systemImage: "waveform.path.ecg", tint: .bbAmber) {
+                CardActionChip(title: L("详情"), tint: .bbBlue) {
                     withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
                         navigation.go(.energy)
                     }
@@ -158,7 +156,7 @@ private struct TodayPowerCard: View {
                     Text("W")
                         .font(BBType.bodyMedium)
                         .foregroundStyle(.secondary)
-                    Text("今日平均")
+                    Text(L("今日平均"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 2)
@@ -169,18 +167,18 @@ private struct TodayPowerCard: View {
                 if hasData {
                     if let peak = summary.peakWatts {
                         StatusPillBadge(
-                            text: String(format: "峰值 %.1f W", peak),
+                            text: Lf("峰值 %.1f W", peak),
                             tint: .bbAmber
                         )
                     }
                     if summary.effectiveSeconds > 0 {
                         StatusPillBadge(
-                            text: "已记录 \(UsageTimeFormat.duration(summary.effectiveSeconds))",
+                            text: Lf("已记录 %@", UsageTimeFormat.duration(summary.effectiveSeconds)),
                             tint: .bbBlue
                         )
                     }
                 } else {
-                    StatusPillBadge(text: "正在记录今日功耗", tint: .secondary)
+                    StatusPillBadge(text: L("正在记录今日功耗"), tint: .secondary)
                 }
             }
         }
@@ -271,6 +269,9 @@ struct CurrentPowerCard: View {
         let target = sampler.chargePolicySnapshot.expiring(
             at: Date(), ttl: ChargePolicyMonitor.cacheTTL
         ).targetPercent
+        let handshake: AdapterHandshakeDetails? = (sampler.currentSourceKnown && sampler.currentExternalConnected)
+            ? sampler.currentInfo?.adapterDetails
+            : nil
 
         VStack(alignment: .leading, spacing: 16) {
             PowerStatusHeading(presentation: presentation, level: level)
@@ -286,7 +287,7 @@ struct CurrentPowerCard: View {
                     RuntimeSummary()
                     Spacer(minLength: 8)
                     if let target {
-                        Text("充电上限 \(target)%")
+                        Text(Lf("充电上限 %d%%", target))
                             .font(BBType.captionMedium.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -294,6 +295,10 @@ struct CurrentPowerCard: View {
             }
 
             CurrentPowerReadouts()
+
+            if let handshake {
+                AdapterHandshakeStrip(details: handshake)
+            }
         }
         .padding(BBDesign.heroPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -369,15 +374,15 @@ struct RuntimeSummary: View {
                 if let estimate = sampler.dischargeEstimate ?? sampler.systemReportedEstimate {
                     let duration = UsageTimeFormat.duration(estimate.valueHours * 3_600)
                     let label = estimate.basis == .systemReported
-                        ? "预计可用 \(duration) · 系统估算"
-                        : "预计可用 \(duration)"
+                        ? Lf("预计可用 %@ · 系统估算", duration)
+                        : Lf("预计可用 %@", duration)
                     StatusPillBadge(
                         text: label,
                         systemImage: "clock",
                         tint: .bbMint
                     )
                 } else {
-                    StatusPillBadge(text: "续航估算中", systemImage: "clock", tint: .secondary)
+                    StatusPillBadge(text: L("续航估算中"), systemImage: "clock", tint: .secondary)
                 }
             } else if sampler.statePresentation.mode == .charging {
                 let effectivePolicy = sampler.chargePolicySnapshot.expiring(
@@ -387,18 +392,26 @@ struct RuntimeSummary: View {
                 if let estimate = sampler.preferredChargeEstimate,
                    let goal = estimate.goalPercent {
                     let duration = UsageTimeFormat.duration(estimate.valueHours * 3_600)
-                    let targetText = Int(goal) >= 100 ? "充满" : "达 \(Int(goal))%"
-                    let suffix = estimate.basis == .systemReported ? " · 系统估算" : ""
+                    let goalPercent = Int(goal)
+                    let text: String = if goalPercent >= 100 {
+                        estimate.basis == .systemReported
+                            ? Lf("预计 %@ 后充满 · 系统估算", duration)
+                            : Lf("预计 %@ 后充满", duration)
+                    } else {
+                        estimate.basis == .systemReported
+                            ? Lf("预计 %@ 后达 %d%% · 系统估算", duration, goalPercent)
+                            : Lf("预计 %@ 后达 %d%%", duration, goalPercent)
+                    }
                     StatusPillBadge(
-                        text: "预计 \(duration) 后\(targetText)\(suffix)",
+                        text: text,
                         systemImage: "bolt.badge.clock",
                         tint: .bbAmber
                     )
                 } else {
                     let pendingText: String = if let chargingGoal, chargingGoal < 100 {
-                        "达 \(chargingGoal)% 时间估算中"
+                        Lf("达 %d%% 时间估算中", chargingGoal)
                     } else {
-                        "充满时间估算中"
+                        L("充满时间估算中")
                     }
                     StatusPillBadge(
                         text: pendingText,
@@ -428,7 +441,7 @@ struct CurrentPowerReadouts: View {
                 tint: .bbAmber,
                 value: watts(sampler.currentAdapterInputPower, sampler.currentAdapterInputAvailable),
                 unit: wattsUnit(sampler.currentAdapterInputAvailable),
-                label: "电源输入"
+                label: L("电源输入")
             )
         }
         StatTile(
@@ -436,13 +449,13 @@ struct CurrentPowerReadouts: View {
             tint: .bbBlue,
             value: watts(sampler.currentWattage, sampler.currentPowerAvailable),
             unit: wattsUnit(sampler.currentPowerAvailable),
-            label: "整机功耗"
+            label: L("整机功耗")
         )
         if sampler.currentSourceKnown && sampler.currentExternalConnected && !sampler.currentIsCharging {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     BrandSymbol(systemImage: "pause.circle.fill", tint: .bbTeal, size: 20)
-                    Text("电池状态")
+                    Text(L("电池状态"))
                         .font(BBType.captionMedium)
                         .foregroundStyle(.secondary)
                 }
@@ -458,7 +471,7 @@ struct CurrentPowerReadouts: View {
                 tint: sampler.currentIsCharging ? .bbAmber : .bbMint,
                 value: watts(sampler.currentBatteryPower, sampler.currentBatteryPowerAvailable),
                 unit: wattsUnit(sampler.currentBatteryPowerAvailable),
-                label: sampler.currentIsCharging ? "电池充入" : "电池放出"
+                label: sampler.currentIsCharging ? L("电池充入") : L("电池放出")
             )
         }
     }
@@ -473,7 +486,7 @@ struct CurrentPowerReadouts: View {
             at: Date(), ttl: ChargePolicyMonitor.cacheTTL
         ).targetPercent
         if let target, sampler.currentLevel.isFinite, sampler.currentLevel >= Double(target) {
-            return target == 100 ? "已充满 · 停充" : "已达上限 · 停充"
+            return target == 100 ? L("已充满 · 停充") : L("已达上限 · 停充")
         }
         return sampler.pluggedNotChargingLabel
     }
@@ -501,8 +514,8 @@ private struct OverviewHealthRow: View {
         )
 
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "电池状况", systemImage: "battery.100percent", tint: .bbMint) {
-                CardActionChip(title: "健康详情", tint: .bbBlue) {
+            SectionHeader(title: L("电池状况"), systemImage: "battery.100percent", tint: .bbMint) {
+                CardActionChip(title: L("健康详情"), tint: .bbBlue) {
                     withAnimation(reduceMotion ? nil : ProductMotion.pillGlide) {
                         navigation.go(.health)
                     }
@@ -518,21 +531,21 @@ private struct OverviewHealthRow: View {
                     tint: .bbMint,
                     value: health.percent > 0 ? "\(Int(health.percent.rounded()))" : "—",
                     unit: health.percent > 0 ? "%" : "",
-                    label: health.percent > 0 ? (health.sourceIsSystem ? "最大容量" : "容量比估算") : "最大容量"
+                    label: health.percent > 0 ? (health.sourceIsSystem ? L("最大容量") : L("容量比估算")) : L("最大容量")
                 )
                 StatTile(
                     icon: "arrow.2.circlepath",
                     tint: .bbBlue,
                     value: cycles.map { "\($0)" } ?? "—",
-                    unit: cycles == nil ? "" : "次",
-                    label: "循环次数"
+                    unit: cycles == nil ? "" : L("次"),
+                    label: L("循环次数")
                 )
                 StatTile(
                     icon: "thermometer.medium",
                     tint: .bbAmber,
                     value: temp.map { String(format: "%.1f", $0) } ?? "—",
                     unit: temp == nil ? "" : "°C",
-                    label: "电池温度"
+                    label: L("电池温度")
                 )
                 if let target = policy.targetPercent {
                     StatTile(
@@ -540,13 +553,13 @@ private struct OverviewHealthRow: View {
                         tint: .bbTeal,
                         value: "\(target)",
                         unit: "%",
-                        label: "充电上限"
+                        label: L("充电上限")
                     )
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             BrandSymbol(systemImage: "shield.lefthalf.filled", tint: .bbTeal, size: 20)
-                            Text("充电上限")
+                            Text(L("充电上限"))
                                 .font(BBType.captionMedium)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -591,8 +604,8 @@ struct BatteryHealthPanel: View {
                             icon: "arrow.2.circlepath",
                             tint: .bbBlue,
                             value: info.map { "\($0.cycleCount)" } ?? "—",
-                            unit: info == nil ? "" : "次",
-                            label: "循环次数"
+                            unit: info == nil ? "" : L("次"),
+                            label: L("循环次数")
                         )
                         .frame(width: 148)
                         StatTile(
@@ -600,7 +613,7 @@ struct BatteryHealthPanel: View {
                             tint: .bbAmber,
                             value: temp.map { String(format: "%.1f", $0) } ?? "—",
                             unit: temp == nil ? "" : "°C",
-                            label: "电池温度"
+                            label: L("电池温度")
                         )
                         .frame(width: 148)
                     }
@@ -612,8 +625,8 @@ struct BatteryHealthPanel: View {
                 BatteryHealthTrendCard(records: sampler.healthHistory)
 
                 VStack(alignment: .leading, spacing: 14) {
-                    SectionHeader(title: "容量与电源", systemImage: "battery.100percent", tint: .bbMint) {
-                        Button("打开系统电池设置") { sampler.openBatterySettings() }
+                    SectionHeader(title: L("容量与电源"), systemImage: "battery.100percent", tint: .bbMint) {
+                        Button(L("打开系统电池设置")) { sampler.openBatterySettings() }
                             .adaptiveGlassButton()
                             .controlSize(.small)
                     }
@@ -623,25 +636,28 @@ struct BatteryHealthPanel: View {
                         designCapacity: info?.designCapacity ?? 0
                     )
 
+                    let isPluggedIn = sampler.currentSourceKnown && sampler.currentExternalConnected
+                    let handshake = isPluggedIn ? info?.adapterDetails : nil
+
                     LazyVGrid(
                         columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                         spacing: 10
                     ) {
                         MetricWellCell(
-                            title: "当前满充容量",
-                            value: info.flatMap { $0.maxCapacity > 0 ? "\($0.maxCapacity) mAh" : nil } ?? "不可用",
+                            title: L("当前满充容量"),
+                            value: info.flatMap { $0.maxCapacity > 0 ? "\($0.maxCapacity) mAh" : nil } ?? L("不可用"),
                             systemImage: "battery.100percent",
                             tint: .bbMint
                         )
                         MetricWellCell(
-                            title: "设计容量",
-                            value: info.flatMap { $0.designCapacity > 0 ? "\($0.designCapacity) mAh" : nil } ?? "不可用",
+                            title: L("设计容量"),
+                            value: info.flatMap { $0.designCapacity > 0 ? "\($0.designCapacity) mAh" : nil } ?? L("不可用"),
                             systemImage: "ruler",
                             tint: .bbBlue
                         )
                         if let info, info.nominalCapacity > 0 && info.nominalCapacity != info.maxCapacity {
                             MetricWellCell(
-                                title: "电池标称容量",
+                                title: L("电池标称容量"),
                                 value: "\(info.nominalCapacity) mAh",
                                 systemImage: "gauge.with.dots.needle.67percent",
                                 tint: .bbTeal
@@ -649,52 +665,69 @@ struct BatteryHealthPanel: View {
                         }
                         if let info, info.designCycleCount > 0 {
                             MetricWellCell(
-                                title: "设计循环上限",
-                                value: "\(info.designCycleCount) 次",
+                                title: L("设计循环上限"),
+                                value: Lf("%d 次", info.designCycleCount),
                                 systemImage: "arrow.2.circlepath",
                                 tint: .bbBlue
                             )
                         }
+                        if let portLabel = handshake?.portLabel {
+                            MetricWellCell(
+                                title: L("供电接口"),
+                                value: portLabel,
+                                systemImage: handshake?.portKind == .magSafe3 ? "bolt.horizontal.circle.fill" : "cable.connector",
+                                tint: .bbBlue
+                            )
+                        }
+                        if isPluggedIn, let protocolText = resolvedAdapterProtocol(info: info, handshake: handshake) {
+                            MetricWellCell(
+                                title: L("握手协议"),
+                                value: protocolText,
+                                systemImage: "bolt.shield.fill",
+                                tint: .bbTeal
+                            )
+                        }
+                        if let negotiated = handshake?.negotiatedWithWattsLabel {
+                            MetricWellCell(
+                                title: L("当前握手"),
+                                value: negotiated,
+                                systemImage: "powerplug.fill",
+                                tint: .bbAmber
+                            )
+                        } else {
+                            MetricWellCell(
+                                title: L("适配器额定功率"),
+                                value: (sampler.currentSourceKnown && !sampler.currentExternalConnected)
+                                    ? L("未接电源")
+                                    : (info.flatMap {
+                                        $0.adapterWatts > 0 ? String(format: "%.0f W", $0.adapterWatts) : nil
+                                    } ?? L("不可用")),
+                                systemImage: "powerplug.fill",
+                                tint: .bbAmber
+                            )
+                        }
                         MetricWellCell(
-                            title: "适配器额定功率",
-                            value: (sampler.currentSourceKnown && !sampler.currentExternalConnected)
-                                ? "未接电源"
-                                : (info.flatMap {
-                                    $0.adapterWatts > 0 ? String(format: "%.0f W", $0.adapterWatts) : nil
-                                } ?? "不可用"),
-                            systemImage: "powerplug.fill",
-                            tint: .bbAmber
-                        )
-                        MetricWellCell(
-                            title: "系统充电上限",
+                            title: L("系统充电上限"),
                             value: sampler.chargePolicySnapshot.expiring(
                                 at: Date(), ttl: ChargePolicyMonitor.cacheTTL
                             ).statusLabel,
                             systemImage: "shield.lefthalf.filled",
                             tint: .bbTeal
                         )
-                        if let info,
-                           sampler.currentSourceKnown && sampler.currentExternalConnected,
-                           !info.adapterProtocol.isEmpty,
-                           info.adapterProtocol != "未连接"
-                        {
-                            MetricWellCell(
-                                title: "充电协议",
-                                value: info.adapterProtocol,
-                                systemImage: "cable.connector",
-                                tint: .bbBlue
-                            )
-                        }
                     }
 
-                    Text("充电上限和优化充电由 macOS 管理，BatteryArchive 读取并记录当前状态。")
+                    if let handshake, handshake.supportedOptions.count >= 2 {
+                        AdapterPowerOptionsDisclosure(details: handshake)
+                    }
+
+                    Text(L("充电上限和优化充电由 macOS 管理，BatteryArchive 读取并记录当前状态。"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                 }
                 .productCard(accent: .bbMint)
 
                 if !health.sourceIsSystem {
-                    Text("当前使用容量比估算；系统最大容量可用后会优先显示系统值。")
+                    Text(L("当前使用容量比估算；系统最大容量可用后会优先显示系统值。"))
                         .font(BBType.caption)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
@@ -710,6 +743,19 @@ struct BatteryHealthPanel: View {
 
     private func healthHeroSummary(health: BatteryHealthMetric) -> some View {
         HealthRingHeroSummary(health: health)
+    }
+
+    private func resolvedAdapterProtocol(
+        info: BatteryInfo?,
+        handshake: AdapterHandshakeDetails?
+    ) -> String? {
+        if let proto = handshake?.protocolName, !proto.isEmpty, proto != "未连接", proto != L("未连接") {
+            return L(proto)
+        }
+        if let proto = info?.adapterProtocol, !proto.isEmpty, proto != "未连接", proto != L("未连接") {
+            return L(proto)
+        }
+        return nil
     }
 }
 
@@ -743,7 +789,7 @@ private struct HealthRingHeroSummary: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 StatusPillBadge(
-                    text: health.percent > 0 ? (health.sourceIsSystem ? "最大容量" : "容量比估算") : "健康度暂不可用",
+                    text: health.percent > 0 ? (health.sourceIsSystem ? L("最大容量") : L("容量比估算")) : L("健康度暂不可用"),
                     tint: health.percent > 0 ? .bbMint : .secondary
                 )
                 HStack(alignment: .firstTextBaseline, spacing: 3) {

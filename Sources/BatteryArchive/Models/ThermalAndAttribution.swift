@@ -25,38 +25,38 @@ enum SystemThermalLevel: String, Equatable, Sendable, CaseIterable {
 
     var label: String {
         switch self {
-        case .nominal: "正常"
-        case .fair: "轻度升温"
-        case .serious: "明显发热"
-        case .critical: "严重过热"
+        case .nominal: L("正常")
+        case .fair: L("轻度升温")
+        case .serious: L("明显发热")
+        case .critical: L("严重过热")
         }
     }
 
     var throttlingBadge: String {
         switch self {
-        case .nominal: "无降频风险"
-        case .fair: "无明显降频"
-        case .serious: "可能触发降频"
-        case .critical: "已触发热降频"
+        case .nominal: L("无降频风险")
+        case .fair: L("无明显降频")
+        case .serious: L("可能触发降频")
+        case .critical: L("已触发热降频")
         }
     }
 
     /// 状态栏浮窗温度行与顶栏预警共用的紧凑标签（确保 312pt 宽度下与温度数值同行零折行）。
     var compactPopoverBadge: String {
         switch self {
-        case .nominal: "正常"
-        case .fair: "轻度升温"
-        case .serious: "可能降频"
-        case .critical: "已降频"
+        case .nominal: L("正常")
+        case .fair: L("轻度升温")
+        case .serious: L("可能降频")
+        case .critical: L("已降频")
         }
     }
 
     var detail: String {
         switch self {
-        case .nominal: "散热余量充足，芯片可维持正常性能输出"
-        case .fair: "温度有所上升，持续高负载时可能逐步控温，当前性能基本不受影响"
-        case .serious: "热压力较高，系统可能主动限制 CPU / GPU 峰值性能以控温"
-        case .critical: "系统处于严重热压力状态，性能已受限以保护硬件，建议降低负载并注意散热"
+        case .nominal: L("散热余量充足，芯片可维持正常性能输出")
+        case .fair: L("温度有所上升，持续高负载时可能逐步控温，当前性能基本不受影响")
+        case .serious: L("热压力较高，系统可能主动限制 CPU / GPU 峰值性能以控温")
+        case .critical: L("系统处于严重热压力状态，性能已受限以保护硬件，建议降低负载并注意散热")
         }
     }
 
@@ -177,22 +177,22 @@ enum HighPowerExplanation: Equatable, Sendable {
     var title: String {
         switch self {
         case .gpuDriven(let w):
-            return String(format: "高功耗主要来自 GPU（%.1f W）", w)
+            return Lf("高功耗主要来自 GPU（%.1f W）", w)
         case .cpuTransientOrUnattributed(let w):
-            return String(format: "CPU 负载较高（%.1f W），未见常驻高耗电进程", w)
+            return Lf("CPU 负载较高（%.1f W），未见常驻高耗电进程", w)
         case .systemHardwareOrNonCPU(let w):
-            return String(format: "应用 CPU 负载不高（整机 %.1f W）", w)
+            return Lf("应用 CPU 负载不高（整机 %.1f W）", w)
         }
     }
 
     var detail: String {
         switch self {
         case .gpuDriven:
-            return "视频解码、图形渲染、游戏或外接高刷屏主要由 GPU 承担，不计入应用 CPU 归因"
+            return L("视频解码、图形渲染、游戏或外接高刷屏主要由 GPU 承担，不计入应用 CPU 归因")
         case .cpuTransientOrUnattributed:
-            return "多见于短生命周期子进程（如编译、索引脚本快速退出），或 CPU 负载刚从峰值回落"
+            return L("多见于短生命周期子进程（如编译、索引脚本快速退出），或 CPU 负载刚从峰值回落")
         case .systemHardwareOrNonCPU:
-            return "高功耗主要来自高亮度屏幕、GPU、外接设备供电、网络硬件或短时系统任务"
+            return L("高功耗主要来自高亮度屏幕、GPU、外接设备供电、网络硬件或短时系统任务")
         }
     }
 }
@@ -279,9 +279,10 @@ enum ProcessEnergyCalculator {
         let fallbackName = lastComponent.isEmpty
             ? bsdName.trimmingCharacters(in: .whitespacesAndNewlines)
             : lastComponent
-        let finalName = fallbackName.isEmpty ? "未知进程" : fallbackName
+        let idKey = fallbackName.isEmpty ? "未知进程" : fallbackName
+        let finalName = fallbackName.isEmpty ? L("未知进程") : fallbackName
         return GroupingIdentity(
-            id: "bin:\(finalName)",
+            id: "bin:\(idKey)",
             displayName: finalName,
             appBundlePath: nil
         )
@@ -587,27 +588,28 @@ enum ProcessEnergyCalculator {
         let base = (executablePath as NSString).lastPathComponent
         switch base {
         case "mds", "mds_stores", "mdworker", "mdworker_shared", "mds_sync":
-            return ("sys:spotlight", "Spotlight 索引")
+            return ("sys:spotlight", L("Spotlight 索引"))
         case "WindowServer":
-            return ("sys:windowserver", "窗口服务 (WindowServer)")
+            return ("sys:windowserver", L("窗口服务 (WindowServer)"))
         case "kernel_task":
-            return ("sys:kernel", "系统内核 (kernel_task)")
+            return ("sys:kernel", L("系统内核 (kernel_task)"))
         case "backupd", "backupd-helper":
-            return ("sys:timemachine", "时间机器备份")
+            return ("sys:timemachine", L("时间机器备份"))
         case "photoanalysisd", "mediaanalysisd", "photolibraryd":
-            return ("sys:mediaanalysis", "照片与媒体分析")
+            return ("sys:mediaanalysis", L("照片与媒体分析"))
         case "cloudd", "bird", "fileproviderd":
-            return ("sys:icloud", "iCloud 同步")
+            return ("sys:icloud", L("iCloud 同步"))
         case "coreaudiod":
-            return ("sys:coreaudio", "系统音频服务")
+            return ("sys:coreaudio", L("系统音频服务"))
         case "softwareupdated", "installd", "MobileSoftwareUpdateUpdateBrainService":
-            return ("sys:softwareupdate", "系统更新与安装")
+            return ("sys:softwareupdate", L("系统更新与安装"))
         default:
             if let ext = outerBundleName(from: executablePath, suffix: ".systemextension") {
                 return ("sys:ext:\(ext)", ext)
             }
-            let clean = base.isEmpty ? "系统进程" : base
-            return ("sys:bin:\(clean)", clean)
+            let idKey = base.isEmpty ? "系统进程" : base
+            let clean = base.isEmpty ? L("系统进程") : base
+            return ("sys:bin:\(idKey)", clean)
         }
     }
 
