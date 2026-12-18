@@ -202,6 +202,12 @@ final class StatusBarPanelSurfaceController<Content: View>: NSViewController {
             glassView.style = .regular
             glassView.cornerRadius = cornerRadius
             glassView.autoresizingMask = [.width, .height]
+            // 无边框 NSPanel 成为 key 窗口时，NSGlassEffectView 内部 CABackdropLayer 会扩展到完整矩形边界；
+            // 显式裁剪宿主图层为同一连续圆角，防止四角漏出直角灰底/边线，同时保留系统原生圆角投影。
+            glassView.wantsLayer = true
+            glassView.layer?.cornerRadius = cornerRadius
+            glassView.layer?.cornerCurve = .continuous
+            glassView.layer?.masksToBounds = true
             glassView.contentView = hostedView
             self.view = glassView
         } else {

@@ -191,4 +191,21 @@ import Testing
         let suppressed5 = guardState.shouldSuppressReopen(currentEventNumber: 70, uptime: 400.001)
         #expect(suppressed5)
     }
+
+    @MainActor
+    @Test func surfaceControllerClipsSurfaceLayerToContinuousCornerRadius() throws {
+        let root = PopoverTopPinnedHost(
+            content: Color.clear.frame(width: 312, height: 320),
+            onHeightChange: { _ in }
+        )
+        let cornerRadius = StatusBarPanelLayout.cornerRadius
+        let surface = StatusBarPanelSurfaceController(rootView: root, cornerRadius: cornerRadius)
+        let surfaceView = surface.view
+        let layer = try #require(surfaceView.layer)
+
+        #expect(surfaceView.wantsLayer)
+        #expect(layer.cornerRadius == cornerRadius)
+        #expect(layer.cornerCurve == .continuous)
+        #expect(layer.masksToBounds)
+    }
 }
