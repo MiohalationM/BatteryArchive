@@ -827,7 +827,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let desiredState = MenuBarRenderState(
             style: menuBarAppearance.style,
-            sourceKnown: sampler.currentSourceKnown,
+            sourceKnown: sampler.currentLevelKnown,
             levelPercent: level,
             powerAvailable: sampler.currentPowerAvailable,
             wattage: sampler.currentWattage,

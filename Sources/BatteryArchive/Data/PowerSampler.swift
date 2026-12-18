@@ -77,9 +77,15 @@ final class PowerSampler {
     @ObservationIgnored private var baseReadingCoalescer = NotificationCoalescer()
     @ObservationIgnored private var pendingEventReadTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSurfaceRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingTransientReconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var hasRetriedTransientSourceMismatch = false
     @ObservationIgnored private var lastBaseSampleMonotonic: TimeInterval?
 
     private(set) var currentLevel: Double = 0
+    /// 本轮 IOPS 是否成功读到有效电量百分比（与 `currentSourceKnown` 解耦：
+    /// 插拔充电器瞬间 IOPS 与 IORegistry 的 `isCharging` 短暂不一致时，
+    /// `currentSourceKnown` 保持 false 保护充放电积分，但电量百分比仍有效、状态栏不闪 `—`）。
+    private(set) var currentLevelKnown = false
     private(set) var currentIsCharging: Bool = false
     /// 是否接外接电源。与 currentIsCharging 相互独立：
     /// 满电保持/优化充电暂停/80% 上限都是接电未充电。
@@ -361,6 +367,9 @@ final class PowerSampler {
         pendingEventReadTask = nil
         pendingSurfaceRefreshTask?.cancel()
         pendingSurfaceRefreshTask = nil
+        pendingTransientReconcileTask?.cancel()
+        pendingTransientReconcileTask = nil
+        hasRetriedTransientSourceMismatch = false
         lastBaseSampleMonotonic = nil
         // 复位合并窗口：若 stop 恰发生在 delay 窗口内，pendingSince 会永久滞留，
         // 之后的 start() 里所有事件都会被判 mergeIntoPending 而不再立即读取，
@@ -494,6 +503,22 @@ final class PowerSampler {
         guard isStarted else { return }
         chargePolicyMonitor.refreshIfNeeded(force: true)
         handleSystemEvent()
+    }
+
+    /// 插拔充电器瞬间若 IOPS 与 IORegistry 的 `isCharging` 短暂不一致，
+    /// 约 0.5 秒后单次复查对齐充放电状态，避免后台等待 15 秒兜底轮询；每次连续不一致最多触发一次。
+    private func scheduleTransientSourceReconcileIfNeeded() {
+        guard isStarted, !isSleeping, !hasRetriedTransientSourceMismatch, pendingTransientReconcileTask == nil else {
+            return
+        }
+        hasRetriedTransientSourceMismatch = true
+        pendingTransientReconcileTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self else { return }
+            self.pendingTransientReconcileTask = nil
+            guard !Task.isCancelled, self.isStarted, !self.isSleeping, !self.currentSourceKnown else { return }
+            self.sampleUI()
+        }
     }
 
     private func scheduleDelayedEventRead(after delay: TimeInterval) {
@@ -776,6 +801,9 @@ final class PowerSampler {
         invalidateChargingObservationContinuity(at: now)
         isSleeping = true
         areScreensSleeping = true
+        pendingTransientReconcileTask?.cancel()
+        pendingTransientReconcileTask = nil
+        hasRetriedTransientSourceMismatch = false
         stopComponentPowerTimer()
         syncProcessEnergyMonitor()
         usageAggregator.sleep(at: now, monotonicTime: monotonic)
@@ -854,12 +882,15 @@ final class PowerSampler {
 
     private func handleBaseReadingFailure(at date: Date) {
         lastBaseSampleMonotonic = nil
+        pendingTransientReconcileTask?.cancel()
+        pendingTransientReconcileTask = nil
         let wasKnown = currentSourceKnown
+        let wasLevelKnown = currentLevelKnown
         publishBaseTelemetry(nil, at: date)
         invalidateChargingObservationContinuity(at: date)
         usageAggregator.invalidate(at: date, monotonicTime: ProcessInfo.processInfo.systemUptime)
         publishUsage(at: date, force: true)
-        if wasKnown != currentSourceKnown {
+        if wasKnown != currentSourceKnown || wasLevelKnown != currentLevelKnown {
             NotificationCenter.default.post(name: .init("PowerSamplerDidUpdate"), object: nil)
         }
         if lastMenuBarPowerTenths != nil {
@@ -873,6 +904,7 @@ final class PowerSampler {
     /// A failed read preserves the last level, but cannot keep old watts/temperature valid.
     func publishBaseTelemetry(_ reading: BatteryReader.BatteryReading?, at date: Date = Date()) {
         guard let reading else {
+            if currentLevelKnown { currentLevelKnown = false }
             if currentSourceKnown { currentSourceKnown = false }
             if currentPowerAvailable { currentPowerAvailable = false }
             if currentBatteryPowerAvailable { currentBatteryPowerAvailable = false }
@@ -912,8 +944,10 @@ final class PowerSampler {
         let info = reading.batteryInfo
         let external = reading.resolvedExternalConnected
         let known = external != nil
+        let levelKnown = ps.level.isFinite
         let isPluggedIn = external ?? currentExternalConnected
         var publishedSemanticChange = false
+        if levelKnown != currentLevelKnown { currentLevelKnown = levelKnown; publishedSemanticChange = true }
         if known != currentSourceKnown { currentSourceKnown = known; publishedSemanticChange = true }
         // 只在值真正变化时写 @Observable 属性：Observation 虽是属性级失效，
         // 无条件写仍会让读取该属性的视图逐 tick 重算。
@@ -1072,8 +1106,16 @@ final class PowerSampler {
             estimateStateSince = readAt
         }
         if !known { invalidateChargingObservationContinuity(at: readAt) }
+        if known {
+            pendingTransientReconcileTask?.cancel()
+            pendingTransientReconcileTask = nil
+            hasRetriedTransientSourceMismatch = false
+        } else {
+            scheduleTransientSourceReconcileIfNeeded()
+        }
         let isPluggedIn = external ?? currentExternalConnected
         let previousLevel = currentLevel
+        let previousLevelKnown = currentLevelKnown
         let previousCharging = currentIsCharging
         let previousExternalConnected = currentExternalConnected
         let previousSourceKnown = currentSourceKnown
@@ -1134,6 +1176,7 @@ final class PowerSampler {
 
         // 状态栏与通知关心电量、充电态、接电态与来源可用性；相同数据不再每个轮询 tick 发通知。
         let statusChanged = previousLevel != currentLevel
+            || previousLevelKnown != currentLevelKnown
             || previousCharging != currentIsCharging
             || previousExternalConnected != currentExternalConnected
             || previousSourceKnown != currentSourceKnown

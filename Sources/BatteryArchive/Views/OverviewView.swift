@@ -267,7 +267,7 @@ struct CurrentPowerCard: View {
 
     var body: some View {
         let presentation = sampler.statePresentation
-        let level: Double? = sampler.currentSourceKnown ? sampler.currentLevel : nil
+        let level: Double? = sampler.currentLevelKnown ? sampler.currentLevel : nil
         let target = sampler.chargePolicySnapshot.expiring(
             at: Date(), ttl: ChargePolicyMonitor.cacheTTL
         ).targetPercent

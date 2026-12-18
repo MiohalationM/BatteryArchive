@@ -46,6 +46,7 @@ import Testing
         let failureAt = t0.addingTimeInterval(5)
         sampler.publishBaseTelemetry(nil, at: failureAt)
         #expect(!sampler.currentSourceKnown)
+        #expect(!sampler.currentLevelKnown)
         #expect(!sampler.currentPowerAvailable)
         #expect(!sampler.currentBatteryPowerAvailable)
         #expect(!sampler.currentAdapterInputAvailable)
@@ -310,5 +311,50 @@ import Testing
         // Stale reading (>= 20s) samples immediately
         #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 20.0) == .sampleImmediately)
         #expect(PowerSampler.surfaceRefreshDecision(sourceKnown: true, lastSampleAge: 45.0) == .sampleImmediately)
+    }
+
+    @Test func transientPlugHandshakeMismatchPreservesKnownBatteryPercentWithoutFlashingDash() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SamplerHandshake-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sampler = PowerSampler(dataStore: DataStore(directory: directory))
+
+        sampler.publishBaseTelemetry(reading(at: t0))
+        #expect(sampler.currentSourceKnown)
+        #expect(sampler.currentLevelKnown)
+        #expect(sampler.currentLevel == 72)
+
+        // Simulate plug/unplug transition where IOPS reports charging=true while AppleSmartBattery still reports charging=false.
+        let mismatchedInfo = BatteryInfo(
+            designCapacity: 4000, maxCapacity: 3800, cycleCount: 10,
+            voltage: 11500, instantAmperage: 0, temperature: 30,
+            isCharging: false, externalConnected: true, chargeStatus: nil,
+            systemPower: 11, batteryPower: 0, batteryPowerAvailable: true,
+            adapterInputPower: 11, adapterInputPowerAvailable: true,
+            systemPowerAvailable: true, systemPowerIsEstimated: false,
+            adapterWatts: 65, adapterProtocol: "USB-PD"
+        )
+        let handshakeReading = BatteryReader.BatteryReading(
+            powerSource: .init(level: 67, isCharging: true, isPluggedIn: true, chargeStatus: nil, timeRemaining: 90),
+            batteryInfo: mismatchedInfo,
+            provenance: .init(systemLoadSource: .smcSystemTotalPower, systemLoadIsEstimated: false),
+            readAt: t0.addingTimeInterval(2)
+        )
+        #expect(handshakeReading.resolvedExternalConnected == nil)
+
+        sampler.publishBaseTelemetry(handshakeReading)
+        // Energy accounting stays strict (sourceKnown == false), while UI percentage stays valid and never flashes "—".
+        #expect(!sampler.currentSourceKnown)
+        #expect(sampler.currentLevelKnown)
+        #expect(sampler.currentLevel == 67)
+        let menuBarState = MenuBarRenderState(
+            style: .percentageOnly,
+            sourceKnown: sampler.currentLevelKnown,
+            levelPercent: BatteryLevelPresentation.percent(sampler.currentLevel),
+            powerAvailable: sampler.currentPowerAvailable,
+            wattage: sampler.currentWattage,
+            indicator: .none
+        )
+        #expect(menuBarState.percentageText == "67%")
     }
 }

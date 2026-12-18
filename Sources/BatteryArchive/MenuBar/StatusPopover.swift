@@ -50,8 +50,7 @@ struct StatusPopover: View {
 
     var body: some View {
         let presentation = sampler.statePresentation
-        let known = sampler.currentSourceKnown
-        let level: Double? = known ? sampler.currentLevel : nil
+        let level: Double? = sampler.currentLevelKnown ? sampler.currentLevel : nil
         let effectivePolicy = sampler.chargePolicySnapshot.expiring(
             at: Date(), ttl: ChargePolicyMonitor.cacheTTL
         )
