@@ -128,6 +128,7 @@ struct ProcessEnergyInterval: Equatable, Sendable {
         let cpuSeconds: Double
         let energyNanojoules: UInt64
         let hasEnergySignal: Bool
+        let unmeteredCPUSeconds: Double
         let wakeups: UInt64
     }
 
@@ -151,7 +152,7 @@ struct ProcessEnergyConsumer: Identifiable, Equatable, Sendable {
     /// 采样窗口内每秒中断/定时唤醒次数。
     let wakeupsPerSecond: Double
     /// 用于条形图展示的相对占比（0...1），带温和基准底限以防轻度超标误显满条。
-    let relativeShare: Double
+    fileprivate(set) var relativeShare: Double
     /// 触发入选「高耗电应用」的主因。
     let triggerReason: ProcessEnergyTriggerReason
     /// 耗电严重程度（较高 / 重度）。
@@ -315,6 +316,7 @@ enum ProcessEnergyCalculator {
             var cpuSeconds: Double = 0
             var energyNanojoules: UInt64 = 0
             var hasEnergySignal: Bool = false
+            var unmeteredCPUSeconds: Double = 0
             var wakeups: UInt64 = 0
         }
 
@@ -343,7 +345,9 @@ enum ProcessEnergyCalculator {
                 ? (curr.wakeups - prev.wakeups)
                 : 0
 
-            let procHasEnergy = curr.energyNanojoules > 0 || prev.energyNanojoules > 0
+            // 有 CPU 增量但能耗计数停滞或倒退，按未计量处理。
+            let procHasEnergy = deltaEnergyNJ > 0 || (deltaCPU == 0 && curr.energyNanojoules > 0
+                && curr.energyNanojoules == prev.energyNanojoules)
             if procHasEnergy {
                 anyKernelEnergy = true
             }
@@ -354,6 +358,8 @@ enum ProcessEnergyCalculator {
             if procHasEnergy {
                 bucket.hasEnergySignal = true
                 bucket.energyNanojoules &+= deltaEnergyNJ
+            } else {
+                bucket.unmeteredCPUSeconds += deltaCPU
             }
             bucket.wakeups &+= deltaWakeups
             buckets[identity.id] = bucket
@@ -368,6 +374,7 @@ enum ProcessEnergyCalculator {
                 cpuSeconds: bucket.cpuSeconds,
                 energyNanojoules: bucket.energyNanojoules,
                 hasEnergySignal: bucket.hasEnergySignal,
+                unmeteredCPUSeconds: bucket.unmeteredCPUSeconds,
                 wakeups: bucket.wakeups
             )
         }
@@ -421,6 +428,7 @@ enum ProcessEnergyCalculator {
             var cpuSeconds: Double = 0
             var energyNanojoules: UInt64 = 0
             var hasEnergySignal: Bool = false
+            var unmeteredCPUSeconds: Double = 0
             var wakeups: UInt64 = 0
         }
 
@@ -436,6 +444,7 @@ enum ProcessEnergyCalculator {
                 bucket.latestProcessCount = delta.processCount
                 bucket.maxProcessCount = max(bucket.maxProcessCount, delta.processCount)
                 bucket.cpuSeconds += delta.cpuSeconds
+                bucket.unmeteredCPUSeconds += delta.unmeteredCPUSeconds
                 if delta.hasEnergySignal {
                     bucket.hasEnergySignal = true
                     bucket.energyNanojoules &+= delta.energyNanojoules
@@ -445,19 +454,8 @@ enum ProcessEnergyCalculator {
             }
         }
 
-        struct RawEntry {
-            let identity: GroupingIdentity
-            let processCount: Int
-            let cpuPercent: Double
-            let energyWatts: Double?
-            let wakeupsPerSecond: Double
-            let triggerReason: ProcessEnergyTriggerReason
-            let severity: ProcessEnergySeverity
-            let sortScore: Double
-        }
-
         let liveIDs = latestInterval.liveIdentityIDs
-        var activeEntries: [RawEntry] = []
+        var activeEntries: [ProcessEnergyConsumer] = []
         activeEntries.reserveCapacity(aggregated.count)
 
         for (id, bucket) in aggregated {
@@ -465,73 +463,25 @@ enum ProcessEnergyCalculator {
             guard liveIDs.contains(id) else { continue }
 
             let cpuPercent = max(0, bucket.cpuSeconds / totalDuration * 100.0)
-            let energyWatts: Double? = bucket.hasEnergySignal
-                ? (Double(bucket.energyNanojoules) / 1_000_000_000.0 / totalDuration)
+            // 每个应用独立判断。若未计量的子进程已单独达到 CPU 门槛，不能把其余
+            // 子进程的少量能量误当成全应用功耗，或因别的应用能读到瓦数而漏报。
+            let unmeteredCPU = bucket.unmeteredCPUSeconds / totalDuration * 100
+            let energyWatts: Double? = bucket.hasEnergySignal && unmeteredCPU < minimumHighCPUPercentFallback
+                ? Double(bucket.energyNanojoules) / 1_000_000_000 / totalDuration
                 : nil
             let wakeupsPerSec = Double(bucket.wakeups) / totalDuration
 
-            guard let evaluation = evaluateConsumer(
-                energyWatts: energyWatts,
-                cpuPercent: cpuPercent,
-                wakeupsPerSecond: wakeupsPerSec,
-                anyKernelEnergy: anyKernelEnergy
-            ) else {
-                continue
-            }
-
-            let processCount = max(1, bucket.latestProcessCount > 0 ? bucket.latestProcessCount : bucket.maxProcessCount)
-            activeEntries.append(RawEntry(
-                identity: bucket.identity,
-                processCount: processCount,
-                cpuPercent: cpuPercent,
-                energyWatts: energyWatts,
-                wakeupsPerSecond: wakeupsPerSec,
-                triggerReason: evaluation.reason,
-                severity: evaluation.severity,
-                sortScore: evaluation.sortScore
+            guard let evaluation = evaluateConsumer(energyWatts: energyWatts, cpuPercent: cpuPercent,
+                                                    wakeupsPerSecond: wakeupsPerSec) else { continue }
+            activeEntries.append(ProcessEnergyConsumer(
+                id: id, displayName: bucket.identity.displayName, appBundlePath: bucket.identity.appBundlePath,
+                processCount: max(1, bucket.latestProcessCount > 0 ? bucket.latestProcessCount : bucket.maxProcessCount),
+                cpuPercent: cpuPercent, energyWatts: energyWatts, wakeupsPerSecond: wakeupsPerSec,
+                relativeShare: 0, triggerReason: evaluation.reason, severity: evaluation.severity
             ))
         }
 
-        activeEntries.sort { lhs, rhs in
-            if abs(lhs.sortScore - rhs.sortScore) > 1e-6 {
-                return lhs.sortScore > rhs.sortScore
-            }
-            if abs(lhs.cpuPercent - rhs.cpuPercent) > 1e-6 {
-                return lhs.cpuPercent > rhs.cpuPercent
-            }
-            return lhs.identity.id < rhs.identity.id
-        }
-
-        let topEntries = Array(activeEntries.prefix(limit))
-        let maxWatts = max(topEntries.compactMap(\.energyWatts).max() ?? 0, barScaleMinimumWatts)
-        let maxCPU = max(topEntries.map(\.cpuPercent).max() ?? 0, barScaleMinimumCPUPercent)
-        let maxWakeups = max(topEntries.map(\.wakeupsPerSecond).max() ?? 0, barScaleMinimumWakeups)
-
-        let consumers = topEntries.map { entry in
-            let rawShare: Double
-            if anyKernelEnergy, let watts = entry.energyWatts, entry.triggerReason == .highPower || watts >= minimumEnergyWattsForHighCPU {
-                rawShare = watts / maxWatts
-            } else if entry.triggerReason == .highWakeups {
-                rawShare = entry.wakeupsPerSecond / maxWakeups
-            } else {
-                rawShare = entry.cpuPercent / maxCPU
-            }
-            let share = rawShare.isFinite ? min(1.0, max(0.08, rawShare)) : 0.08
-            return ProcessEnergyConsumer(
-                id: entry.identity.id,
-                displayName: entry.identity.displayName,
-                appBundlePath: entry.identity.appBundlePath,
-                processCount: entry.processCount,
-                cpuPercent: entry.cpuPercent,
-                energyWatts: entry.energyWatts,
-                wakeupsPerSecond: entry.wakeupsPerSecond,
-                relativeShare: share,
-                triggerReason: entry.triggerReason,
-                severity: entry.severity,
-                isSystemProcess: false
-            )
-        }
-
+        let consumers = ranked(activeEntries, limit: limit)
         return ProcessEnergyRankingResult(
             consumers: consumers,
             hasKernelEnergy: anyKernelEnergy,
@@ -645,18 +595,7 @@ enum ProcessEnergyCalculator {
             bucket.cpuPercent += sample.cpuPercent
             buckets[mapped.id] = bucket
         }
-        let qualified = buckets.values
-            .filter { $0.cpuPercent >= minimumCPUPercent }
-            .sorted { lhs, rhs in
-                if abs(lhs.cpuPercent - rhs.cpuPercent) > 1e-6 {
-                    return lhs.cpuPercent > rhs.cpuPercent
-                }
-                return lhs.id < rhs.id
-            }
-            .prefix(limit)
-        let maxCPU = max(qualified.map(\.cpuPercent).max() ?? 0, barScaleMinimumCPUPercent)
-        return qualified.map { bucket in
-            let share = min(1.0, max(0.08, bucket.cpuPercent / maxCPU))
+        let consumers = buckets.values.filter { $0.cpuPercent >= minimumCPUPercent }.map { bucket in
             let severity: ProcessEnergySeverity = bucket.cpuPercent >= heavySystemFallbackCPUPercent ? .heavy : .elevated
             return ProcessEnergyConsumer(
                 id: bucket.id,
@@ -666,35 +605,52 @@ enum ProcessEnergyCalculator {
                 cpuPercent: bucket.cpuPercent,
                 energyWatts: nil,
                 wakeupsPerSecond: 0,
-                relativeShare: share,
+                relativeShare: 0,
                 triggerReason: .highCPU,
                 severity: severity,
                 isSystemProcess: true
             )
         }
+        return ranked(consumers, limit: limit)
     }
 
-    /// 合并用户应用与系统进程归因，保持总上限且不丢弃高耗电用户应用。
+    /// 合并用户应用与系统进程后统一排序，保持总上限。
     static func mergeConsumers(
         userConsumers: [ProcessEnergyConsumer],
         systemConsumers: [ProcessEnergyConsumer],
         limit: Int = 5
     ) -> [ProcessEnergyConsumer] {
+        guard limit > 0 else { return [] }
         guard !systemConsumers.isEmpty else { return Array(userConsumers.prefix(limit)) }
         var combined = userConsumers
         let existingIDs = Set(userConsumers.map(\.id))
         for item in systemConsumers where !existingIDs.contains(item.id) {
             combined.append(item)
         }
-        combined.sort { lhs, rhs in
-            let lScore = lhs.energyWatts ?? (lhs.cpuPercent / 100.0 * 1.2)
-            let rScore = rhs.energyWatts ?? (rhs.cpuPercent / 100.0 * 1.2)
-            if abs(lScore - rScore) > 1e-6 {
-                return lScore > rScore
-            }
-            return lhs.cpuPercent > rhs.cpuPercent
+        return ranked(combined, limit: limit)
+    }
+
+    /// 排序、合并系统进程和画条共用同一优先级。CPU/唤醒折算仅用于相对排序，不作为瓦数显示。
+    private static func ranked(_ entries: [ProcessEnergyConsumer], limit: Int) -> [ProcessEnergyConsumer] {
+        guard limit > 0 else { return [] }
+        let scored = entries.map { entry in
+            let cpu = entry.cpuPercent / barScaleMinimumCPUPercent
+            let wakeups = entry.wakeupsPerSecond / barScaleMinimumWakeups
+            let cpuScore = entry.energyWatts == nil ? cpu * 1.2 : (entry.cpuPercent >= minimumHighCPUPercentWithEnergy ? cpu * 0.8 : 0)
+            let wakeScore = entry.wakeupsPerSecond >= minimumHighWakeupsPerSecond ? wakeups * 0.6 : 0
+            return (entry: entry, score: max(entry.energyWatts ?? 0, cpuScore, wakeScore))
+        }.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.entry.cpuPercent != $1.entry.cpuPercent { return $0.entry.cpuPercent > $1.entry.cpuPercent }
+            return $0.entry.id < $1.entry.id
+        }.prefix(limit)
+        let floor = scored.contains { $0.entry.energyWatts != nil } ? barScaleMinimumWatts : 1.2
+        let scale = max(scored.first?.score ?? 0, floor)
+        return scored.map { item in
+            var entry = item.entry
+            entry.relativeShare = max(0.08, item.score / scale)
+            return entry
         }
-        return Array(combined.prefix(limit))
     }
 
     /// 当榜单为空时，结合当前整机与分项功耗判断是否属于“高功耗但无常驻高耗电 CPU 进程”，并给出明确原因。
@@ -737,17 +693,14 @@ enum ProcessEnergyCalculator {
     private struct Evaluation {
         let reason: ProcessEnergyTriggerReason
         let severity: ProcessEnergySeverity
-        let sortScore: Double
     }
 
     private static func evaluateConsumer(
         energyWatts: Double?,
         cpuPercent: Double,
-        wakeupsPerSecond: Double,
-        anyKernelEnergy: Bool
+        wakeupsPerSecond: Double
     ) -> Evaluation? {
-        if anyKernelEnergy {
-            let watts = energyWatts ?? 0
+        if let watts = energyWatts {
             let isHighPower = watts >= minimumHighPowerWatts
             let isHighCPU = cpuPercent >= minimumHighCPUPercentWithEnergy && watts >= minimumEnergyWattsForHighCPU
             let isHighWakeups = wakeupsPerSecond >= minimumHighWakeupsPerSecond
@@ -767,17 +720,7 @@ enum ProcessEnergyCalculator {
             let isHeavy = watts >= heavyPowerWatts
                 || cpuPercent >= heavyCPUPercent
                 || wakeupsPerSecond >= heavyWakeupsPerSecond
-            // 排序分值：以真实瓦数为基准，为高 CPU / 高频唤醒提供与瓦数可比的次序而不倒挂真正高瓦数进程。
-            let equivalentWatts = max(
-                watts,
-                isHighCPU ? (cpuPercent / 100.0 * 0.8) : 0,
-                isHighWakeups ? (wakeupsPerSecond / 1500.0 * 0.6) : 0
-            )
-            return Evaluation(
-                reason: reason,
-                severity: isHeavy ? .heavy : .elevated,
-                sortScore: equivalentWatts
-            )
+            return Evaluation(reason: reason, severity: isHeavy ? .heavy : .elevated)
         } else {
             let isHighCPU = cpuPercent >= minimumHighCPUPercentFallback
             let isHighWakeups = wakeupsPerSecond >= minimumHighWakeupsPerSecond && cpuPercent >= minimumCPUForHighWakeups
@@ -785,12 +728,7 @@ enum ProcessEnergyCalculator {
 
             let reason: ProcessEnergyTriggerReason = isHighCPU ? .highCPU : .highWakeups
             let isHeavy = cpuPercent >= heavyCPUPercent || wakeupsPerSecond >= heavyWakeupsPerSecond
-            let score = isHighCPU ? cpuPercent : max(cpuPercent, wakeupsPerSecond / 30.0)
-            return Evaluation(
-                reason: reason,
-                severity: isHeavy ? .heavy : .elevated,
-                sortScore: score
-            )
+            return Evaluation(reason: reason, severity: isHeavy ? .heavy : .elevated)
         }
     }
 }

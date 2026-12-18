@@ -51,6 +51,12 @@ struct PowerStatePresentation: Equatable {
     var detail: String
     var symbol: String
 
+    static func pendingChargeText(goal: Int?, level: Double) -> String {
+        guard let goal else { return L("目标未知") }
+        if level >= Double(goal) { return L("已达到充电目标") }
+        return goal < 100 ? Lf("达 %d%% 时间估算中", goal) : L("充满时间估算中")
+    }
+
     static func resolve(external: Bool?, charging: Bool, level: Double,
                         target: Int?, behavior: ChargingBehaviorObservation?) -> Self {
         guard let external else {

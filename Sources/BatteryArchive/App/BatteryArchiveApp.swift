@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Darwin
+import QuartzCore
 import TelemetryCore
 
 @main
@@ -885,27 +886,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard force || desiredState != lastRenderState else { return }
 
-        // 浮窗打开期间禁止变更状态栏宽度（右对齐状态栏宽度变化会使锚定位置错位）；
-        // 宽度不变的更新可即时同步，宽度变化的更新延迟到浮窗关闭后一次性生效。
+        // 浮窗打开期间禁止变更状态栏宽度（右对齐状态栏宽度变化会使锚定位置错位）：
+        // 功率区已采用定宽槽位，浮窗打开时可实时同步最新功率；仅休眠指示微标或跨档宽度变化延迟到浮窗关闭后生效。
         let isPanelOpen = statusPanel.isShown
+        var renderState = desiredState
         if isPanelOpen, let previousState = lastRenderState {
+            if desiredState.indicator != previousState.indicator {
+                hasDeferredTitleUpdate = true
+                renderState = desiredState.withIndicator(previousState.indicator)
+            }
             let previousWidth = MenuBarIconRenderer.measureLayout(for: previousState).totalWidth
-            let nextWidth = MenuBarIconRenderer.measureLayout(for: desiredState).totalWidth
-            if abs(previousWidth - nextWidth) > 0.5 || desiredState.indicator != previousState.indicator {
+            let nextWidth = MenuBarIconRenderer.measureLayout(for: renderState).totalWidth
+            if abs(previousWidth - nextWidth) > 0.5 {
                 hasDeferredTitleUpdate = true
                 return
             }
+            guard force || renderState != previousState else { return }
         }
 
-        lastRenderState = desiredState
-        let layout = MenuBarIconRenderer.measureLayout(for: desiredState)
-        let image = MenuBarIconRenderer.renderImage(for: desiredState)
-        button.image = image
-        closedLidDotOverlay?.update(imageSize: image.size, dotRectInImage: layout.closedLidDotRect)
-        button.setAccessibilityValue(desiredState.accessibilityText)
-        if !isPanelOpen {
+        lastRenderState = renderState
+        let layout = MenuBarIconRenderer.measureLayout(for: renderState)
+        let image = MenuBarIconRenderer.renderImage(for: renderState)
+        if isPanelOpen {
+            // 浮窗打开期间按钮保持 highlight(true)；在禁用隐式动画的同一事务内重置高亮与图像，
+            // 避免 AppKit 缓存高亮态旧图直到收起浮窗取消高亮才重绘。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            button.highlight(false)
+            button.image = image
+            button.highlight(true)
+            button.needsDisplay = true
+            button.layer?.setNeedsDisplay()
+            CATransaction.commit()
+        } else {
+            button.image = image
             hasDeferredTitleUpdate = false
         }
+        closedLidDotOverlay?.update(imageSize: image.size, dotRectInImage: layout.closedLidDotRect)
+        button.setAccessibilityValue(renderState.accessibilityText)
     }
 
     private func resolvedMenuBarPower() -> (available: Bool, watts: Double, sign: MenuBarPowerSign) {

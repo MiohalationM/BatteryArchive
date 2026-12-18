@@ -276,11 +276,7 @@ struct StatusPopover: View {
                 .foregroundStyle(Color.bbAmber)
                 .lineLimit(1)
             } else {
-                let pendingText: String = if let chargingGoal, chargingGoal < 100 {
-                    Lf("达 %d%% 时间估算中", chargingGoal)
-                } else {
-                    L("充满时间估算中")
-                }
+                let pendingText = PowerStatePresentation.pendingChargeText(goal: chargingGoal, level: sampler.currentLevel)
                 Label(pendingText, systemImage: "bolt.badge.clock")
                     .font(BBType.caption)
                     .foregroundStyle(.secondary)

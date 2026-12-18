@@ -965,6 +965,55 @@ import Testing
         #expect(summary.deltaPercent == -4)
         #expect(abs((summary.drainPercentPerHour ?? 0) - 0.5) < 1e-6)
         #expect(day2Review.measuredSleepDropPercent == 4)
+        let firstDay = try #require(UsageHistoryAnalysis.reviews(
+            stored: buckets, live: [], dates: [utc.startOfDay(for: day1SleepStart)], calendar: utc, now: queryNow
+        ).first)
+        #expect(firstDay.sleepSeconds == 1_800)
+        #expect(firstDay.sleepSummaries.first?.deltaPercent == -4)
+        #expect(firstDay.measuredSleepDropPercent == nil)
+    }
+
+    @Test func daytimeNapPlusCrossMidnightSleepDoesNotReportZeroDropOnFirstDay() throws {
+        var aggregator = UsageTelemetryAggregator(measurementEpoch: UUID())
+        let day1Start = try #require(ISO8601DateFormatter().date(from: "2026-10-25T00:00:00Z"))
+        let napStart = day1Start.addingTimeInterval(14 * 3_600)
+        let napEnd = napStart.addingTimeInterval(1_800)
+        let nightStart = day1Start.addingTimeInterval(22 * 3_600)
+        let day2Start = day1Start.addingTimeInterval(24 * 3_600)
+        let day2Wake = day2Start.addingTimeInterval(7 * 3_600)
+        let queryNow = day2Wake.addingTimeInterval(1_800)
+
+        // 白天小睡 30 分钟：0% 掉电
+        aggregator.observe(.init(date: napStart.addingTimeInterval(-10),
+                                externalConnected: false, screenOn: true, level: 92,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.sleep(at: napStart)
+        aggregator.wake(at: napEnd)
+        aggregator.observe(.init(date: napEnd.addingTimeInterval(5),
+                                externalConnected: false, screenOn: true, level: 92,
+                                dischargePower: 5, timeZone: utc.timeZone))
+
+        // 当晚 22:00 跨日休眠到次日 07:00：掉电 5%
+        aggregator.observe(.init(date: nightStart.addingTimeInterval(-10),
+                                externalConnected: false, screenOn: true, level: 80,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.sleep(at: nightStart)
+        aggregator.wake(at: day2Wake)
+        aggregator.observe(.init(date: day2Wake.addingTimeInterval(5),
+                                externalConnected: false, screenOn: true, level: 75,
+                                dischargePower: 5, timeZone: utc.timeZone))
+        aggregator.stop(at: day2Wake.addingTimeInterval(60))
+
+        let buckets = aggregator.takeCompleted()
+        let reviews = UsageHistoryAnalysis.reviews(
+            stored: buckets, live: [], dates: [day1Start, day2Start], calendar: utc, now: queryNow
+        )
+        let day1 = try #require(reviews.first)
+        let day2 = try #require(reviews.last)
+        #expect(day1.sleepSeconds == 2.5 * 3_600)
+        #expect(day1.measuredSleepDropPercent == nil)
+        #expect(day2.sleepSeconds == 7 * 3_600)
+        #expect(day2.measuredSleepDropPercent == 5)
     }
 
     @Test func sleepSummaryDistinguishesChargingDuringSleepAndMissingBoundaries() throws {

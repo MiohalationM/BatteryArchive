@@ -120,12 +120,13 @@ struct UsageDayReview: Equatable, Sendable, Identifiable {
     var unrecordedSeconds: TimeInterval { max(0, unknownSeconds - readFailureSeconds - samplingGapSeconds) }
     var hasEvidence: Bool { knownSeconds > 0 }
     var powerCoverage: Double? { batterySeconds > 0 ? min(1, powerSeconds / batterySeconds) : nil }
-    /// 当天全部休眠段均具备前后电量且无休眠充电混入时，返回汇总休眠掉电百分点（0 表示无掉电）；否则返回 nil 避免误导。
+    /// 时长按日界裁剪，跨日掉电只有首尾两次观测，整段只在结束日计一次。
+    /// 若当天包含未结束的跨日休眠、缺读或休眠充电，则不展示整日掉电汇总，避免把跨日时长误标成「无掉电」或重复计入。
     var measuredSleepDropPercent: Int? {
         guard !sleepSummaries.isEmpty else { return nil }
         var totalDrop = 0
         for summary in sleepSummaries {
-            guard let delta = summary.deltaPercent, delta <= 0 else { return nil }
+            guard !summary.endsAfterDay, let delta = summary.deltaPercent, delta <= 0 else { return nil }
             totalDrop += -delta
         }
         return totalDrop

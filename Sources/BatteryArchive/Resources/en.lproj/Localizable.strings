@@ -88,8 +88,8 @@
 "亮屏" = "Screen On";
 "亮屏 %@" = "Screen On %@";
 "亮屏 %@ · 息屏 %@" = "Screen On %@ · Off %@";
-"仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开「功耗」页即停。" = "Lists apps with sustained CPU ≥ 35% or wakeups ≥ 600/s. Scans system processes on high load; stops when leaving Power.";
-"仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开即停。" = "Lists apps with sustained CPU ≥ 1.0 W, single-core CPU ≥ 60%, or wakeups ≥ 600/s. Scans system processes on high load; stops when leaving.";
+"无功耗读数时按 CPU ≥ 35% 或高频唤醒筛选。条长表示相对负载，离开此页即停止采样。" = "Without power readings, apps are flagged by CPU ≥ 35% or frequent wakeups. Bars show relative load. Sampling stops when you leave.";
+"按 CPU 估算功耗 ≥ 1 W、高 CPU 或高频唤醒筛选。缺少瓦数时按 CPU 和唤醒判断。条长表示相对负载。" = "Flags estimated CPU power ≥ 1 W, high CPU use or frequent wakeups. If watts are unavailable, CPU and wakeups are used. Bars show relative load.";
 "仅功耗" = "Power Only";
 "仅外接电源" = "AC Only";
 "仅外接电源 · 拔电或过热自动恢复" = "AC only · Stops on unplug or overheat";
@@ -463,7 +463,7 @@
 "最大容量来自 macOS 系统报告，满充容量比为当前满充容量与设计容量之比，两者口径略有差异；记录按天永久保存在本机。" = "Max Capacity comes from macOS System Report; Full Charge Ratio compares current full charge to design capacity. Logged daily and stored permanently.";
 "最小化" = "Minimize";
 "最近 %@ 主要处于休眠" = "Mostly asleep over the last %@";
-"最近 %d 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒" = "All user apps stayed below 1.0 W estimated CPU power with normal wakeups over the last %ds";
+"最近 %d 秒内，已采样的应用均未达到高耗电门槛" = "No sampled apps met the high-energy thresholds in the last %ds";
 "最近 %d 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用" = "No user apps with sustained high CPU or excessive wakeups over the last %ds";
 "月" = "Month";
 "有可用功耗数据后这里会持续更新" = "Updates continuously once power telemetry is available";

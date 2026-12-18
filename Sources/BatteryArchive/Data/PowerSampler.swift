@@ -189,11 +189,14 @@ final class PowerSampler {
     /// 充电剩余时间展示优先级：100% 目标且仅有未聚合单点实时功率时优先采用系统估算，
     /// 历史斜率、已聚合功率证据或自定义充电上限仍优先 App 估算。
     var preferredChargeEstimate: EstimationResult? {
-        RuntimeEstimator.preferredChargeEstimate(
+        guard let goal = chargePolicySnapshot.expiring(at: Date(), ttl: ChargePolicyMonitor.cacheTTL)
+            .chargingEstimateTargetPercent, currentLevelKnown, currentLevel < Double(goal) else { return nil }
+        let estimate = RuntimeEstimator.preferredChargeEstimate(
             app: chargeEstimate,
             system: systemReportedChargeEstimate,
-            currentLevel: currentLevelKnown ? currentLevel : nil
+            currentLevel: currentLevel
         )
+        return estimate?.goalPercent == Double(goal) ? estimate : nil
     }
 
     /// 最近完成的分钟聚合环形缓冲（估算器输入，硬上限）
@@ -235,6 +238,7 @@ final class PowerSampler {
     @ObservationIgnored var onMenuBarPowerTick: (() -> Void)?
     @ObservationIgnored private var lastMenuBarPowerTenths: Int?
     @ObservationIgnored private var lastMenuBarBatteryPowerTenths: Int?
+    @ObservationIgnored private var lastMenuBarAdapterInputTenths: Int?
     @ObservationIgnored private var componentGeneration: UInt64 = 0
     @ObservationIgnored private var componentTask: Task<Void, Never>?
     @ObservationIgnored private var isComponentWarmupPolling = false
@@ -249,6 +253,7 @@ final class PowerSampler {
     @ObservationIgnored private var isPowerPageVisible: Bool = false
     @ObservationIgnored private var chargeCompletionTracker = ChargeCompletionTracker()
     @ObservationIgnored private var estimateStateSince = Date()
+    @ObservationIgnored private var chargingSource = ChargingSourceTracker()
     /// 标记本次启动是否已完成首次有效供电状态的连续性恢复，仅在冷启动首读时允许回溯磁盘快照。
     @ObservationIgnored private var hasEstablishedInitialContinuity = false
     @ObservationIgnored private let isDisplayAwake: @Sendable () -> Bool
@@ -929,9 +934,10 @@ final class PowerSampler {
         if wasKnown != currentSourceKnown || wasLevelKnown != currentLevelKnown {
             NotificationCenter.default.post(name: .init("PowerSamplerDidUpdate"), object: nil)
         }
-        if lastMenuBarPowerTenths != nil || lastMenuBarBatteryPowerTenths != nil {
+        if lastMenuBarPowerTenths != nil || lastMenuBarBatteryPowerTenths != nil || lastMenuBarAdapterInputTenths != nil {
             lastMenuBarPowerTenths = nil
             lastMenuBarBatteryPowerTenths = nil
+            lastMenuBarAdapterInputTenths = nil
             onMenuBarPowerTick?()
         }
         onTelemetryUpdated?()
@@ -990,8 +996,10 @@ final class PowerSampler {
         // 无条件写仍会让读取该属性的视图逐 tick 重算。
         // 0.1W / 0.05°C 阈值滤掉遥测抖动；level/isCharging 等低频字段按相等门控。
         let wattage = reading.trustedSystemLoad ?? 0
-        let batteryPower = info?.batteryPower ?? 0
-        let adapterInputPower = info?.adapterInputPower ?? 0
+        let validBattery = reading.validBatteryPower
+        let validInput = reading.validInputPower
+        let batteryPower = validBattery ?? 0
+        let adapterInputPower = validInput ?? 0
         if ps.level != currentLevel { currentLevel = ps.level; publishedSemanticChange = true }
         if known && ps.isCharging != currentIsCharging { currentIsCharging = ps.isCharging; publishedSemanticChange = true }
         if isPluggedIn != currentExternalConnected { currentExternalConnected = isPluggedIn; publishedSemanticChange = true }
@@ -1006,8 +1014,8 @@ final class PowerSampler {
         // 电池包功率可用性（含可信 0W）与系统负载可用性分开发布：
         // UI 三处（弹窗功率行 / 侧栏状态 / 功耗页电池行）据此决定显示数值
         // 还是「不可用」，不得把启动初值 0.0W 冒充真实读数。
-        if (info?.batteryPowerAvailable ?? false) != currentBatteryPowerAvailable {
-            currentBatteryPowerAvailable = info?.batteryPowerAvailable ?? false
+        if (validBattery != nil) != currentBatteryPowerAvailable {
+            currentBatteryPowerAvailable = validBattery != nil
             publishedSemanticChange = true
         }
         let powerAvailable = reading.trustedSystemLoad != nil
@@ -1022,10 +1030,9 @@ final class PowerSampler {
             currentAdapterInputPower = adapterInputPower
             publishedSemanticChange = true
         }
-        let inputAvailable = external == true && info?.adapterInputPowerAvailable == true
+        let inputAvailable = validInput != nil
         if inputAvailable != currentAdapterInputAvailable { currentAdapterInputAvailable = inputAvailable; publishedSemanticChange = true }
-        let rawTemperature = info?.temperature ?? 0
-        let resolvedTemperature: Double? = abs(rawTemperature) > 0.25 ? rawTemperature : nil
+        let resolvedTemperature = reading.validTemperature
         switch (currentTemperature, resolvedTemperature) {
         case (nil, nil):
             break
@@ -1112,7 +1119,8 @@ final class PowerSampler {
             designCapacityMah: info.designCapacity,
             cycleCount: info.cycleCount,
             designCycleCount: info.designCycleCount > 0 ? info.designCycleCount : nil,
-            temperatureC: currentTemperature ?? temperatureMetric.value
+            // 日峰值保留真实精度，不受界面 0.05°C 刷新门槛影响。
+            temperatureC: temperatureMetric.value ?? currentTemperature
         )
     }
 
@@ -1138,7 +1146,19 @@ final class PowerSampler {
         let external = reading.resolvedExternalConnected
         let known = external != nil
         lastBaseSampleMonotonic = known ? ProcessInfo.processInfo.systemUptime : nil
-        if known != currentSourceKnown || (known && (external != currentExternalConnected || ps.isCharging != currentIsCharging)) {
+        let adapterChanged: Bool
+        if external == true, ps.isCharging {
+            adapterChanged = chargingSource.observe(port: info?.adapterDetails?.portKind,
+                                                    number: info?.adapterDetails?.portNumber,
+                                                    ratedWatts: info?.adapterWatts)
+        } else {
+            chargingSource = ChargingSourceTracker()
+            adapterChanged = false
+        }
+        if adapterChanged {
+            // 即使没采到拔线也切断旧充电速度。历史真实能量继续积分，估算只用换线后的完整分钟。
+            estimateStateSince = readAt
+        } else if known != currentSourceKnown || (known && (external != currentExternalConnected || ps.isCharging != currentIsCharging)) {
             if !hasEstablishedInitialContinuity, known, let external {
                 hasEstablishedInitialContinuity = true
                 estimateStateSince = RuntimeEstimator.restoredContinuityStart(
@@ -1215,7 +1235,7 @@ final class PowerSampler {
         recordHealthTelemetry(at: readAt)
 
         // IOPS 系统剩余时间作为独立证据保留（不透明值，不与 App 证据混算）
-        lastSystemReportedMinutes = known ? ps.timeRemaining : -1
+        lastSystemReportedMinutes = known && !adapterChanged ? ps.timeRemaining : -1
 
         // 状态栏与通知关心电量、充电态、接电态与来源可用性；相同数据不再每个轮询 tick 发通知。
         let statusChanged = previousLevel != currentLevel
@@ -1246,18 +1266,26 @@ final class PowerSampler {
         let nextBatteryPowerTenths: Int? = (currentBatteryPowerAvailable && currentBatteryPower.isFinite && currentBatteryPower >= 0)
             ? Int((currentBatteryPower * 10.0).rounded())
             : nil
+        let nextAdapterInputTenths: Int? = (currentAdapterInputAvailable && currentAdapterInputPower.isFinite && currentAdapterInputPower >= 0)
+            ? Int((currentAdapterInputPower * 10.0).rounded())
+            : nil
         let powerTickChanged = nextPowerTenths != lastMenuBarPowerTenths
             || nextBatteryPowerTenths != lastMenuBarBatteryPowerTenths
+            || nextAdapterInputTenths != lastMenuBarAdapterInputTenths
         if powerTickChanged {
             lastMenuBarPowerTenths = nextPowerTenths
             lastMenuBarBatteryPowerTenths = nextBatteryPowerTenths
+            lastMenuBarAdapterInputTenths = nextAdapterInputTenths
             if !statusChanged {
                 onMenuBarPowerTick?()
             }
         }
 
         // 恢复已知来源后立即恢复估算。存储路径在并入最新分钟后统一重算。
-        if !storing, known, (!previousSourceKnown || isPluggedIn != previousExternalConnected
+        let reachedGoal = effectivePolicy.chargingEstimateTargetPercent.map {
+            previousLevel < Double($0) && currentLevel >= Double($0)
+        } ?? false
+        if !storing, known, (adapterChanged || reachedGoal || !previousSourceKnown || isPluggedIn != previousExternalConnected
             || previousCharging != currentIsCharging
             || readAt.timeIntervalSince(lastEstimateRecalcAt) >= Self.estimateRecalcInterval) {
             recalculateEstimates()
@@ -1334,19 +1362,17 @@ final class PowerSampler {
     /// 注意：先值拷贝再按需赋回 `@Observable` 属性，避免 `inout` 触发 `_modify` 无条件发出 Observation 失效通知。
     @discardableResult
     private func updateQualityMetrics(_ reading: BatteryReader.BatteryReading) -> Bool {
-        let info = reading.batteryInfo
         let provenance = reading.provenance
         let readAt = reading.readAt
-        let inputAvailable = reading.resolvedExternalConnected == true
-            && info?.adapterInputPowerAvailable == true
+        let inputWatts = reading.validInputPower
         let resolvedInputSource = provenance.inputPowerSource != .unavailable
             ? provenance.inputPowerSource
             : .telemetrySystemInput
         var inputChanged = false
         if let updated = updatedMetric(
             inputPowerMetric,
-            value: inputAvailable ? info?.adapterInputPower : nil,
-            source: inputAvailable ? resolvedInputSource : .unavailable,
+            value: inputWatts,
+            source: inputWatts != nil ? resolvedInputSource : .unavailable,
             readAt: readAt
         ) {
             inputPowerMetric = updated
@@ -1365,28 +1391,27 @@ final class PowerSampler {
             loadMetric = updated
             loadChanged = true
         }
-        let batteryPowerAvailable = info?.batteryPowerAvailable ?? false
-        let batteryPowerValue = info?.batteryPower ?? 0
+        let batteryPowerValue = reading.validBatteryPower
         // 可信零瓦 = available + some(0)；没读到功率 = unavailable + nil。
         // 兼容哨兵 0（available=false 时的 batteryPower==0）不得进入质量模型。
         var batteryChanged = false
         if let updated = updatedMetric(
             batteryPowerMetric,
-            value: batteryPowerAvailable ? .some(batteryPowerValue) : .none,
-            source: batteryPowerAvailable ? provenance.batteryPowerSource : .unavailable,
+            value: batteryPowerValue,
+            source: batteryPowerValue != nil ? provenance.batteryPowerSource : .unavailable,
             isEstimated: provenance.batteryPowerSource == .voltageCurrentDerived,
             readAt: readAt
         ) {
             batteryPowerMetric = updated
             batteryChanged = true
         }
-        let temperature = info?.temperature ?? 0
+        let temperature = reading.validTemperature
         // 合法负温度（冬季户外）必须计入覆盖；0 兼任「不可读」哨兵。
         var tempChanged = false
         if let updated = updatedMetric(
             temperatureMetric,
-            value: abs(temperature) > 0.25 ? temperature : nil,
-            source: provenance.temperatureSource ?? .unavailable,
+            value: temperature,
+            source: temperature != nil ? provenance.temperatureSource ?? .unavailable : .unavailable,
             readAt: readAt
         ) {
             temperatureMetric = updated
@@ -1444,15 +1469,13 @@ final class PowerSampler {
 
     /// 把本轮可信连续量观测喂入分钟聚合器。
     private func feedAggregator(_ reading: BatteryReader.BatteryReading) {
-        let info = reading.batteryInfo
         let readAt = reading.readAt
-        let temperature = info?.temperature ?? 0
         aggregator.observe(WindowTelemetryAggregator.Observation(
             date: readAt,
             trustedSystemLoad: reading.trustedSystemLoad,
             batteryChannel: reading.batteryChannel,
             // 合法负温度（冬季户外）必须计入温度覆盖与趋势；0 = 不可读哨兵
-            temperatureCelsius: abs(temperature) > 0.25 ? temperature : nil,
+            temperatureCelsius: reading.validTemperature,
             expectedInterval: effectiveRefreshInterval,
             monotonicTime: ProcessInfo.processInfo.systemUptime
         ))
@@ -1508,7 +1531,9 @@ final class PowerSampler {
         input.externalConnected = currentSourceKnown ? currentExternalConnected : nil
         input.stateObservedSince = estimateStateSince
         input.snapshots = dataStore.localSnapshots(limit: 120)
+        // 落盘计时器不一定对齐自然分钟。预览已完成的待写入分钟，避免每半分钟交替使用新旧负载。
         input.minuteAggregates = recentAggregates
+        input.minuteAggregates.append(contentsOf: aggregator.completedAggregates)
         input.fullChargeCapacityMah = currentInfo?.maxCapacity ?? 0
         input.fullChargeCapacityIsEstimated = currentInfo?.maxCapacityIsEstimated ?? false
         input.voltageMV = currentVoltage
@@ -1535,6 +1560,7 @@ final class PowerSampler {
     /// 读取缺口或睡眠会打断可证明的连续观察。
     private func invalidateChargingObservationContinuity(at date: Date = Date()) {
         estimateStateSince = date
+        chargingSource = ChargingSourceTracker()
         lastSystemReportedMinutes = -1
         lastEstimateRecalcAt = .distantPast
         if dischargeEstimate != nil { dischargeEstimate = nil }

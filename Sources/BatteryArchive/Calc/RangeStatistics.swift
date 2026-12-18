@@ -12,6 +12,22 @@ struct SystemPowerRangeSummary: Equatable, Sendable {
 /// 功耗页范围统计的纯函数（无 SwiftUI 依赖，可独立反例测试）。
 enum RangeStatistics {
 
+    /// 与采样端的 500 W 上限一致。非法分钟不参与排序，避免异常高覆盖抢掉有效补录。
+    static func validSystemCoverage(_ snap: BatterySnapshot) -> Double {
+        guard let coverage = snap.systemCoverage, (0...1).contains(coverage) else { return 0 }
+        if let watts = snap.systemPowerAverage, !(0..<500).contains(watts) { return 0 }
+        if let wh = snap.systemEnergyWh, !(0...(500 * coverage / 60)).contains(wh) { return 0 }
+        return coverage
+    }
+
+    /// 与采样端的 -20...100 °C 温度域一致，避免非法覆盖率或脏温度抢掉有效分钟。
+    static func validTemperatureCoverage(_ snap: BatterySnapshot) -> Double {
+        guard let coverage = snap.temperatureCoverage, (0...1).contains(coverage) else { return 0 }
+        if let avg = snap.temperatureAverage, !(-20...100).contains(avg) { return 0 }
+        if let maxT = snap.temperatureMaximum, !(-20...100).contains(maxT) { return 0 }
+        return coverage
+    }
+
     /// 所选范围内达标分钟聚合的系统负载摘要：
     /// - 限制 `aggregateWindowStart` 落在 `[rangeStart, rangeEnd)` 内；
     /// - 按 `aggregateWindowStart` 去重（优先更高覆盖率，覆盖率相同时优先较晚 `timestamp`）；
@@ -34,13 +50,12 @@ enum RangeStatistics {
 
     /// 概览和功耗页使用同一份分钟筛选、去重和峰值算法。
     struct SystemMinutes {
-        private var bestByWindow: [Date: BatterySnapshot] = [:]
+        private(set) var bestByWindow: [Date: BatterySnapshot] = [:]
 
         mutating func include(_ snap: BatterySnapshot, windowStart: Date, coverageThreshold: Double = 0.8) {
-            guard let coverage = snap.systemCoverage, coverage.isFinite, coverage >= coverageThreshold,
-                  let avg = snap.systemPowerAverage, avg.isFinite, avg >= 0,
-                  let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
-            else { return }
+            let coverage = validSystemCoverage(snap)
+            guard coverage > 0, coverage >= coverageThreshold, snap.systemPowerAverage != nil,
+                  snap.systemEnergyWh != nil else { return }
             if let existing = bestByWindow[windowStart], let old = existing.systemCoverage,
                old > coverage || (old == coverage && existing.timestamp > snap.timestamp) { return }
             bestByWindow[windowStart] = snap
@@ -57,7 +72,7 @@ enum RangeStatistics {
                 let cov = min(1, max(0, snap.systemCoverage ?? 0))
                 totalEnergy += snap.systemEnergyWh ?? 0
                 effectiveSeconds += cov * 60
-                if let peak = snap.systemPowerPeak, peak.isFinite {
+                if let peak = snap.systemPowerPeak, (0..<500).contains(peak) {
                     maxPeak = max(maxPeak, peak)
                 }
                 if let avg = snap.systemPowerAverage, avg.isFinite {
@@ -96,8 +111,7 @@ enum RangeStatistics {
             guard let windowStart = snap.aggregateWindowStart,
                   windowStart >= rangeStart, windowStart < rangeEnd
             else { continue }
-            let raw = snap.systemCoverage ?? 0
-            let clamped = raw.isFinite ? min(1, max(0, raw)) : 0
+            let clamped = validSystemCoverage(snap)
             if let existing = bestCoverageByWindow[windowStart], existing >= clamped {
                 continue
             }
@@ -119,9 +133,9 @@ enum RangeStatistics {
         for snap in snapshots {
             guard let windowStart = snap.aggregateWindowStart,
                   windowStart >= rangeStart, windowStart < rangeEnd,
-                  let coverage = snap.systemCoverage, coverage.isFinite, coverage >= coverageThreshold,
-                  let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
-            else { continue }
+                  let wh = snap.systemEnergyWh else { continue }
+            let coverage = validSystemCoverage(snap)
+            guard coverage > 0, coverage >= coverageThreshold else { continue }
             if let existing = bestByWindow[windowStart],
                existing.coverage > coverage || (existing.coverage == coverage && existing.timestamp > snap.timestamp) {
                 continue

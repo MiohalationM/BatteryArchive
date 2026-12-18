@@ -297,4 +297,82 @@ import Testing
         overlay.update(imageSize: imageSize, dotRectInImage: nil)
         #expect(overlay.isHidden)
     }
+
+    @MainActor
+    @Test func powerStylesUseStrictlyFixedWidthsAcrossDigitsSignsAndHighWattage() throws {
+        // 仅功耗：无论不可用「—」、0.0W、一位/二位/三位数、充放符号（+/-）还是直供无符号，总宽度必须完全恒定
+        let powerOnlySamples: [(Bool, Double, MenuBarPowerSign, String)] = [
+            (false, 0, .unsigned, "—"),
+            (true, 0.0, .discharging, "0.0W"),
+            (true, 5.2, .unsigned, "5.2W"),
+            (true, 5.2, .discharging, "-5.2W"),
+            (true, 5.2, .charging, "+5.2W"),
+            (true, 12.4, .discharging, "-12.4W"),
+            (true, 42.4, .charging, "+42.4W"),
+            (true, 99.9, .charging, "+99.9W"),
+            (true, 100.0, .charging, "+100W"),
+            (true, 140.0, .charging, "+140W"),
+            (true, 120.0, .discharging, "-120W"),
+        ]
+        let powerOnlyStates = powerOnlySamples.map { available, watts, sign, expectedText in
+            let state = MenuBarRenderState(
+                style: .powerOnly,
+                sourceKnown: true,
+                levelPercent: 75,
+                powerAvailable: available,
+                wattage: watts,
+                powerSign: sign,
+                indicator: .none
+            )
+            #expect(state.powerText == expectedText)
+            return state
+        }
+        let powerOnlyLayouts = powerOnlyStates.map { MenuBarIconRenderer.measureLayout(for: $0) }
+        #expect(Set(powerOnlyLayouts.map(\.totalWidth)).count == 1)
+
+        // ≥ 100W 规整到整瓦，避免 0.1W 抖动引发无意义重绘
+        let highA = MenuBarRenderState(
+            style: .powerOnly, sourceKnown: true, levelPercent: 50,
+            powerAvailable: true, wattage: 100.1, powerSign: .charging, indicator: .none
+        )
+        let highB = MenuBarRenderState(
+            style: .powerOnly, sourceKnown: true, levelPercent: 50,
+            powerAvailable: true, wattage: 100.2, powerSign: .charging, indicator: .none
+        )
+        #expect(highA == highB)
+        #expect(highA.powerText == "+100W")
+
+        // 百分比与功耗：同位数电量下，不同功率位数与充放符号的总宽度同样严格固定，且短数值右对齐锁住右端 W
+        let comboStates = [
+            (0.0, MenuBarPowerSign.unsigned),
+            (5.2, .unsigned),
+            (5.2, .discharging),
+            (5.2, .charging),
+            (12.4, .discharging),
+            (42.4, .charging),
+            (99.9, .charging),
+            (140.0, .charging),
+        ].map { watts, sign in
+            MenuBarRenderState(
+                style: .percentageAndPower,
+                sourceKnown: true,
+                levelPercent: 85,
+                powerAvailable: true,
+                wattage: watts,
+                powerSign: sign,
+                indicator: .none
+            )
+        }
+        let comboLayouts = comboStates.map { MenuBarIconRenderer.measureLayout(for: $0) }
+        #expect(Set(comboLayouts.map(\.totalWidth)).count == 1)
+        let shortPowerX = try #require(comboLayouts[2].powerX) // -5.2W
+        let widePowerX = try #require(comboLayouts[5].powerX)  // +42.4W
+        #expect(shortPowerX > widePowerX)
+
+        // withIndicator 仅替换微标字段，保留其余渲染态
+        let withAwake = comboStates[2].withIndicator(.keepAwake)
+        #expect(withAwake.indicator == .keepAwake)
+        #expect(withAwake.powerText == comboStates[2].powerText)
+        #expect(withAwake.percentageText == comboStates[2].percentageText)
+    }
 }

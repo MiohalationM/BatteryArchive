@@ -17,6 +17,31 @@ enum AdapterPortKind: String, Equatable, Sendable {
     }
 }
 
+/// 快速换口时，两次采样都可能显示正在充电。只比较可靠的接口和额定功率信息，
+/// 不把电脑负载、瞬时输入功率、缺失字段或 PPS 电流微调当成换充电器。
+struct ChargingSourceTracker {
+    private var kind: AdapterPortKind?
+    private var number: Int?
+    private var rating: Double?
+
+    mutating func observe(port: AdapterPortKind?, number: Int?, ratedWatts: Double?) -> Bool {
+        let newKind = port == .other ? nil : port
+        let newNumber = number.flatMap { $0 > 0 ? $0 : nil }
+        let newRating = ratedWatts.flatMap { (1...500).contains($0) ? $0 : nil }
+        let portChanged = kind != nil && newKind != nil && kind != newKind
+            || self.number != nil && newNumber != nil && self.number != newNumber
+        var changed = portChanged
+        if let rating, let newRating, abs(rating - newRating) >= max(5, max(rating, newRating) * 0.2) {
+            changed = true
+        }
+        if changed { self = Self() }
+        if let newKind { kind = newKind }
+        if let newNumber { self.number = newNumber }
+        if let newRating { rating = newRating }
+        return changed
+    }
+}
+
 /// 充电器广播的单个供电档位（PDO / HVC，单位 mV / mA / mW）。
 struct AdapterPowerOption: Equatable, Sendable, Identifiable {
     let voltageMillivolts: Int

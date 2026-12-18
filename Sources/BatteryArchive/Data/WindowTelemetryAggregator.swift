@@ -111,7 +111,7 @@ struct WindowTelemetryAggregator {
     private var lastMonotonicTime: TimeInterval?
     private static let clockJumpThreshold: TimeInterval = 30
     /// 最近完成的分钟窗口队列（有界 ≤16 分钟）：防止定时抖动跨越两个分钟边界时覆写丢失上一完整分钟。
-    private var completedAggregates: [MinuteAggregate] = []
+    private(set) var completedAggregates: [MinuteAggregate] = []
     private static let completedQueueLimit = 16
     var lastCompleted: MinuteAggregate? { completedAggregates.last }
 

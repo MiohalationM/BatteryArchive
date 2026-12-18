@@ -81,6 +81,20 @@ struct MenuBarRenderState: Equatable, Sendable {
     let powerSign: MenuBarPowerSign
     let indicator: SleepControlController.MenuBarIndicator
 
+    private init(
+        style: MenuBarDisplayStyle,
+        levelPercent: Int?,
+        powerTenths: Int?,
+        powerSign: MenuBarPowerSign,
+        indicator: SleepControlController.MenuBarIndicator
+    ) {
+        self.style = style
+        self.levelPercent = levelPercent
+        self.powerTenths = powerTenths
+        self.powerSign = powerSign
+        self.indicator = indicator
+    }
+
     init(
         style: MenuBarDisplayStyle,
         sourceKnown: Bool,
@@ -93,14 +107,26 @@ struct MenuBarRenderState: Equatable, Sendable {
         self.style = style
         self.levelPercent = (style != .powerOnly && sourceKnown) ? min(100, max(0, levelPercent)) : nil
         if style != .percentageOnly, powerAvailable, wattage.isFinite, wattage >= 0 {
-            let tenths = Int((wattage * 10.0).rounded())
-            self.powerTenths = tenths
-            self.powerSign = tenths > 0 ? powerSign : .unsigned
+            let rawTenths = Int((wattage * 10.0).rounded())
+            // ≥ 100 W 展示为整数瓦（如 +140W），规整到整瓦避免 0.1 W 抖动引发无意义重绘，并保证永不超出定宽槽位。
+            let normalizedTenths = rawTenths >= 1000 ? ((rawTenths + 5) / 10) * 10 : rawTenths
+            self.powerTenths = normalizedTenths
+            self.powerSign = normalizedTenths > 0 ? powerSign : .unsigned
         } else {
             self.powerTenths = nil
             self.powerSign = .unsigned
         }
         self.indicator = indicator
+    }
+
+    func withIndicator(_ indicator: SleepControlController.MenuBarIndicator) -> MenuBarRenderState {
+        MenuBarRenderState(
+            style: style,
+            levelPercent: levelPercent,
+            powerTenths: powerTenths,
+            powerSign: powerSign,
+            indicator: indicator
+        )
     }
 
     var showsPercentage: Bool {
@@ -114,17 +140,24 @@ struct MenuBarRenderState: Equatable, Sendable {
         return "—"
     }
 
+    private func formattedPowerMagnitude(tenths: Int) -> String {
+        if tenths >= 1000 {
+            return String(format: "%dW", (tenths + 5) / 10)
+        }
+        return String(format: "%.1fW", Double(tenths) / 10.0)
+    }
+
     private func formattedSignedPower(tenths: Int) -> String {
         let prefix: String = switch powerSign {
         case .charging: "+"
         case .discharging: "-"
         case .unsigned: ""
         }
-        return "\(prefix)\(String(format: "%.1fW", Double(tenths) / 10.0))"
+        return "\(prefix)\(formattedPowerMagnitude(tenths: tenths))"
     }
 
     private func accessibilityPowerPhrase(tenths: Int) -> String {
-        let watts = String(format: "%.1fW", Double(tenths) / 10.0)
+        let watts = formattedPowerMagnitude(tenths: tenths)
         switch powerSign {
         case .charging: return Lf("充电 %@", watts)
         case .discharging: return Lf("耗电 %@", watts)
@@ -279,10 +312,18 @@ enum MenuBarIconRenderer {
             if state.showsPercentage {
                 cursorX += powerGap
             }
-            let x = snapHalfPoint(cursorX)
-            powerX = x
-            let powerLine = makePowerLine(text: powerText, color: .black, primary: !state.showsPercentage)
-            cursorX = x + measureLineWidth(powerLine)
+            let slotStart = snapHalfPoint(cursorX)
+            let isPrimaryPower = !state.showsPercentage
+            let powerLine = makePowerLine(text: powerText, color: .black, primary: isPrimaryPower)
+            let textWidth = measureLineWidth(powerLine)
+            // 功率区按「+88.8W」定宽：0.0W–99.9W、≥100W（整数瓦）、+/-、无符号与「—」全部维持同一宽度，
+            // 彻底消除数字位数与充放符号切换导致的状态栏左右跳动；「仅功耗」槽内居中以保持点击高亮囊对称，
+            // 「百分比与功耗」槽内右对齐使百分比贴左、单位 W 贴右。
+            let slotWidth = max(fixedPowerSlotWidth(primary: isPrimaryPower), textWidth)
+            powerX = isPrimaryPower
+                ? snapHalfPoint(slotStart + (slotWidth - textWidth) / 2.0)
+                : snapHalfPoint(slotStart + (slotWidth - textWidth))
+            cursorX = slotStart + slotWidth
         }
 
         let totalWidth = ceil(cursorX + edgeBleed)
@@ -328,6 +369,11 @@ enum MenuBarIconRenderer {
             attributed.addAttribute(.kern, value: NSNumber(value: -0.2), range: NSRange(location: lastDigitIndex, length: 1))
         }
         return CTLineCreateWithAttributedString(attributed)
+    }
+
+    private static func fixedPowerSlotWidth(primary: Bool) -> CGFloat {
+        let reference = makePowerLine(text: "+88.8W", color: .black, primary: primary)
+        return measureLineWidth(reference)
     }
 
     private static func measureLineWidth(_ line: CTLine) -> CGFloat {

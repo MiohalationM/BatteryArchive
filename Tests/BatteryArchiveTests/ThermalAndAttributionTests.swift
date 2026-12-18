@@ -114,6 +114,46 @@ import Testing
         #expect(second.severity == .heavy)
     }
 
+    @Test func mixedEnergyAvailabilityUsesCPUForEachUnmeteredApp() throws {
+        func sample(_ pid: pid_t, cpu: Double = 0, energy: UInt64 = 0) -> ProcessEnergySample {
+            ProcessEnergySample(pid: pid, startTime: 1, cpuSeconds: cpu, energyNanojoules: energy,
+                                wakeups: 0, executablePath: "/bin/test\(pid)", bsdName: "")
+        }
+        let ranking = ProcessEnergyCalculator.rankConsumers(
+            previous: [sample(1), sample(2), sample(3, energy: 9_000_000_000)],
+            current: [sample(1, cpu: 8.1), sample(2, cpu: 0.4, energy: 900_000_000),
+                      sample(3, cpu: 5.4, energy: 10)], elapsedSeconds: 9
+        )
+        #expect(ranking.hasKernelEnergy)
+        #expect(ranking.consumers.map(\.displayName) == ["test1", "test3"])
+        #expect(ranking.consumers.allSatisfy { $0.energyWatts == nil && $0.triggerReason == .highCPU })
+    }
+
+    @Test func unmeteredChildAndMeteredParentShareOneRowAndConsistentBars() throws {
+        func sample(_ pid: pid_t, path: String, cpu: Double, nj: UInt64) -> ProcessEnergySample {
+            ProcessEnergySample(pid: pid, startTime: 1, cpuSeconds: cpu, energyNanojoules: nj,
+                                wakeups: 0, executablePath: path, bsdName: "")
+        }
+        let parent = "/Applications/Build.app/Contents/MacOS/Build"
+        let helper = "/Applications/Build.app/Contents/Helpers/Job.app/Contents/MacOS/Job"
+        let initial = [sample(1, path: parent, cpu: 0, nj: 0), sample(2, path: helper, cpu: 0, nj: 123),
+                       sample(3, path: "/usr/bin/task", cpu: 0, nj: 0)]
+        let next = [sample(1, path: parent, cpu: 0.1, nj: 100_000_000),
+                    sample(2, path: helper, cpu: 2.5, nj: 123),
+                    sample(3, path: "/usr/bin/task", cpu: 1.5, nj: 4_200_000_000)]
+        let users = ProcessEnergyCalculator.rankConsumers(previous: initial, current: next, elapsedSeconds: 3)
+        let app = try #require(users.consumers.first { $0.displayName == "Build" })
+        #expect(app.processCount == 2)
+        #expect(app.energyWatts == nil && app.triggerReason == .highCPU)
+        let system = ProcessEnergyCalculator.rankSystemFallbackConsumers(from: [
+            .init(pid: 99, uid: 0, cpuPercent: 98, executablePath: "/usr/bin/sys")
+        ])
+        let merged = ProcessEnergyCalculator.mergeConsumers(userConsumers: users.consumers, systemConsumers: system)
+        #expect(merged.count == 3)
+        #expect(merged.map(\.relativeShare) == merged.map(\.relativeShare).sorted(by: >))
+        #expect(merged.first?.displayName == "task")
+    }
+
     @Test func rankConsumersFiltersOutLightBackgroundAndNormalUIUsage() throws {
         // 模拟真实 M5 日常轻中度使用：
         // - 微信/后台守护进程：3% CPU、0.01 W

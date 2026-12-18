@@ -102,7 +102,7 @@ struct BatterySnapshot: Codable, Identifiable, Equatable, Sendable {
     /// 估算负载只有在**明确离电**时才可信——来源未知的估算点可能是
     /// "接电未充电"被误标的历史污染（满电/充电上限），保守排除。
     var trustedSystemLoad: Double? {
-        guard systemPowerAvailable, wattage > 0 else { return nil }
+        guard systemPowerAvailable, wattage > 0, wattage < 500 else { return nil }
         if !systemPowerIsEstimated { return wattage }
         return externalConnected == false ? wattage : nil
     }

@@ -83,8 +83,8 @@ enum ConfidenceBand: String, Equatable {
 /// - 融合：两路都有效时按各自 confidence 加权速率；速率相差 >2 倍时总置信度
 ///   打 0.6 折并扩大区间；总置信度 <0.4 不显示 App 估算。
 /// - 充电估算：仅 isCharging 且 externalConnected；最近 30 分钟 Theil–Sen 正斜率，
-///   跨度 ≥5 分钟且净增长 ≥1%，合法上限 120%/h（覆盖 70W–140W 快充）；历史斜率与功率证据
-///   统一使用 CC+CV 物理积分（80% 以下线性，80% 以上按恒压降功率对数积分，低倍率 ≤10%/h 自动退化为线性）；
+///   跨度 ≥5 分钟且净增长 ≥1%，单独使用历史斜率时上限 120%/h；历史斜率与功率证据
+///   统一使用 CC+CV 积分（76%–86% 自适应拐点，低倍率 ≤6%/h 退化为线性）；
 ///   >80% 涓流/优化充电降置信度；暂停/满电保持/上限无正增长不显示；异常速率直接拒绝。
 enum RuntimeEstimator {
 
@@ -109,8 +109,9 @@ enum RuntimeEstimator {
     static let dischargePowerMinimumSeconds: TimeInterval = 300
     /// 满充 100% 目标下进入深度均衡涓流段（≥90%）时优先锚定硬件 BMS 电量计（AvgTimeToFull）的门槛。
     static let deepTrickleBMSAnchorLevel = 90.0
-    /// 合法充电速率上限（%/h）：覆盖 MacBook 70W–140W 快充（~90–110%/h），同时拒绝 SMC 跳变异常值。
+    /// 单路证据的速率上限（%/h）。更快的充放电必须由同一时段的功率和电量变化共同验证。
     static let maximumValidChargeRatePercentPerHour = 120.0
+    private static let maximumDischargeSlope = 100.0
 
     /// 单路/融合出口统一执行展示门槛：低于门槛视为数据不足。
     private static func gated(_ result: EstimationResult?) -> EstimationResult? {
@@ -153,13 +154,17 @@ enum RuntimeEstimator {
         guard input.currentLevel.isFinite, input.currentLevel > 0, input.currentLevel <= 100 else { return nil }
 
         let slope = historicalSlopeEvidence(input)
-        let power = batteryPowerEvidence(input)
+        let minutes = powerMinutes(input, charging: false)
+        let power = dischargePower(input, minutes: minutes)
 
         switch (slope, power) {
         case let (.some(a), .some(b)):
             let totalWeight = a.confidence + b.confidence
             guard totalWeight > 0 else { return nil }
-            let fusedRate = (a.ratePercentPerHour * a.confidence + b.ratePercentPerHour * b.confidence) / totalWeight
+            var fusedRate = (a.ratePercentPerHour * a.confidence + b.ratePercentPerHour * b.confidence) / totalWeight
+            // 短峰值不能代表接下来一小时。持续变化须同时得到分钟功率和近期实际电量变化支持。
+            let shift = confirmedDischargeChange(input, minutes: minutes, historicalRate: a.ratePercentPerHour)
+            if let shift { fusedRate += (shift.rate - fusedRate) * shift.weight }
             guard fusedRate.isFinite, fusedRate > 0, input.currentLevel / fusedRate <= 72 else { return nil }
             let minRate = min(a.ratePercentPerHour, b.ratePercentPerHour)
             let maxRate = max(a.ratePercentPerHour, b.ratePercentPerHour)
@@ -171,14 +176,18 @@ enum RuntimeEstimator {
             } else {
                 max(a.confidence, b.confidence) + 0.15 * min(a.confidence, b.confidence)
             }
+            if shift != nil, ratio > 1.25 {
+                // 调整期最多采用功率证据的置信度，不把旧趋势的高置信度带到新负载。
+                confidence = b.confidence
+            }
             confidence = min(1, confidence)
             // 融合出口同样执行展示门槛：矛盾惩罚后低于门槛即数据不足
             guard confidence >= minimumDisplayConfidence else { return nil }
             // 用两路速率的乘性包络构造区间：始终满足 lowerHours <= valueHours <= upperHours，
             // 避免 1 - spread 贴近 0 时出现双曲爆炸。
             let margin = contradicted ? 0.35 : 0.15
-            let lowRate = max(1e-9, minRate / (1 + margin))
-            let highRate = maxRate * (1 + margin)
+            let lowRate = max(1e-9, min(minRate, fusedRate) / (1 + margin))
+            let highRate = max(maxRate, fusedRate) * (1 + margin)
             return EstimationResult(
                 confidence: confidence,
                 basis: .fused,
@@ -226,7 +235,7 @@ enum RuntimeEstimator {
         let slopes = pairwiseSlopes(points: points, minimumPairInterval: 5 * 60)
         // 与充电/功率路径同规则：异常速率直接拒绝（不夹值）。SMC 重校准跳变
         // （如两点间 48%→28%）产生的荒谬斜率不得进入续航计算。
-        guard let median = median(of: slopes), median > 0, median <= 100 else { return nil }
+        guard let median = median(of: slopes), median > 0, median <= maximumDischargeSlope else { return nil }
 
         let confidence = clamp01(min(span / 3600, netDrop / 5, coverage))
         return EstimationResult(
@@ -239,59 +248,142 @@ enum RuntimeEstimator {
         )
     }
 
+    private struct PowerMinute {
+        let start: Date
+        let seconds: Double
+        let wh: Double
+        var watts: Double { wh * 3600 / seconds }
+    }
+
+    /// 充放电共用连续性、方向和去重规则。按最新到最旧排列，禁止跨越插拔、暂停和休眠。
+    private static func powerMinutes(_ input: Inputs, charging: Bool) -> [PowerMinute] {
+        let cutoff = max(input.now.addingTimeInterval(charging ? -600 : -900), input.stateObservedSince ?? .distantPast)
+        var best: [Date: MinuteAggregate] = [:]
+        func seconds(_ m: MinuteAggregate) -> Double { charging ? m.batteryChargeSeconds : m.batteryDischargeSeconds }
+        for m in input.minuteAggregates where m.windowStart >= cutoff && m.windowStart.addingTimeInterval(60) <= input.now {
+            let duration = seconds(m)
+            let wh = charging ? m.batteryChargeWh : m.batteryDischargeWh
+            guard (0...60.001).contains(duration), wh.isFinite, wh >= 0, wh <= 500 * duration / 3600 else { continue }
+            if let existing = best[m.windowStart], seconds(existing) > duration { continue }
+            best[m.windowStart] = m
+        }
+        var result: [PowerMinute] = []
+        var next = input.now
+        for m in best.values.sorted(by: { $0.windowStart > $1.windowStart }) {
+            let gap = next.timeIntervalSince(m.windowStart.addingTimeInterval(60))
+            if gap < 0 { continue }
+            let opposite = charging ? m.batteryDischargeSeconds : m.batteryChargeSeconds
+            guard gap <= 130, opposite == 0, seconds(m) > 0 else { break }
+            result.append(PowerMinute(start: m.windowStart, seconds: seconds(m),
+                                      wh: charging ? m.batteryChargeWh : m.batteryDischargeWh))
+            next = m.windowStart
+        }
+        return result
+    }
+
+    /// 连续高覆盖分钟中允许一两次孤立尖峰。频繁波动时检验分段均值，避免只选中高峰或低谷。
+    private static func representativeMinutes(_ minutes: [PowerMinute], charging: Bool, now: Date) -> [PowerMinute] {
+        let count = charging ? 3 : 5
+        guard minutes.count >= count, now.timeIntervalSince(minutes[0].start) <= 125 else { return [] }
+        var contiguous = 0
+        for m in minutes {
+            guard m.seconds >= 48,
+                  abs(minutes[0].start.timeIntervalSince(m.start) - Double(contiguous * 60)) < 1e-6
+            else { break }
+            contiguous += 1
+        }
+        guard let center = median(of: minutes.prefix(min(5, contiguous)).map(\.watts)) else { return [] }
+        var accepted: [PowerMinute] = []
+        var missed = 0
+        var bursts = 0
+        var inBurst = false
+        for m in minutes.prefix(contiguous) {
+            if abs(m.watts - center) <= center * 0.25 {
+                inBurst = false
+                if missed <= 2 { accepted.append(m) }
+            } else {
+                if !inBurst { bursts += 1 }
+                inBurst = true
+                missed += 1
+            }
+        }
+        // 一次连续的换速只看新段。多次波动且前后均值接近时，保留完整周期中的高、低功率。
+        if minutes.count >= 10, bursts >= 2 || contiguous < minutes.count,
+           minutes.allSatisfy({ $0.seconds >= 48 }) {
+            let latest = averageWatts(minutes.prefix(5))
+            let earlier = averageWatts(minutes.dropFirst(5))
+            if abs(latest - earlier) <= max(latest, earlier) * 0.25 { return minutes }
+        }
+        guard accepted.count >= count else { return [] }
+        return charging ? Array(accepted.prefix(5)) : accepted
+    }
+
+    private static func averageWatts(_ minutes: ArraySlice<PowerMinute>) -> Double {
+        minutes.reduce(0) { $0 + $1.wh } * 3600 / minutes.reduce(0) { $0 + $1.seconds }
+    }
+
+    /// 用同一段电量变化核对实测能量。这里保留尖峰的全部能量，只在向未来预测时降权。
+    private static func levelsMatchPower(
+        _ input: Inputs, observed: ArraySlice<PowerMinute>, fullWh: Double,
+        charging: Bool, historicalRate: Double? = nil
+    ) -> Bool {
+        guard observed.count >= 5, let start = observed.last?.start, let newest = observed.first?.start,
+              input.now.timeIntervalSince(newest) <= 125,
+              observed.reduce(0, { $0 + $1.seconds }) >= (newest.timeIntervalSince(start) + 60) * 0.8,
+              let point = contiguousPoints(input, since: start, charging: charging).first,
+              point.0.timeIntervalSince(start) <= 90 else { return false }
+        let span = input.now.timeIntervalSince(point.0)
+        guard span >= 240 else { return false }
+        let change = charging ? input.currentLevel - point.1 : point.1 - input.currentLevel
+        let expected = averageWatts(observed) * 100 / fullWh * span / 3600
+        // IOPS 整数电量的两端相减最多有约一个百分点的量化误差。
+        guard change >= 0, abs(change - expected) <= max(1, expected * 0.3) + 1e-9 else { return false }
+        guard let historicalRate else { return change > 0 }
+        return abs(change - expected) <= abs(change - historicalRate * span / 3600) + 0.5
+    }
+
+    private static func confirmedDischargeChange(
+        _ input: Inputs, minutes: [PowerMinute], historicalRate: Double
+    ) -> (rate: Double, weight: Double)? {
+        let stable = representativeMinutes(minutes, charging: false, now: input.now)
+        let fullWh = Double(input.fullChargeCapacityMah) * input.voltageMV / 1_000_000
+        guard let start = stable.last?.start,
+              levelsMatchPower(input, observed: minutes.prefix { $0.start >= start }, fullWh: fullWh,
+                               charging: false, historicalRate: historicalRate) else { return nil }
+        let rate = 100 * averageWatts(stable[...]) / fullWh
+        // 权重只跟连续时长有关。旧窗口逐步追上当前速度时，不能反向切回旧趋势。
+        return (rate, clamp01(Double(stable.count - 4) / 8))
+    }
+
     /// B. 电池功率证据。使用最近 15 分钟聚合的放出能量与有效时长。
     static func batteryPowerEvidence(_ input: Inputs) -> EstimationResult? {
-        let windowStart = input.now.addingTimeInterval(-15 * 60)
-        let cutoff = max(windowStart, input.stateObservedSince ?? .distantPast)
-        var dedupByWindow: [Date: MinuteAggregate] = [:]
-        for item in input.minuteAggregates
-        where item.windowStart >= cutoff && item.windowStart.addingTimeInterval(60) <= input.now {
-            guard item.batteryDischargeSeconds.isFinite,
-                  (0...60.001).contains(item.batteryDischargeSeconds),
-                  item.batteryDischargeWh.isFinite, item.batteryDischargeWh >= 0,
-                  item.batteryDischargeWh <= 500 * item.batteryDischargeSeconds / 3600 else { continue }
-            if let existing = dedupByWindow[item.windowStart],
-               existing.batteryDischargeSeconds >= item.batteryDischargeSeconds {
-                continue
-            }
-            dedupByWindow[item.windowStart] = item
-        }
-        let candidates = dedupByWindow.values.sorted { $0.windowStart < $1.windowStart }
-        var recent: [MinuteAggregate] = []
-        var next = input.now
-        for item in candidates.reversed() {
-            let itemEnd = item.windowStart.addingTimeInterval(60)
-            if !recent.isEmpty, itemEnd > next { continue }
-            guard next.timeIntervalSince(itemEnd) <= 130,
-                  item.batteryChargeSeconds == 0, item.batteryDischargeSeconds > 0 else { break }
-            recent.append(item)
-            next = item.windowStart
-        }
-        guard !recent.isEmpty else { return nil }
+        dischargePower(input, minutes: powerMinutes(input, charging: false))
+    }
 
-        let dischargeWh = recent.reduce(0) { $0 + $1.batteryDischargeWh }
-        let seconds = recent.reduce(0) { $0 + $1.batteryDischargeSeconds }
+    private static func dischargePower(_ input: Inputs, minutes recent: [PowerMinute]) -> EstimationResult? {
+        let dischargeWh = recent.reduce(0) { $0 + $1.wh }
+        let seconds = recent.reduce(0) { $0 + $1.seconds }
         let coverage = clamp01(seconds / (15 * 60))
         // 有效时长不足 5 分钟：证据太薄，宁可校准
         guard seconds >= dischargePowerMinimumSeconds, dischargeWh > 0 else { return nil }
 
-        // 指数时间衰减加权平均（EWMA，半衰期 6 分钟）：
-        // 恒定负载下数学等价于算术平均，负载切换（如编译→浏览）时响应快一倍且不因单秒尖峰抖动。
+        // 仅对预测降权。短时构建、解压等高峰仍全额计入 Wh、日汇总和历史曲线。
+        // 超过基准的分钟逐渐增多时撤销抑制，保留重复负载对长期能耗的贡献。
+        let typical = median(of: recent.filter { $0.seconds >= 48 }.map(\.watts)) ?? 0
+        let threshold = typical * 1.5
+        let peaks = recent.count { $0.watts > threshold }
+        let suppression = typical > 0 ? clamp01(Double(5 - peaks) / 3) : 0
         let decayLambda = log(2.0) / dischargePowerHalfLifeSeconds
         var weightedEnergyWh = 0.0
         var weightedSeconds = 0.0
         for item in recent {
-            let midpoint = item.windowStart.addingTimeInterval(30)
-            let age = max(0, input.now.timeIntervalSince(midpoint))
+            let age = max(0, input.now.timeIntervalSince(item.start.addingTimeInterval(30)))
             let decay = exp(-decayLambda * age)
-            weightedEnergyWh += item.batteryDischargeWh * decay
-            weightedSeconds += item.batteryDischargeSeconds * decay
+            let excess = max(0, item.wh - threshold * item.seconds / 3600)
+            weightedEnergyWh += (item.wh - suppression * excess) * decay
+            weightedSeconds += item.seconds * decay
         }
-        let averageWatts: Double = if weightedSeconds > 0, weightedEnergyWh > 0 {
-            weightedEnergyWh * 3600 / weightedSeconds
-        } else {
-            dischargeWh * 3600 / seconds
-        }
+        let averageWatts = weightedEnergyWh * 3600 / weightedSeconds
 
         // fullEnergyWh 仅当容量与合理电压均真实可用；禁止默认 11.1V
         guard input.fullChargeCapacityMah > 0, input.voltageMV > 0 else { return nil }
@@ -302,8 +394,9 @@ enum RuntimeEstimator {
         guard fullEnergyWh > 10 else { return nil }
 
         let rate = averageWatts * 100 / fullEnergyWh
-        // 异常直接拒绝（不是夹到“合理区间”）
-        guard rate > 0, rate < 100 else { return nil }
+        guard rate > 0, rate < maximumDischargeSlope ||
+            levelsMatchPower(input, observed: recent[...], fullWh: fullEnergyWh, charging: false)
+        else { return nil }
 
         // 当前电压瞬时值只能提供中等置信度（≤0.66）；反推估算容量再保守折减
         var confidence = min(0.66, 0.33 + 0.33 * coverage)
@@ -342,13 +435,33 @@ enum RuntimeEstimator {
     // MARK: - 充电时间
 
     /// 到配置目标（80/85/90/95/100%）的充电时间估算。
-    /// 优先使用历史电量斜率；早期样本不足或 80% 以上涓流斜率置信不足时，回退至电池充电功率 CC+CV 物理模型。
-    /// 返回 nil = 目标未知 / 数据不足 / 暂停 / 已达目标。
+    /// 充入功率波动时沿用历史趋势，持续稳定后逐渐转到近期电池包充入速度。
+    /// 两路均独立积分至同一个实际目标，混合权重不随目标变化，避免切档后时间倒挂。
     static func chargeEstimate(_ input: Inputs) -> EstimationResult? {
-        if let slope = historicalChargeSlopeEvidence(input) {
-            return slope
-        }
-        return chargePowerEvidence(input)
+        guard input.externalConnected == true, input.isCharging else { return nil }
+        let minutes = powerMinutes(input, charging: true)
+        // 小功率电源可能刚够整机运行。连续五分钟几乎没有充入时，不沿用先前的快充倒计时；
+        // 时间容差与 representativeMinutes 对齐（<= 125s），避免分钟边界 5 秒内短暂回闪旧估算。
+        if minutes.count >= 5,
+           input.now.timeIntervalSince(minutes[0].start) <= 125,
+           abs(minutes[0].start.timeIntervalSince(minutes[4].start) - 240) < 1e-6,
+           minutes.prefix(5).allSatisfy({ $0.seconds >= 48 && $0.watts <= 1 }) { return nil }
+        let stable = representativeMinutes(minutes, charging: true, now: input.now)
+        let power = chargePower(input, minutes: minutes, stable: stable)
+        // 五个稳定分钟后只用功率，省去不再参与结果的成对斜率计算。
+        if stable.count >= 5, let power { return power }
+        guard let trend = historicalChargeSlopeEvidence(input) else { return power }
+        guard let power, !stable.isEmpty, let goal = power.goalPercent else { return trend }
+        // 3–5 个连续稳定分钟逐步取代滞后的 30 分钟趋势；随旧样本出窗不再切回旧速度。
+        let weight = Double(stable.count - 2) / 3
+        var result = trend
+        result.basis = .fused
+        result.ratePercentPerHour += weight * (power.ratePercentPerHour - result.ratePercentPerHour)
+        result.valueHours = (goal - input.currentLevel) / result.ratePercentPerHour
+        result.confidence = min(power.confidence, result.confidence)
+        result.evidenceDuration = power.evidenceDuration
+        result.coverage = power.coverage
+        return result
     }
 
     private static func historicalChargeSlopeEvidence(_ input: Inputs) -> EstimationResult? {
@@ -371,7 +484,7 @@ enum RuntimeEstimator {
         // 充电是上升序列：direction -1 把成对斜率翻成正的充电速率
         let slopes = pairwiseSlopes(points: points, minimumPairInterval: 5 * 60, direction: -1)
         guard let median = median(of: slopes), median > 0 else { return nil }
-        // 异常速率直接拒绝，不做区间夹值；上限与功率路径统一为 120%/h，兼容 70W+ 快充。
+        // 单独的电量跳变不能证明快充。
         guard median <= maximumValidChargeRatePercentPerHour else { return nil }
 
         let observedLevel = Self.median(of: points.map(\.1)) ?? input.currentLevel
@@ -402,8 +515,14 @@ enum RuntimeEstimator {
     }
 
     /// 充电功率物理证据（支持 80/85/90/95/100% 全部上限）：
-    /// 80% 以下按恒流（CC）线性积分，80% 以上按锂电恒压（CV）线性降功率曲线精确对数积分。
     static func chargePowerEvidence(_ input: Inputs) -> EstimationResult? {
+        let minutes = powerMinutes(input, charging: true)
+        return chargePower(input, minutes: minutes, stable: representativeMinutes(minutes, charging: true, now: input.now))
+    }
+
+    private static func chargePower(
+        _ input: Inputs, minutes: [PowerMinute], stable: [PowerMinute]
+    ) -> EstimationResult? {
         guard input.externalConnected == true, input.isCharging else { return nil }
         guard input.currentLevel.isFinite, (0...100).contains(input.currentLevel),
               let goal = input.chargeTargetPercent,
@@ -419,44 +538,16 @@ enum RuntimeEstimator {
         let fullEnergyWh = Double(input.fullChargeCapacityMah) / 1000 * voltageV
         guard fullEnergyWh > 10 else { return nil }
 
-        let windowStart = input.now.addingTimeInterval(-10 * 60)
-        let cutoff = max(windowStart, input.stateObservedSince ?? .distantPast)
-        var dedupByWindow: [Date: MinuteAggregate] = [:]
-        for item in input.minuteAggregates
-        where item.windowStart >= cutoff && item.windowStart.addingTimeInterval(60) <= input.now {
-            guard item.batteryChargeSeconds.isFinite,
-                  (0...60.001).contains(item.batteryChargeSeconds),
-                  item.batteryChargeWh.isFinite, item.batteryChargeWh >= 0,
-                  item.batteryChargeWh <= 500 * item.batteryChargeSeconds / 3600 else { continue }
-            if let existing = dedupByWindow[item.windowStart],
-               existing.batteryChargeSeconds >= item.batteryChargeSeconds {
-                continue
-            }
-            dedupByWindow[item.windowStart] = item
-        }
-        let candidates = dedupByWindow.values.sorted { $0.windowStart < $1.windowStart }
-        var recent: [MinuteAggregate] = []
-        var next = input.now
-        for item in candidates.reversed() {
-            let itemEnd = item.windowStart.addingTimeInterval(60)
-            if !recent.isEmpty, itemEnd > next { continue }
-            guard next.timeIntervalSince(itemEnd) <= 130,
-                  item.batteryDischargeSeconds == 0,
-                  item.batteryChargeSeconds > 0,
-                  item.batteryChargeWh > 0
-            else { break }
-            recent.append(item)
-            next = item.windowStart
-        }
-
-        let aggregatedWh = recent.reduce(0) { $0 + $1.batteryChargeWh }
-        let aggregatedSeconds = recent.reduce(0) { $0 + $1.batteryChargeSeconds }
+        // 稳定但已换速时只取当前连续段；正常波动仍按有效采样秒数加权。
+        let recent = stable.isEmpty ? minutes : stable
+        let aggregatedWh = recent.reduce(0) { $0 + $1.wh }
+        let aggregatedSeconds = recent.reduce(0) { $0 + $1.seconds }
 
         let chargeWatts: Double
         let coverage: Double
         var confidence: Double
         let evidenceDuration: TimeInterval
-        if aggregatedSeconds >= 120, aggregatedWh > 0 {
+        if aggregatedSeconds >= 120 {
             chargeWatts = aggregatedWh * 3600 / aggregatedSeconds
             coverage = clamp01(aggregatedSeconds / 600)
             confidence = min(0.66, 0.50 + 0.16 * coverage)
@@ -472,7 +563,10 @@ enum RuntimeEstimator {
 
         guard chargeWatts.isFinite, chargeWatts > 1.0, chargeWatts < 250 else { return nil }
         let rawRate = chargeWatts * 100 / fullEnergyWh
-        guard rawRate.isFinite, (0.5...maximumValidChargeRatePercentPerHour).contains(rawRate) else { return nil }
+        guard rawRate.isFinite, rawRate >= 0.5,
+              rawRate <= maximumValidChargeRatePercentPerHour ||
+                levelsMatchPower(input, observed: minutes.prefix(5), fullWh: fullEnergyWh, charging: true)
+        else { return nil }
 
         guard let hours = chargeHoursWithCCCV(
             from: input.currentLevel,

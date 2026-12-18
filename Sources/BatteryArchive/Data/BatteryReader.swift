@@ -42,9 +42,26 @@ final class BatteryReader: @unchecked Sendable {
         /// 可信系统负载（与 BatterySnapshot.trustedSystemLoad 同一规则）：
         /// 实测遥测独立可信；估算负载只在明确离电时可信。
         var trustedSystemLoad: Double? {
-            guard let info = batteryInfo, info.systemPowerAvailable, info.systemPower > 0 else { return nil }
+            guard let info = batteryInfo, info.systemPowerAvailable, info.systemPower > 0, info.systemPower < 500 else { return nil }
             if !info.systemPowerIsEstimated { return info.systemPower }
             return resolvedExternalConnected == false ? info.systemPower : nil
+        }
+
+        /// UI、质量诊断与积分使用相同的有效域。电池和输入通道允许可信零瓦。
+        var validBatteryPower: Double? {
+            guard let info = batteryInfo, info.batteryPowerAvailable, (0..<500).contains(info.batteryPower) else { return nil }
+            return info.batteryPower
+        }
+
+        var validInputPower: Double? {
+            guard resolvedExternalConnected == true, let info = batteryInfo, info.adapterInputPowerAvailable,
+                  (0..<500).contains(info.adapterInputPower) else { return nil }
+            return info.adapterInputPower
+        }
+
+        var validTemperature: Double? {
+            guard let value = batteryInfo?.temperature, (-20...100).contains(value), abs(value) > 0.25 else { return nil }
+            return value
         }
 
         /// 电池功率方向通道规则：
@@ -53,13 +70,12 @@ final class BatteryReader: @unchecked Sendable {
         /// 3. 接电未充电、状态自相矛盾（如离电却在充电）、来源未知或功率不可用 → unknown；
         /// 4. unknown 不累计任何一侧的 seconds/Wh。
         var batteryChannel: WindowTelemetryAggregator.BatteryChannel {
-            guard let external = resolvedExternalConnected,
-                  let info = batteryInfo, info.batteryPowerAvailable else { return .unknown }
+            guard let external = resolvedExternalConnected, let watts = validBatteryPower else { return .unknown }
             switch (external, powerSource.isCharging) {
             case (true, true):
-                return .charge(info.batteryPower)
+                return .charge(watts)
             case (false, false):
-                return .discharge(info.batteryPower)
+                return .discharge(watts)
             case (true, false), (false, true):
                 // 接电未充电（满电保持/优化充电暂停/80% 上限）与矛盾状态
                 // 都不得进入任何一侧积分

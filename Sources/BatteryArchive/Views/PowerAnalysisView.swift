@@ -188,7 +188,6 @@ struct PowerAnalysisView: View {
         let cutoff = now.addingTimeInterval(-timeRange.hours * 3600)
         // 单趟扫描同时完成：折线系统/温度去重、总覆盖率统计、达标聚合摘要与旧快照回退筛选，
         // 口径与 RangeStatistics.systemPowerSummary / overallSystemCoverage 保持严格一致。
-        var uniqueSystemByWindow: [Date: BatterySnapshot] = [:]
         var uniqueTempByWindow: [Date: BatterySnapshot] = [:]
         var systemMinutes = RangeStatistics.SystemMinutes()
         var bestCoverageByWindow: [Date: Double] = [:]
@@ -201,28 +200,19 @@ struct PowerAnalysisView: View {
             {
                 hasAggregates = true
 
-                if let existing = uniqueSystemByWindow[windowStart] {
-                    let newCov = snap.systemCoverage ?? 0
-                    let oldCov = existing.systemCoverage ?? 0
-                    if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
-                        uniqueSystemByWindow[windowStart] = snap
-                    }
-                } else {
-                    uniqueSystemByWindow[windowStart] = snap
-                }
-
-                if let existing = uniqueTempByWindow[windowStart] {
-                    let newCov = snap.temperatureCoverage ?? 0
-                    let oldCov = existing.temperatureCoverage ?? 0
-                    if newCov > oldCov || (newCov == oldCov && snap.timestamp > existing.timestamp) {
+                let newTempCov = RangeStatistics.validTemperatureCoverage(snap)
+                if newTempCov > 0 {
+                    if let existing = uniqueTempByWindow[windowStart] {
+                        let oldTempCov = RangeStatistics.validTemperatureCoverage(existing)
+                        if newTempCov > oldTempCov || (newTempCov == oldTempCov && snap.timestamp > existing.timestamp) {
+                            uniqueTempByWindow[windowStart] = snap
+                        }
+                    } else {
                         uniqueTempByWindow[windowStart] = snap
                     }
-                } else {
-                    uniqueTempByWindow[windowStart] = snap
                 }
 
-                let rawCov = snap.systemCoverage ?? 0
-                let clampedCov = rawCov.isFinite ? min(1, max(0, rawCov)) : 0
+                let clampedCov = RangeStatistics.validSystemCoverage(snap)
                 if let existingCov = bestCoverageByWindow[windowStart] {
                     if clampedCov > existingCov {
                         bestCoverageByWindow[windowStart] = clampedCov
@@ -242,7 +232,7 @@ struct PowerAnalysisView: View {
             }
         }
 
-        let inRange = uniqueSystemByWindow.values.sorted {
+        let inRange = systemMinutes.bestByWindow.values.sorted {
             ($0.aggregateWindowStart ?? $0.timestamp) < ($1.aggregateWindowStart ?? $1.timestamp)
         }
         let tempInRange = uniqueTempByWindow.values.sorted {
@@ -258,15 +248,16 @@ struct PowerAnalysisView: View {
         )
         let temperaturePoints = trendPoints(
             from: tempInRange,
-            value: { $0.temperatureAverage },
-            coverageGate: { ($0.temperatureCoverage ?? 0) >= 0.5 },
-            maximum: { $0.temperatureMaximum },
+            value: { $0.temperatureAverage.flatMap { (-20...100).contains($0) ? $0 : nil } },
+            coverageGate: { (0.5...1).contains($0.temperatureCoverage ?? 0) },
+            maximum: { $0.temperatureMaximum.flatMap { (-20...100).contains($0) ? $0 : nil } },
             coverage: { $0.temperatureCoverage }
         )
         // 区间最高温度必须在抽稀之前基于全量有效窗口计算，防止 24h 抽稀丢弃短时高温峰值。
         let rangeTemperaturePeak = tempInRange.compactMap { snap -> Double? in
-            if let maxT = snap.temperatureMaximum, maxT.isFinite { return maxT }
-            if (snap.temperatureCoverage ?? 0) >= 0.5, let avgT = snap.temperatureAverage, avgT.isFinite { return avgT }
+            if let maxT = snap.temperatureMaximum, (-20...100).contains(maxT) { return maxT }
+            if RangeStatistics.validTemperatureCoverage(snap) >= 0.5,
+               let avgT = snap.temperatureAverage, (-20...100).contains(avgT) { return avgT }
             return nil
         }.max()
 
@@ -1048,9 +1039,9 @@ private struct ProcessAttributionCard: View {
     private var footnoteText: String {
         switch monitor.state {
         case .ready(_, false, _, _):
-            return L("仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开「功耗」页即停。")
+            return L("无功耗读数时按 CPU ≥ 35% 或高频唤醒筛选。条长表示相对负载，离开此页即停止采样。")
         default:
-            return L("仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开即停。")
+            return L("按 CPU 估算功耗 ≥ 1 W、高 CPU 或高频唤醒筛选。缺少瓦数时按 CPU 和唤醒判断。条长表示相对负载。")
         }
     }
 
@@ -1113,7 +1104,7 @@ private struct ProcessAttributionCard: View {
                                 .foregroundStyle(Color.bbInk)
                             Text(
                                 hasKernelEnergy
-                                    ? Lf("最近 %d 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒", sec)
+                                    ? Lf("最近 %d 秒内，已采样的应用均未达到高耗电门槛", sec)
                                     : Lf("最近 %d 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用", sec)
                             )
                                 .font(BBType.caption)

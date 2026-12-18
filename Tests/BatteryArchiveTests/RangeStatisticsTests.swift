@@ -146,6 +146,47 @@ import Testing
         #expect(multiSummary.lowWatts == 6)
     }
 
+    @Test func impossibleEnergyAndCoverageCannotReplaceValidMinute() throws {
+        let end = rangeStart.addingTimeInterval(60)
+        var good = aggregateSnapshot(windowStart: rangeStart, coverage: 0.8, energyWh: 0.16)
+        good.systemPowerAverage = 12
+        good.systemPowerPeak = 2_000
+        var excessive = good
+        excessive.systemCoverage = 1
+        excessive.systemEnergyWh = 50
+        var impossible = good
+        impossible.systemCoverage = 2
+        impossible.systemEnergyWh = 1
+        let records = [good, excessive, impossible]
+        let summary = try #require(RangeStatistics.systemPowerSummary(
+            snapshots: records, rangeStart: rangeStart, rangeEnd: end
+        ))
+        #expect(summary.effectiveSeconds == 48)
+        #expect(summary.peakWatts == 12)
+        #expect(RangeStatistics.overallSystemCoverage(snapshots: records, rangeStart: rangeStart, rangeEnd: end) == 0.8)
+        #expect(RangeStatistics.trustedSystemEnergyWh(snapshots: records, rangeStart: rangeStart, rangeEnd: end) == 0.16)
+    }
+
+    @Test func invalidTemperatureOrCoverageIsRejectedFromTemperatureValidity() {
+        var valid = aggregateSnapshot(windowStart: rangeStart, coverage: 1, energyWh: 0.1)
+        valid.temperatureCoverage = 0.8
+        valid.temperatureAverage = -10.5
+        valid.temperatureMaximum = 34.2
+        #expect(RangeStatistics.validTemperatureCoverage(valid) == 0.8)
+
+        var badCoverage = valid
+        badCoverage.temperatureCoverage = 1.5
+        #expect(RangeStatistics.validTemperatureCoverage(badCoverage) == 0)
+
+        var badAverage = valid
+        badAverage.temperatureAverage = 180
+        #expect(RangeStatistics.validTemperatureCoverage(badAverage) == 0)
+
+        var badMax = valid
+        badMax.temperatureMaximum = -40
+        #expect(RangeStatistics.validTemperatureCoverage(badMax) == 0)
+    }
+
     @Test func equalCoverageUsesLatestEnergyAndPeakIncludesMinuteAverages() throws {
         var old = aggregateSnapshot(windowStart: rangeStart, coverage: 1, energyWh: 0.1)
         old.systemPowerAverage = 6

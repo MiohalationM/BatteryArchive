@@ -96,6 +96,35 @@ import Testing
         #expect(sampler.lastUpdateTime == recoveredAt)
     }
 
+    @Test func invalidTelemetryCannotEnterTheMetricsOrEnergyChannels() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sampler = PowerSampler(dataStore: DataStore(directory: directory))
+        let invalid = reading(at: t0, systemPower: .infinity, batteryPower: -7, inputPower: .nan, temperature: 800)
+        sampler.publishBaseTelemetry(invalid)
+        #expect(!sampler.currentPowerAvailable && sampler.loadMetric.value == nil)
+        #expect(!sampler.currentBatteryPowerAvailable && sampler.batteryPowerMetric.value == nil)
+        #expect(!sampler.currentAdapterInputAvailable && sampler.inputPowerMetric.value == nil)
+        #expect(sampler.currentTemperature == nil && sampler.temperatureMetric.value == nil)
+        if case .unknown = invalid.batteryChannel {} else { Issue.record("无效功率不可参与电量积分") }
+    }
+
+    @Test func dailyPeakUsesRawTemperatureEvenWhenDisplayDoesNotChange() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DataStore(directory: directory)
+        let sampler = PowerSampler(dataStore: store)
+        let now = Date()
+        for temperature in [30.10, 30.14] {
+            let sample = reading(at: now, temperature: temperature)
+            sampler.publishBaseTelemetry(sample)
+            sampler.recordHealthTelemetry(info: sample.batteryInfo, at: now)
+        }
+        store.flushNow()
+        #expect(sampler.currentTemperature == 30.10)
+        #expect(store.healthHistory().last?.peakTemperatureC == 30.14)
+    }
+
     @Test func currentTemperatureUsesThresholdGatingAndClearsOnUnavailableOrFailure() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("SamplerTemperature-\(UUID().uuidString)")
