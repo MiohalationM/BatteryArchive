@@ -85,6 +85,9 @@ enum TelemetryAvailability: String, Equatable {
 /// 遥测来源。至少区分到能解释同一字段为什么会有不同口径与可信度。
 enum TelemetrySource: String, Equatable {
     case ioPowerSources = "IOPowerSources"
+    case smcSystemTotalPower = "AppleSMC.PSTR"
+    case smcAdapterInputPower = "AppleSMC.PDTR"
+    case telemetryAccumulatorDelta = "PowerTelemetry.AccumulatedSystemLoad"
     case telemetrySystemLoad = "PowerTelemetry.SystemLoad"
     case telemetrySystemInput = "PowerTelemetry.SystemPowerIn"
     case batteryDataSystemPower = "BatteryData.SystemPower"
@@ -100,6 +103,9 @@ enum TelemetrySource: String, Equatable {
     var displayName: String {
         switch self {
         case .ioPowerSources: "系统电源"
+        case .smcSystemTotalPower: "SMC 实时功耗"
+        case .smcAdapterInputPower: "SMC 实时输入"
+        case .telemetryAccumulatorDelta: "硬件 1Hz 均值"
         case .telemetrySystemLoad, .telemetrySystemInput: "系统功率"
         case .batteryDataSystemPower: "电池数据"
         case .batteryPowerTelemetry: "电池包功率"

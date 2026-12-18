@@ -469,11 +469,15 @@ private struct PollingHeartbeat: View {
 /// 统一采用 `ProductSegmentedControl`、`ProductMenuPicker` 与系统开关。
 struct SleepControlSettingsCard: View {
     let sleepControl: SleepControlController
+    @Environment(\.isSectionActive) private var isSectionActive
+    @State private var systemACSleepStatus: SystemACSleepPreventionStatus =
+        SystemPowerSettingsReader.readFromPlist() ?? .unknown
 
     var body: some View {
         let prefs = sleepControl.preferences
         let tick = sleepControl.displayClockTick
         let supportsClosedLid = sleepControl.capability.supportsClosedLid
+        let isACOnly = prefs.powerScope == .acOnly
 
         let defaultModeBinding = Binding<QuickWakeMode>(
             get: { prefs.defaultQuickMode },
@@ -529,9 +533,10 @@ struct SleepControlSettingsCard: View {
                         Text("默认屏幕")
                             .font(BBType.bodyMedium)
                             .foregroundStyle(Color.bbInk)
-                        Text("保持唤醒时的默认屏幕策略，同时决定合盖后息屏或亮屏")
+                        Text("保持唤醒时的默认屏幕策略；接外接屏时同步决定合盖后息屏或常亮")
                             .font(BBType.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 12)
                     ProductSegmentedControl(
@@ -590,10 +595,14 @@ struct SleepControlSettingsCard: View {
                         Text("离电低电量自动停止")
                             .font(BBType.bodyMedium)
                             .foregroundStyle(Color.bbInk)
-                        Text("离电降至该电量时立即恢复系统默认休眠")
-                            .font(BBType.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(
+                            isACOnly
+                                ? "仅外接电源模式下拔电即停，不会触发离电低电量阈值"
+                                : "离电降至该电量时立即恢复系统默认休眠"
+                        )
+                        .font(BBType.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 12)
                     ProductMenuPicker(
@@ -602,9 +611,13 @@ struct SleepControlSettingsCard: View {
                         options: SleepControlPreferences.lowBatteryOptions.map { .init($0, "\($0)%") }
                     )
                     .frame(width: 120)
+                    .disabled(isACOnly)
                 }
+                .opacity(isACOnly ? 0.55 : 1)
 
                 Divider().opacity(0.45)
+
+                systemACSleepRow
 
                 if supportsClosedLid {
                     Text("开启「合盖不休眠」期间系统睡眠会被暂禁，手动睡眠前请先关闭。触发低电量、持续过热、应用退出或系统重启均会自动恢复默认休眠。")
@@ -626,6 +639,80 @@ struct SleepControlSettingsCard: View {
             }
         }
         .productCard(accent: sleepControl.isClosedLidActive ? .bbAmber : .bbBlue)
+        .task {
+            await refreshSystemACSleepStatusAsync()
+        }
+        .onChange(of: isSectionActive) { _, active in
+            guard active else { return }
+            Task { await refreshSystemACSleepStatusAsync() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard isSectionActive else { return }
+            Task { await refreshSystemACSleepStatusAsync() }
+        }
+    }
+
+    private func refreshSystemACSleepStatusAsync() async {
+        let next = await Task.detached(priority: .utility) {
+            SystemPowerSettingsReader.readACSleepPreventionStatus()
+        }.value
+        if next != systemACSleepStatus {
+            systemACSleepStatus = next
+        }
+    }
+
+    private var systemACSleepRow: some View {
+        let hasBattery = sleepControl.capability.hasInternalBattery
+        let status = systemACSleepStatus
+        let title = hasBattery ? "系统插电不休眠" : "系统防自动休眠"
+        let badgeText: String = switch status {
+        case .enabled: "已开启"
+        case .disabled: "未开启"
+        case .unknown: "未知"
+        }
+        let badgeTint: Color = switch status {
+        case .enabled: .bbMint
+        case .disabled, .unknown: .secondary
+        }
+        let subtitle: String = switch status {
+        case .enabled:
+            hasBattery
+                ? "macOS 已开启「插电且显示器关闭时防自动睡眠」（仅开盖生效）；合盖或屏幕常亮请用上方休眠控制。"
+                : "macOS 已开启「显示器关闭时防自动睡眠」；如需屏幕常亮请用上方休眠控制。"
+        case .disabled:
+            hasBattery
+                ? "macOS 当前未开启插电防睡眠，息屏后会自动休眠；可在系统电池选项中开启。"
+                : "macOS 当前未开启防自动睡眠，息屏后会自动休眠；可在系统节能选项中开启。"
+        case .unknown:
+            hasBattery
+                ? "由 macOS 系统电池选项管理，仅影响插电开盖息屏后的自动休眠。"
+                : "由 macOS 系统节能选项管理，仅影响息屏后的自动休眠。"
+        }
+
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(BBType.bodyMedium)
+                        .foregroundStyle(Color.bbInk)
+                    StatusPillBadge(
+                        text: badgeText,
+                        tint: badgeTint,
+                        showDot: status == .enabled
+                    )
+                }
+                Text(subtitle)
+                    .font(BBType.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            Button("系统设置…") {
+                SystemPowerSettingsReader.openPowerSettings(hasInternalBattery: hasBattery)
+            }
+            .adaptiveGlassButton()
+            .controlSize(.small)
+        }
     }
 
     private func statusWell(tick: TimeInterval, prefs: SleepControlPreferences) -> some View {

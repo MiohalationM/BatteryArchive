@@ -74,6 +74,7 @@ final class BatteryReader: @unchecked Sendable {
         var systemLoadSource: TelemetrySource = .unavailable
         var systemLoadIsEstimated: Bool = true
         var batteryPowerSource: TelemetrySource = .unavailable
+        var inputPowerSource: TelemetrySource = .unavailable
         /// 温度来源；nil 表示本轮温度不可读
         var temperatureSource: TelemetrySource?
 
@@ -84,6 +85,18 @@ final class BatteryReader: @unchecked Sendable {
     private let adapterCacheLock = NSLock()
     private var adapterCache: (value: AdapterInfo, checkedAt: Date)?
     private let adapterCacheTTL: TimeInterval = 30
+    /// 零特权 AppleSMC 1Hz 实时功率传感器（PSTR / PDTR），不可用时平滑回退 IORegistry。
+    private let smcReader = SMCReader()
+    /// IORegistry 1Hz 硬件累加器差分追踪器（SMC 不可用时的精准回退通道）。
+    private let accumulatorLock = NSLock()
+    private var systemLoadAccumulator = SystemLoadAccumulatorTracker()
+
+    /// 休眠前重置硬件累加器基线，避免唤醒后跨休眠产生无效差分。
+    func resetPowerAccumulators() {
+        accumulatorLock.lock()
+        systemLoadAccumulator.reset()
+        accumulatorLock.unlock()
+    }
 
     func readPowerSource() -> PowerSourceInfo? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -252,15 +265,29 @@ final class BatteryReader: @unchecked Sendable {
             voltage: voltage,
             amperage: amperage
         )
-        if batteryPowerResult.available {
+        var batteryPower = batteryPowerResult.value
+        var batteryPowerAvailable = batteryPowerResult.available
+        if batteryPowerAvailable {
             provenance.batteryPowerSource = batteryPowerResult.source
         }
-        let batteryPower = batteryPowerResult.value
-        let batteryPowerAvailable = batteryPowerResult.available
 
-        // Apple Silicon 的 PowerTelemetryData 提供系统负载与适配器输入功率，单位 mW。
-        // 旧实现把 batteryPower（充电时只是电池包净流入功率）标成“系统总功耗”，
-        // 在接电且满电时会显示 0.x W，而机器真实负载通常仍有数瓦到十几瓦。
+        // AppleSMC 1Hz 实时传感器（零特权）：
+        // `AppleSmartBattery.PowerTelemetryData.SystemLoad` 在 Apple Silicon 上每 35~60 秒才刷新一次并锁存单点瞬时值，
+        // 容易把 1 秒脉冲放大成整分钟高功耗；优先读取 SMC `PSTR`（1Hz 实时，实测与硬件累加器误差 <1%），
+        // 不可用时再用硬件 1Hz 累加器差分（ΔAccumulatedSystemLoad / ΔCount），最后回退旧 SystemLoad。
+        let smcSystemPower = smcReader.readSystemTotalPower()
+        let smcAdapterInput = externalConnected ? smcReader.readAdapterInputPower() : nil
+
+        let accLoad = dictionaryInt64(telemetryData, key: "AccumulatedSystemLoad")
+        let accCount = dictionaryInt64(telemetryData, key: "SystemLoadAccumulatorCount")
+        let accumulatorWatts: Double? = accumulatorLock.withLock {
+            systemLoadAccumulator.observe(
+                accumulatedMilliwattSeconds: accLoad,
+                count: accCount,
+                monotonic: ProcessInfo.processInfo.systemUptime
+            )
+        }
+
         let telemetrySystemLoad = Self.normalizedTelemetryMilliwatts(
             dictionaryDouble(telemetryData, key: "SystemLoad")
         )
@@ -268,10 +295,49 @@ final class BatteryReader: @unchecked Sendable {
             dictionaryDouble(telemetryData, key: "SystemPowerIn")
         )
 
+        let resolvedInputPower: Double?
+        if externalConnected,
+           let smcAdapterInput,
+           smcAdapterInput > 0 || telemetryInputPower == nil || telemetryInputPower == 0
+        {
+            resolvedInputPower = smcAdapterInput
+            provenance.inputPowerSource = .smcAdapterInputPower
+        } else if let telemetryInputPower {
+            resolvedInputPower = telemetryInputPower
+            provenance.inputPowerSource = .telemetrySystemInput
+        } else {
+            resolvedInputPower = nil
+            provenance.inputPowerSource = .unavailable
+        }
+
         let systemPower: Double
         let systemPowerAvailable: Bool
         let systemPowerIsEstimated: Bool
-        if telemetrySystemLoad > 0 {
+        if let smcSystemPower {
+            systemPower = smcSystemPower
+            systemPowerAvailable = true
+            systemPowerIsEstimated = false
+            provenance.systemLoadSource = .smcSystemTotalPower
+            provenance.systemLoadIsEstimated = false
+            // 离电放电时，整机功率即电池放出功率；同步采用 1Hz SMC 读数，避免电池功率仍停留在 60 秒前的旧值，
+            // 同时让续航估算的放电积分同步受益。接电充电时仍保持电池包实测充入功率。
+            if !externalConnected && !isCharging {
+                batteryPower = smcSystemPower
+                batteryPowerAvailable = true
+                provenance.batteryPowerSource = .smcSystemTotalPower
+            }
+        } else if let accumulatorWatts {
+            systemPower = accumulatorWatts
+            systemPowerAvailable = true
+            systemPowerIsEstimated = false
+            provenance.systemLoadSource = .telemetryAccumulatorDelta
+            provenance.systemLoadIsEstimated = false
+            if !externalConnected && !isCharging {
+                batteryPower = accumulatorWatts
+                batteryPowerAvailable = true
+                provenance.batteryPowerSource = .telemetryAccumulatorDelta
+            }
+        } else if telemetrySystemLoad > 0 {
             systemPower = telemetrySystemLoad
             systemPowerAvailable = true
             systemPowerIsEstimated = false
@@ -325,8 +391,8 @@ final class BatteryReader: @unchecked Sendable {
                 systemPower: systemPower,
                 batteryPower: batteryPower,
                 batteryPowerAvailable: batteryPowerAvailable,
-                adapterInputPower: telemetryInputPower ?? 0,
-                adapterInputPowerAvailable: telemetryInputPower != nil,
+                adapterInputPower: resolvedInputPower ?? 0,
+                adapterInputPowerAvailable: resolvedInputPower != nil,
                 systemPowerAvailable: systemPowerAvailable,
                 systemPowerIsEstimated: systemPowerIsEstimated,
                 adapterWatts: adapter.watts,
@@ -771,6 +837,13 @@ final class BatteryReader: @unchecked Sendable {
 
     private func dictionaryInt(_ dictionary: [String: Any]?, key: String) -> Int? {
         dictionary?[key] as? Int
+    }
+
+    private func dictionaryInt64(_ dictionary: [String: Any]?, key: String) -> Int64? {
+        guard let number = dictionary?[key] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID()
+        else { return nil }
+        return number.int64Value
     }
 
     private func dictionaryDouble(_ dictionary: [String: Any]?, key: String) -> Double? {

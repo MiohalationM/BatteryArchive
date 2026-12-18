@@ -12,7 +12,8 @@ import Testing
     }
 
     @Test func advancedAndHistoryCadencesRemainIndependent() {
-        #expect(SamplingCadence.componentPowerInterval == 10)
+        #expect(SamplingCadence.componentPowerInterval == 4)
+        #expect(SamplingCadence.componentPowerWarmupRetryInterval == 1.0)
         #expect(SamplingCadence.historyInterval == 60)
         #expect(SamplingCadence.componentPowerInterval != SamplingCadence.backgroundInterval)
     }

@@ -19,8 +19,10 @@ enum SamplingCadence {
     static let foregroundInterval: TimeInterval = 5
     /// 无读数界面可见时的保活间隔
     static let backgroundInterval: TimeInterval = 15
-    /// Helper 内 powermetrics 的独立产出节奏
-    static let componentPowerInterval: TimeInterval = 10
+    /// Helper 内 powermetrics 的按需稳态产出节奏（仅功耗页可见时生效，离开即停）
+    static let componentPowerInterval: TimeInterval = 4
+    /// 刚打开功耗页尚未拿到首帧分项数据时的快查重试点，拿到首帧后即刻切回稳态间隔
+    static let componentPowerWarmupRetryInterval: TimeInterval = 1.0
     /// 历史快照落盘节奏
     static let historyInterval: TimeInterval = 60
     /// 通知风暴合并窗口（约 100–250ms）

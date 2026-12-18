@@ -24,18 +24,26 @@ final class ProcessEnergyMonitor {
     private(set) var state: State = .idle
 
     @ObservationIgnored private let captureSnapshot: @Sendable () -> [ProcessEnergySample]
+    @ObservationIgnored private let captureSystemProcesses: @Sendable () -> [SystemProcessCPUSample]
     @ObservationIgnored private let uptimeProvider: @Sendable () -> TimeInterval
     @ObservationIgnored private let initialSampleDelay: Duration
     @ObservationIgnored private let refreshInterval: Duration
     @ObservationIgnored private let maxRollingWindowSeconds: TimeInterval
     @ObservationIgnored private let maxConsumers: Int
+    /// 由 PowerSampler 注入的实时功耗上下文（决定是否需要按需补扫系统级进程；默认 nil 表示不触发外部进程扫描）。
+    @ObservationIgnored var shouldProbeSystemProcesses: (@MainActor (_ userTotalWatts: Double, _ hasUserConsumers: Bool) -> Bool)?
 
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var activeGeneration: UInt64 = 0
     @ObservationIgnored private var baseline: (samples: [ProcessEnergySample], uptime: TimeInterval)?
     @ObservationIgnored private var intervals: [ProcessEnergyInterval] = []
+    @ObservationIgnored private var cachedSystemConsumers: [ProcessEnergyConsumer] = []
+    @ObservationIgnored private var lastSystemProbeUptime: TimeInterval = -.infinity
+    @ObservationIgnored private var isSystemProbeInFlight = false
     @ObservationIgnored private var iconCache: [String: NSImage] = [:]
     @ObservationIgnored private var localizedNameCache: [String: String] = [:]
+
+    private static let systemProbeCooldown: TimeInterval = 6.0
 
     var isActive: Bool {
         loopTask != nil
@@ -43,6 +51,7 @@ final class ProcessEnergyMonitor {
 
     init(
         captureSnapshot: @escaping @Sendable () -> [ProcessEnergySample] = ProcessEnergyMonitor.captureSystemSnapshot,
+        captureSystemProcesses: @escaping @Sendable () -> [SystemProcessCPUSample] = ProcessEnergyMonitor.captureSystemProcessesViaPS,
         uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         initialSampleDelay: Duration = .milliseconds(1500),
         refreshInterval: Duration = .seconds(3),
@@ -50,6 +59,7 @@ final class ProcessEnergyMonitor {
         maxConsumers: Int = 5
     ) {
         self.captureSnapshot = captureSnapshot
+        self.captureSystemProcesses = captureSystemProcesses
         self.uptimeProvider = uptimeProvider
         self.initialSampleDelay = initialSampleDelay
         self.refreshInterval = refreshInterval
@@ -64,6 +74,9 @@ final class ProcessEnergyMonitor {
             let generation = activeGeneration
             baseline = nil
             intervals.removeAll(keepingCapacity: false)
+            cachedSystemConsumers.removeAll(keepingCapacity: false)
+            lastSystemProbeUptime = -.infinity
+            isSystemProbeInFlight = false
             state = .sampling
             startLoop(generation: generation)
         } else {
@@ -72,6 +85,9 @@ final class ProcessEnergyMonitor {
             loopTask = nil
             baseline = nil
             intervals.removeAll(keepingCapacity: false)
+            cachedSystemConsumers.removeAll(keepingCapacity: false)
+            lastSystemProbeUptime = -.infinity
+            isSystemProbeInFlight = false
             iconCache.removeAll(keepingCapacity: false)
             localizedNameCache.removeAll(keepingCapacity: false)
             if state != .idle {
@@ -201,8 +217,62 @@ final class ProcessEnergyMonitor {
             intervals: intervals,
             limit: limit
         )
+        let userTotalWatts = ranked.consumers.compactMap(\.energyWatts).reduce(0, +)
+        let shouldProbe = shouldProbeSystemProcesses?(userTotalWatts, !ranked.consumers.isEmpty) ?? false
+
+        if !shouldProbe {
+            cachedSystemConsumers.removeAll(keepingCapacity: true)
+        } else if !isSystemProbeInFlight,
+                  next.uptime - lastSystemProbeUptime >= Self.systemProbeCooldown
+        {
+            isSystemProbeInFlight = true
+            lastSystemProbeUptime = next.uptime
+            let generation = activeGeneration
+            let captureSys = captureSystemProcesses
+            let minCPU = ranked.consumers.isEmpty
+                ? ProcessEnergyCalculator.minimumSystemFallbackCPUPercent
+                : 35.0
+            Task { @MainActor [weak self] in
+                let samples = await Task.detached(priority: .utility) {
+                    captureSys()
+                }.value
+                guard let self, self.activeGeneration == generation, self.loopTask != nil else { return }
+                self.isSystemProbeInFlight = false
+                let sysConsumers = ProcessEnergyCalculator.rankSystemFallbackConsumers(
+                    from: samples,
+                    minimumCPUPercent: minCPU,
+                    limit: 3
+                )
+                self.cachedSystemConsumers = sysConsumers
+                if case .ready(_, let hasKernel, let windowSec, _) = self.state {
+                    let latestRanked = ProcessEnergyCalculator.rankConsumers(
+                        intervals: self.intervals,
+                        limit: limit
+                    )
+                    let merged = ProcessEnergyCalculator.mergeConsumers(
+                        userConsumers: latestRanked.consumers,
+                        systemConsumers: sysConsumers,
+                        limit: limit
+                    )
+                    self.state = .ready(
+                        consumers: merged,
+                        hasKernelEnergy: hasKernel,
+                        windowSeconds: windowSec,
+                        updatedAt: Date()
+                    )
+                }
+            }
+        }
+
+        let merged = shouldProbe
+            ? ProcessEnergyCalculator.mergeConsumers(
+                userConsumers: ranked.consumers,
+                systemConsumers: cachedSystemConsumers,
+                limit: limit
+            )
+            : ranked.consumers
         state = .ready(
-            consumers: ranked.consumers,
+            consumers: merged,
             hasKernelEnergy: ranked.hasKernelEnergy,
             windowSeconds: ranked.windowSeconds,
             updatedAt: Date()
@@ -219,13 +289,15 @@ final class ProcessEnergyMonitor {
     }()
 
     nonisolated static func captureSystemSnapshot() -> [ProcessEnergySample] {
-        let estimatedCount = max(128, Int(proc_listallpids(nil, 0)))
+        // 注意：proc_listallpids(nil, 0) 与 proc_listallpids(&pids, bufferBytes) 返回的都是 PID 数量，而非字节数。
+        // 切勿再除以 MemoryLayout<pid_t>.stride，否则会静默截断 75% 的进程。
+        let estimatedCount = max(256, Int(proc_listallpids(nil, 0)))
         var pids = [pid_t](repeating: 0, count: estimatedCount + 128)
         let bufferBytes = Int32(pids.count * MemoryLayout<pid_t>.stride)
-        let returnedBytes = proc_listallpids(&pids, bufferBytes)
-        guard returnedBytes > 0 else { return [] }
+        let returnedCount = Int(proc_listallpids(&pids, bufferBytes))
+        guard returnedCount > 0 else { return [] }
 
-        let count = Int(returnedBytes) / MemoryLayout<pid_t>.stride
+        let count = min(returnedCount, pids.count)
         let scale = tickToSeconds
         var samples: [ProcessEnergySample] = []
         samples.reserveCapacity(count)
@@ -287,5 +359,50 @@ final class ProcessEnergyMonitor {
         }
 
         return samples
+    }
+
+    /// 零特权按需系统进程 CPU 补扫（仅在功耗页可见且高功耗未被用户应用完全解释时调用，带 2 秒超时保护）。
+    nonisolated static func captureSystemProcessesViaPS() -> [SystemProcessCPUSample] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-axo", "pid=,uid=,pcpu=,comm="]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        let sem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in sem.signal() }
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            return []
+        }
+
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ d: Data) { lock.lock(); data = d; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+        }
+        let box = DataBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.set(pipe.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+
+        var timedOut = false
+        if sem.wait(timeout: .now() + 2.0) == .timedOut, process.isRunning {
+            timedOut = true
+            process.terminate()
+            if sem.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+        _ = group.wait(timeout: .now() + 0.5)
+        guard !timedOut, let text = String(data: box.get(), encoding: .utf8) else { return [] }
+        return ProcessEnergyCalculator.parseSystemProcessesFromPSOutput(text, excludingUID: getuid())
     }
 }

@@ -146,7 +146,7 @@ struct ProcessEnergyConsumer: Identifiable, Equatable, Sendable {
     let processCount: Int
     /// 采样窗口内合计 CPU 占用（100% = 满载 1 个核心，与活动监视器口径一致）。
     let cpuPercent: Double
-    /// 采样窗口内内核归因估算功率（瓦特）；若底层未上报 `ri_energy_nj` 则为 `nil`。
+    /// 采样窗口内内核归因估算功率（瓦特）；若底层未上报 `ri_energy_nj`（或系统进程 CPU 兜底）则为 `nil`。
     let energyWatts: Double?
     /// 采样窗口内每秒中断/定时唤醒次数。
     let wakeupsPerSecond: Double
@@ -156,6 +156,45 @@ struct ProcessEnergyConsumer: Identifiable, Equatable, Sendable {
     let triggerReason: ProcessEnergyTriggerReason
     /// 耗电严重程度（较高 / 重度）。
     let severity: ProcessEnergySeverity
+    /// 是否来自非当前用户的系统级进程（如 WindowServer、Spotlight 索引、系统扩展）。
+    var isSystemProcess: Bool = false
+}
+
+/// 零特权系统进程 CPU 快照（通过系统 `/bin/ps` 在高功耗且用户进程未完全解释时按需采集）。
+struct SystemProcessCPUSample: Equatable, Sendable {
+    let pid: pid_t
+    let uid: uid_t
+    let cpuPercent: Double
+    let executablePath: String
+}
+
+/// 当列表为空但整机或分项功耗仍然偏高时的诊断解释，避免误导性地显示「无高耗电」。
+enum HighPowerExplanation: Equatable, Sendable {
+    case gpuDriven(gpuWatts: Double)
+    case cpuTransientOrUnattributed(cpuWatts: Double)
+    case systemHardwareOrNonCPU(systemWatts: Double)
+
+    var title: String {
+        switch self {
+        case .gpuDriven(let w):
+            return String(format: "高功耗主要来自 GPU（%.1f W）", w)
+        case .cpuTransientOrUnattributed(let w):
+            return String(format: "CPU 负载较高（%.1f W），未见常驻高耗电进程", w)
+        case .systemHardwareOrNonCPU(let w):
+            return String(format: "应用 CPU 负载不高（整机 %.1f W）", w)
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .gpuDriven:
+            return "视频解码、图形渲染、游戏或外接高刷屏主要由 GPU 承担，不计入应用 CPU 归因"
+        case .cpuTransientOrUnattributed:
+            return "多见于短生命周期子进程（如编译、索引脚本快速退出），或 CPU 负载刚从峰值回落"
+        case .systemHardwareOrNonCPU:
+            return "高功耗主要来自高亮度屏幕、GPU、外接设备供电、网络硬件或短时系统任务"
+        }
+    }
 }
 
 struct ProcessEnergyRankingResult: Equatable, Sendable {
@@ -487,7 +526,8 @@ enum ProcessEnergyCalculator {
                 wakeupsPerSecond: entry.wakeupsPerSecond,
                 relativeShare: share,
                 triggerReason: entry.triggerReason,
-                severity: entry.severity
+                severity: entry.severity,
+                isSystemProcess: false
             )
         }
 
@@ -496,6 +536,187 @@ enum ProcessEnergyCalculator {
             hasKernelEnergy: anyKernelEnergy,
             windowSeconds: totalDuration
         )
+    }
+
+    // MARK: - 系统进程零特权兜底与高功耗来源解释
+
+    /// 系统级进程入榜 CPU 门槛（单组累计 CPU >= 25% 才展示，避免日常 1~15% 的 WindowServer/音频服务刷屏）。
+    static let minimumSystemFallbackCPUPercent: Double = 25.0
+    static let heavySystemFallbackCPUPercent: Double = 100.0
+
+    /// 解析 `/bin/ps -axo pid=,uid=,pcpu=,comm=` 输出，过滤掉当前用户进程与采样器自身，仅保留非当前用户系统进程。
+    static func parseSystemProcessesFromPSOutput(
+        _ output: String,
+        excludingUID: uid_t
+    ) -> [SystemProcessCPUSample] {
+        var samples: [SystemProcessCPUSample] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            var remainder = trimmed[...]
+            func nextToken() -> Substring? {
+                remainder = remainder.drop(while: { $0 == " " || $0 == "\t" })
+                guard !remainder.isEmpty else { return nil }
+                if let idx = remainder.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+                    let token = remainder[..<idx]
+                    remainder = remainder[idx...]
+                    return token
+                }
+                let token = remainder
+                remainder = remainder[remainder.endIndex...]
+                return token
+            }
+            guard let pidToken = nextToken(), let pid = pid_t(pidToken), pid > 0,
+                  let uidToken = nextToken(), let uid = uid_t(uidToken),
+                  let cpuToken = nextToken(), let cpu = Double(cpuToken), cpu.isFinite, cpu >= 0
+            else { continue }
+            guard uid != excludingUID else { continue }
+            let comm = remainder.trimmingCharacters(in: .whitespaces)
+            guard !comm.isEmpty else { continue }
+            let base = (comm as NSString).lastPathComponent
+            if base == "ps" || base == "powermetrics" || base == "BatteryArchiveHelper" {
+                continue
+            }
+            samples.append(SystemProcessCPUSample(pid: pid, uid: uid, cpuPercent: cpu, executablePath: comm))
+        }
+        return samples
+    }
+
+    /// 为常见 macOS 系统后台进程生成可读中文名，便于普通用户一眼理解高耗电来源。
+    static func friendlySystemDisplayName(for executablePath: String) -> (id: String, name: String) {
+        let base = (executablePath as NSString).lastPathComponent
+        switch base {
+        case "mds", "mds_stores", "mdworker", "mdworker_shared", "mds_sync":
+            return ("sys:spotlight", "Spotlight 索引")
+        case "WindowServer":
+            return ("sys:windowserver", "窗口服务 (WindowServer)")
+        case "kernel_task":
+            return ("sys:kernel", "系统内核 (kernel_task)")
+        case "backupd", "backupd-helper":
+            return ("sys:timemachine", "时间机器备份")
+        case "photoanalysisd", "mediaanalysisd", "photolibraryd":
+            return ("sys:mediaanalysis", "照片与媒体分析")
+        case "cloudd", "bird", "fileproviderd":
+            return ("sys:icloud", "iCloud 同步")
+        case "coreaudiod":
+            return ("sys:coreaudio", "系统音频服务")
+        case "softwareupdated", "installd", "MobileSoftwareUpdateUpdateBrainService":
+            return ("sys:softwareupdate", "系统更新与安装")
+        default:
+            if let ext = outerBundleName(from: executablePath, suffix: ".systemextension") {
+                return ("sys:ext:\(ext)", ext)
+            }
+            let clean = base.isEmpty ? "系统进程" : base
+            return ("sys:bin:\(clean)", clean)
+        }
+    }
+
+    private static func outerBundleName(from path: String, suffix: String) -> String? {
+        for component in (path as NSString).pathComponents where component.hasSuffix(suffix) && component.count > suffix.count {
+            let trimmed = String(component.dropLast(suffix.count))
+            if let lastDot = trimmed.lastIndex(of: "."), trimmed.index(after: lastDot) < trimmed.endIndex {
+                return String(trimmed[trimmed.index(after: lastDot)...])
+            }
+            return trimmed
+        }
+        return nil
+    }
+
+    /// 聚合并筛出高 CPU 系统进程，作为用户进程归因的零特权补充。
+    static func rankSystemFallbackConsumers(
+        from samples: [SystemProcessCPUSample],
+        minimumCPUPercent: Double = minimumSystemFallbackCPUPercent,
+        limit: Int = 3
+    ) -> [ProcessEnergyConsumer] {
+        guard limit > 0, !samples.isEmpty else { return [] }
+        struct Bucket {
+            let id: String
+            let name: String
+            var pids: Set<pid_t> = []
+            var cpuPercent: Double = 0
+        }
+        var buckets: [String: Bucket] = [:]
+        for sample in samples {
+            let mapped = friendlySystemDisplayName(for: sample.executablePath)
+            var bucket = buckets[mapped.id] ?? Bucket(id: mapped.id, name: mapped.name)
+            bucket.pids.insert(sample.pid)
+            bucket.cpuPercent += sample.cpuPercent
+            buckets[mapped.id] = bucket
+        }
+        let qualified = buckets.values
+            .filter { $0.cpuPercent >= minimumCPUPercent }
+            .sorted { lhs, rhs in
+                if abs(lhs.cpuPercent - rhs.cpuPercent) > 1e-6 {
+                    return lhs.cpuPercent > rhs.cpuPercent
+                }
+                return lhs.id < rhs.id
+            }
+            .prefix(limit)
+        let maxCPU = max(qualified.map(\.cpuPercent).max() ?? 0, barScaleMinimumCPUPercent)
+        return qualified.map { bucket in
+            let share = min(1.0, max(0.08, bucket.cpuPercent / maxCPU))
+            let severity: ProcessEnergySeverity = bucket.cpuPercent >= heavySystemFallbackCPUPercent ? .heavy : .elevated
+            return ProcessEnergyConsumer(
+                id: bucket.id,
+                displayName: bucket.name,
+                appBundlePath: nil,
+                processCount: max(1, bucket.pids.count),
+                cpuPercent: bucket.cpuPercent,
+                energyWatts: nil,
+                wakeupsPerSecond: 0,
+                relativeShare: share,
+                triggerReason: .highCPU,
+                severity: severity,
+                isSystemProcess: true
+            )
+        }
+    }
+
+    /// 合并用户应用与系统进程归因，保持总上限且不丢弃高耗电用户应用。
+    static func mergeConsumers(
+        userConsumers: [ProcessEnergyConsumer],
+        systemConsumers: [ProcessEnergyConsumer],
+        limit: Int = 5
+    ) -> [ProcessEnergyConsumer] {
+        guard !systemConsumers.isEmpty else { return Array(userConsumers.prefix(limit)) }
+        var combined = userConsumers
+        let existingIDs = Set(userConsumers.map(\.id))
+        for item in systemConsumers where !existingIDs.contains(item.id) {
+            combined.append(item)
+        }
+        combined.sort { lhs, rhs in
+            let lScore = lhs.energyWatts ?? (lhs.cpuPercent / 100.0 * 1.2)
+            let rScore = rhs.energyWatts ?? (rhs.cpuPercent / 100.0 * 1.2)
+            if abs(lScore - rScore) > 1e-6 {
+                return lScore > rScore
+            }
+            return lhs.cpuPercent > rhs.cpuPercent
+        }
+        return Array(combined.prefix(limit))
+    }
+
+    /// 当榜单为空时，结合当前整机与分项功耗判断是否属于“高功耗但无常驻高耗电 CPU 进程”，并给出明确原因。
+    static func unexplainedPowerDiagnosis(
+        systemWattage: Double,
+        systemPowerAvailable: Bool,
+        cpuPower: Double,
+        cpuPowerAvailable: Bool,
+        gpuPower: Double,
+        gpuPowerAvailable: Bool,
+        componentSampleFresh: Bool
+    ) -> HighPowerExplanation? {
+        if componentSampleFresh, gpuPowerAvailable, gpuPower >= 2.0,
+           (!cpuPowerAvailable || gpuPower >= cpuPower * 0.7)
+        {
+            return .gpuDriven(gpuWatts: gpuPower)
+        }
+        if componentSampleFresh, cpuPowerAvailable, cpuPower >= 2.5 {
+            return .cpuTransientOrUnattributed(cpuWatts: cpuPower)
+        }
+        if systemPowerAvailable, systemWattage >= 10.0 {
+            return .systemHardwareOrNonCPU(systemWatts: systemWattage)
+        }
+        return nil
     }
 
     /// 便捷入口：直接差分两次快照并按高耗电标准输出 Top N。

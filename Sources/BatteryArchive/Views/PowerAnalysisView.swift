@@ -10,6 +10,8 @@ private struct PowerRangeStats: Sendable {
 }
 
 private struct PowerRangeComputed: Sendable {
+    var timeRange: TimeRange
+    var referenceNow: Date
     var loadPoints: [TrendPoint]
     var temperaturePoints: [TrendPoint]
     var sleepSpans: [ChartSleepSpan]
@@ -43,6 +45,9 @@ struct PowerAnalysisView: View {
     @State private var rangeSleepSeconds: TimeInterval = 0
     @State private var rangeActiveCoverage: Double = 0
     @State private var timeRange: TimeRange = .hour1
+    /// 图表与统计卡实际展示的范围：与计算结果在同一事务内原子切换，保证零撕裂帧。
+    @State private var displayedTimeRange: TimeRange = .hour1
+    @State private var chartReferenceNow: Date = Date()
     @State private var needsSnapshotReload = true
     @State private var computeGeneration: UInt64 = 0
 
@@ -61,7 +66,7 @@ struct PowerAnalysisView: View {
                     ComponentBreakdownCard(sampler: sampler) {
                         navigation.openAdvancedSamplingSettings()
                     }
-                    ProcessAttributionCard(monitor: sampler.processEnergyMonitor)
+                    ProcessAttributionCard(monitor: sampler.processEnergyMonitor, sampler: sampler)
                     historyCard
                     temperatureCard
                     PowerDiagnosticsSection(sampler: sampler)
@@ -96,24 +101,18 @@ struct PowerAnalysisView: View {
                 }
             }
             .onChange(of: timeRange) {
-                let source = snapshots
-                let storedUsage = usageBuckets
-                let liveUsage = sampler.liveUsageBuckets()
-                let range = timeRange
+                // 24 小时内最多约 1440 条分钟快照，主线程单趟聚合 <1ms；
+                // 同步算出新视口即可在点击分段按钮的第 1 帧无缝启动 Canvas 对数相机缩放，零起步延迟。
                 computeGeneration &+= 1
-                let gen = computeGeneration
-                Task {
-                    let computed = await Task.detached(priority: .userInitiated) {
-                        Self.computeRangeData(
-                            from: source,
-                            usageBuckets: storedUsage,
-                            liveUsageBuckets: liveUsage,
-                            timeRange: range
-                        )
-                    }.value
-                    guard gen == computeGeneration else { return }
-                    applyComputed(computed, animated: true)
-                }
+                let anchorNow = chartReferenceNow
+                let computed = Self.computeRangeData(
+                    from: snapshots,
+                    usageBuckets: usageBuckets,
+                    liveUsageBuckets: sampler.liveUsageBuckets(),
+                    timeRange: timeRange,
+                    now: max(anchorNow, Date())
+                )
+                applyComputed(computed)
             }
         }
     }
@@ -146,12 +145,18 @@ struct PowerAnalysisView: View {
         guard !Task.isCancelled, gen == computeGeneration else { return }
         snapshots = loaded
         usageBuckets = storedUsage
-        applyComputed(computed, animated: false)
+        applyComputed(computed)
     }
 
     @MainActor
-    private func applyComputed(_ computed: PowerRangeComputed, animated: Bool) {
-        let update = {
+    private func applyComputed(_ computed: PowerRangeComputed) {
+        // 统计数字、坐标刻度与目标视口均在禁用隐式 SwiftUI 动画的同一事务内直切；
+        // 真正的视口对数推拉与 1h 单点生长由 TrendChartPlot 内部 Canvas 引擎按严苛规则驱动。
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            displayedTimeRange = computed.timeRange
+            chartReferenceNow = computed.referenceNow
             loadPoints = computed.loadPoints
             temperaturePoints = computed.temperaturePoints
             sleepSpans = computed.sleepSpans
@@ -161,11 +166,6 @@ struct PowerAnalysisView: View {
             rangeOverallCoverage = computed.rangeOverallCoverage
             rangeSleepSeconds = computed.rangeSleepSeconds
             rangeActiveCoverage = computed.rangeActiveCoverage
-        }
-        if animated, !reduceMotion {
-            withAnimation(ProductMotion.reading) { update() }
-        } else {
-            update()
         }
     }
 
@@ -354,6 +354,8 @@ struct PowerAnalysisView: View {
         }
 
         return PowerRangeComputed(
+            timeRange: timeRange,
+            referenceNow: now,
             loadPoints: loadPoints,
             temperaturePoints: temperaturePoints,
             sleepSpans: sleepSpans,
@@ -442,7 +444,7 @@ struct PowerAnalysisView: View {
 
             if loadPoints.isEmpty && legacyLoadSnapshots.isEmpty {
                 EmptyChartState(
-                    title: rangeSleepSeconds >= 60 ? "最近 \(timeRange.rawValue) 主要处于休眠" : "正在建立功耗趋势",
+                    title: rangeSleepSeconds >= 60 ? "最近 \(displayedTimeRange.rawValue) 主要处于休眠" : "正在建立功耗趋势",
                     detail: rangeSleepSeconds >= 60
                         ? "休眠期间不采集瞬时功耗，唤醒后将继续绘制曲线"
                         : "有可用功耗数据后这里会持续更新",
@@ -451,19 +453,21 @@ struct PowerAnalysisView: View {
             } else if !loadPoints.isEmpty {
                 TrendChartPlot(
                     points: loadPoints,
-                    timeRange: timeRange,
+                    timeRange: displayedTimeRange,
                     unit: "W",
                     tintColor: .bbAmber,
-                    sleepSpans: sleepSpans
+                    sleepSpans: sleepSpans,
+                    referenceNow: chartReferenceNow
                 )
                 .equatable()
             } else {
                 TrendChartPlot(
                     points: Self.legacyPoints(legacyLoadSnapshots),
-                    timeRange: timeRange,
+                    timeRange: displayedTimeRange,
                     unit: "W",
                     tintColor: .bbAmber,
-                    sleepSpans: sleepSpans
+                    sleepSpans: sleepSpans,
+                    referenceNow: chartReferenceNow
                 )
                 .equatable()
             }
@@ -510,13 +514,13 @@ struct PowerAnalysisView: View {
                 TemperatureSummaryChips(
                     sampler: sampler,
                     peakTemperature: rangeTemperaturePeak,
-                    timeRange: timeRange
+                    timeRange: displayedTimeRange
                 )
             }
             ThermalPressureBanner(sampler: sampler)
             if temperaturePoints.isEmpty {
                 EmptyChartState(
-                    title: rangeSleepSeconds >= 60 ? "最近 \(timeRange.rawValue) 主要处于休眠" : "正在建立温度趋势",
+                    title: rangeSleepSeconds >= 60 ? "最近 \(displayedTimeRange.rawValue) 主要处于休眠" : "正在建立温度趋势",
                     detail: rangeSleepSeconds >= 60
                         ? "休眠期间不采集电池温度，唤醒后将继续绘制曲线"
                         : "持续运行几分钟后会自动绘制电池温度曲线",
@@ -536,11 +540,12 @@ struct PowerAnalysisView: View {
                 }
                 TrendChartPlot(
                     points: temperaturePoints,
-                    timeRange: timeRange,
+                    timeRange: displayedTimeRange,
                     unit: "°C",
                     tintColor: .orange,
                     isTemperature: true,
-                    sleepSpans: sleepSpans
+                    sleepSpans: sleepSpans,
+                    referenceNow: chartReferenceNow
                 )
                 .equatable()
             }
@@ -971,6 +976,10 @@ private struct ComponentBreakdownCard: View {
                     Capsule()
                         .fill(LinearGradient(colors: [color, .bbHaloCyan], startPoint: .leading, endPoint: .trailing))
                         .frame(width: geo.size.width * fillFraction)
+                        .animation(
+                            reduceMotion ? nil : .timingCurve(0.22, 0.8, 0.27, 1.0, duration: 0.20),
+                            value: fillFraction
+                        )
                 }
             }
             .frame(height: 8)
@@ -987,6 +996,7 @@ private struct ComponentBreakdownCard: View {
 
 private struct ProcessAttributionCard: View {
     let monitor: ProcessEnergyMonitor
+    let sampler: PowerSampler
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1042,10 +1052,24 @@ private struct ProcessAttributionCard: View {
     private var footnoteText: String {
         switch monitor.state {
         case .ready(_, false, _, _):
-            return "仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的用户应用；不含系统级后台进程，离开「功耗」页即停。"
+            return "仅列出持续 CPU ≥ 35% 或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开「功耗」页即停。"
         default:
-            return "仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的用户应用；不含 GPU、屏幕背光与系统级进程，离开即停。"
+            return "仅列出持续 CPU 估算功耗 ≥ 1.0 W、单核级高 CPU（≥ 60%）或高频唤醒（≥ 600 次/秒）的应用；高功耗时自动按需补扫系统级进程，离开即停。"
         }
+    }
+
+    private var emptyDiagnosis: HighPowerExplanation? {
+        let componentFresh = sampler.helperEnabled
+            && Date().timeIntervalSince(sampler.lastComponentPowerAt) <= 30
+        return ProcessEnergyCalculator.unexplainedPowerDiagnosis(
+            systemWattage: sampler.currentWattage,
+            systemPowerAvailable: sampler.currentPowerAvailable,
+            cpuPower: sampler.cpuPower,
+            cpuPowerAvailable: sampler.cpuPowerAvailable,
+            gpuPower: sampler.gpuPower,
+            gpuPowerAvailable: sampler.gpuPowerAvailable,
+            componentSampleFresh: componentFresh
+        )
     }
 
     @ViewBuilder
@@ -1056,7 +1080,7 @@ private struct ProcessAttributionCard: View {
                 ProgressView()
                     .controlSize(.small)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("正在采样当前用户应用功耗…")
+                    Text("正在采样当前应用功耗…")
                         .font(BBType.bodyMedium)
                         .foregroundStyle(Color.bbInk)
                     Text("无需管理员权限，约 1.5 秒后首次评估，9 秒内平滑稳定")
@@ -1069,23 +1093,40 @@ private struct ProcessAttributionCard: View {
         case .ready(let consumers, let hasKernelEnergy, let windowSeconds, _):
             let sec = max(1, Int(windowSeconds.rounded()))
             if consumers.isEmpty {
-                HStack(spacing: 11) {
-                    BrandSymbol(systemImage: "checkmark.circle.fill", tint: .bbMint, size: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("当前无高耗电应用")
-                            .font(BBType.bodyMedium)
-                            .foregroundStyle(Color.bbInk)
-                        Text(
-                            hasKernelEnergy
-                                ? "最近 \(sec) 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒"
-                                : "最近 \(sec) 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用"
-                        )
-                            .font(BBType.caption)
-                            .foregroundStyle(.secondary)
+                if let diagnosis = emptyDiagnosis {
+                    HStack(spacing: 11) {
+                        BrandSymbol(systemImage: "info.circle.fill", tint: .bbAmber, size: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(diagnosis.title)
+                                .font(BBType.bodyMedium)
+                                .foregroundStyle(Color.bbInk)
+                            Text(diagnosis.detail)
+                                .font(BBType.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
                     }
-                    Spacer()
+                    .productWell(tint: .bbAmber, padding: 12)
+                } else {
+                    HStack(spacing: 11) {
+                        BrandSymbol(systemImage: "checkmark.circle.fill", tint: .bbMint, size: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("当前无高耗电应用")
+                                .font(BBType.bodyMedium)
+                                .foregroundStyle(Color.bbInk)
+                            Text(
+                                hasKernelEnergy
+                                    ? "最近 \(sec) 秒内，所有用户应用 CPU 估算功耗均低于 1.0 W，且无异常高频唤醒"
+                                    : "最近 \(sec) 秒内，没有持续高 CPU 占用或异常高频唤醒的用户应用"
+                            )
+                                .font(BBType.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .productWell(tint: .bbMint, padding: 12)
                 }
-                .productWell(tint: .bbMint, padding: 12)
             } else {
                 VStack(spacing: 10) {
                     ForEach(consumers) { consumer in
@@ -1100,7 +1141,7 @@ private struct ProcessAttributionCard: View {
 
     private func consumerRow(_ consumer: ProcessEnergyConsumer, hasKernelEnergy: Bool) -> some View {
         let isHeavy = consumer.severity == .heavy
-        let barColor: Color = isHeavy ? .orange : .bbAmber
+        let barColor: Color = isHeavy ? .orange : (consumer.isSystemProcess ? .bbBlue : .bbAmber)
         let displayTitle = monitor.displayName(for: consumer)
         let showsWatts = hasKernelEnergy && (consumer.energyWatts ?? 0) >= 0.1
 
@@ -1113,7 +1154,11 @@ private struct ProcessAttributionCard: View {
                         .frame(width: 22, height: 22)
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 } else {
-                    BrandSymbol(systemImage: "terminal.fill", tint: barColor, size: 22)
+                    BrandSymbol(
+                        systemImage: consumer.isSystemProcess ? "gearshape.fill" : "terminal.fill",
+                        tint: barColor,
+                        size: 22
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -1144,6 +1189,10 @@ private struct ProcessAttributionCard: View {
                             )
                         )
                         .frame(width: max(6, geo.size.width * consumer.relativeShare))
+                        .animation(
+                            reduceMotion ? nil : .timingCurve(0.22, 0.8, 0.27, 1.0, duration: 0.20),
+                            value: consumer.relativeShare
+                        )
                 }
             }
             .frame(height: 7)
@@ -1176,11 +1225,16 @@ private struct ProcessAttributionCard: View {
 
     private func rowSubtitle(_ consumer: ProcessEnergyConsumer, showsWatts: Bool) -> String? {
         var parts: [String] = []
+        if consumer.isSystemProcess {
+            parts.append("系统进程")
+        }
         switch consumer.triggerReason {
         case .highPower:
             break
         case .highCPU:
-            parts.append("持续高 CPU")
+            if !consumer.isSystemProcess {
+                parts.append("持续高 CPU")
+            }
         case .highWakeups:
             if showsWatts {
                 parts.append("高频唤醒 · \(Int(consumer.wakeupsPerSecond.rounded())) 次/秒")

@@ -91,6 +91,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private var stream = PowerMetricsStream()
     private var latestFrame: ComponentPowerFrame?
     private var processGeneration: UInt64 = 0
+    private var isWarmupProcess = false
     /// 单调运行时间（秒）：免疫 NTP / 墙钟跳变导致的空闲计时或冷却期错乱。
     private var lastRequestUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let idleTimeout: TimeInterval = 60
@@ -254,7 +255,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
         powerQueue.async { [self] in
             lastRequestUptime = ProcessInfo.processInfo.systemUptime
             if metricsProcess == nil {
-                startPowermetricsLocked()
+                startPowermetricsLocked(warmup: latestFrame == nil)
             }
             var value: [String: Any] = ["protocolVersion": HelperProtocolVersion.current]
             if let frame = latestFrame {
@@ -274,22 +275,35 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
 
     // MARK: - powermetrics 流式进程管理（以下方法均在 powerQueue 上执行）
 
-    private func powermetricsArguments() -> [String] {
-        return ["--samplers", "cpu_power,gpu_power", "-i", "10000", "--format", "plist", "-b", "0"]
+    /// 首帧采用 1.5 秒单次快采（`-i 1500 -n 1`）让功耗页约 2 秒内出数；
+    /// 随后无缝切入 4 秒稳态流，离开功耗页 60 秒空闲自动停机退出，待机仍为 0 耗电。
+    private func powermetricsArguments(warmup: Bool) -> [String] {
+        if warmup {
+            return ["--samplers", "cpu_power,gpu_power", "-i", "1500", "-n", "1", "--format", "plist", "-b", "0"]
+        }
+        return ["--samplers", "cpu_power,gpu_power", "-i", "4000", "--format", "plist", "-b", "0"]
     }
 
-    private func startPowermetricsLocked() {
+    private func startPowermetricsLocked(warmup: Bool) {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         guard nowUptime >= cooldownUntilUptime else { return }
         processGeneration &+= 1
         let generation = processGeneration
+        isWarmupProcess = warmup
         stream.reset()
-        latestFrame = nil
+        if !warmup {
+            // 保留热身刚采到的首帧缓存，无缝衔接到稳态流，避免界面瞬间闪回“等待读数”
+            if let existing = latestFrame, Date().timeIntervalSince(existing.receivedAt) > 20 {
+                latestFrame = nil
+            }
+        } else {
+            latestFrame = nil
+        }
         metricsPipe?.fileHandleForReading.readabilityHandler = nil
         metricsPipe = nil
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/powermetrics")
-        process.arguments = powermetricsArguments()
+        process.arguments = powermetricsArguments(warmup: warmup)
         var environment = ProcessInfo.processInfo.environment
         environment["LANG"] = "C"
         environment["LC_ALL"] = "C"
@@ -302,14 +316,34 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
             guard let self else { return }
             self.powerQueue.async {
                 guard self.processGeneration == generation else { return }
+                let wasWarmup = self.isWarmupProcess
+                self.isWarmupProcess = false
+                if let activePipe = self.metricsPipe {
+                    activePipe.fileHandleForReading.readabilityHandler = nil
+                    // 进程已退出，写端已关闭：同步排干管道末尾尚未送达的 plist 字节，避免 `-n 1` 首帧与终止回调竞态丢失。
+                    let trailing = activePipe.fileHandleForReading.readDataToEndOfFile()
+                    if !trailing.isEmpty {
+                        self.consumeOutputLocked(trailing)
+                    }
+                }
                 self.processGeneration &+= 1
                 let restartGeneration = self.processGeneration
-                self.latestFrame = nil
                 self.stream.reset()
-                self.metricsPipe?.fileHandleForReading.readabilityHandler = nil
                 self.metricsPipe = nil
                 self.metricsProcess = nil
+
                 let exitedAt = ProcessInfo.processInfo.systemUptime
+                if wasWarmup && self.latestFrame != nil {
+                    // 首帧热身正常退出：不计入失败，保留首帧并立刻切入 4 秒稳态流
+                    self.failedStarts = 0
+                    if (exitedAt - self.lastRequestUptime) < self.idleTimeout,
+                       exitedAt >= self.cooldownUntilUptime {
+                        self.startPowermetricsLocked(warmup: false)
+                    }
+                    return
+                }
+
+                self.latestFrame = nil
                 let uptime = exitedAt - self.processStartedUptime
                 if uptime < 10 {
                     self.failedStarts += 1
@@ -328,7 +362,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
                         if self.processGeneration == restartGeneration, self.metricsProcess == nil,
                            (checkUptime - self.lastRequestUptime) < self.idleTimeout,
                            checkUptime >= self.cooldownUntilUptime {
-                            self.startPowermetricsLocked()
+                            self.startPowermetricsLocked(warmup: false)
                         }
                     }
                 }

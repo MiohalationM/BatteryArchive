@@ -961,7 +961,12 @@ struct SleepControlPopoverSection: View {
             if closedLidBusy {
                 return "正在配置后台服务…"
             }
-            return keepDisplayOn ? "合盖保持亮屏，不进入休眠" : "合盖立即息屏，后台继续运行"
+            if keepDisplayOn {
+                return sleepControl.hasExternalDisplay
+                    ? "合盖外接屏常亮，后台继续运行"
+                    : "合盖后台继续运行（无外接屏）"
+            }
+            return "合盖立即息屏，后台继续运行"
         }()
 
         let closedLidBinding = Binding<Bool>(

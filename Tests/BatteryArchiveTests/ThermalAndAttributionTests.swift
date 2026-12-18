@@ -348,5 +348,128 @@ import Testing
         let selfPID = getpid()
         #expect(!samples.isEmpty)
         #expect(samples.contains(where: { $0.pid == selfPID }))
+        // 修复 proc_listallpids 返回 PID 数量误除 stride 的 Bug 后，应能采到当前用户的绝大多数进程（不会截断至 25%）
+        #expect(samples.count >= 5)
+    }
+
+    @Test func systemFallbackParsesGroupsAndDiagnosesUnexplainedHighPower() {
+        let psOutput = """
+          480    88  14.2 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+          910     0  62.5 /System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Versions/A/Support/mds_stores
+          911     0  48.0 /System/Library/Frameworks/CoreServices.framework/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared
+         4084     0  28.4 /Library/SystemExtensions/UUID/com.loon.Loon.LoonTunnelExtension.systemextension/Contents/MacOS/com.loon.Loon.LoonTunnelExtension
+         5001   501 180.0 /Applications/Xcode.app/Contents/MacOS/Xcode
+         6002     0  12.0 /usr/bin/powermetrics
+        """
+        let parsed = ProcessEnergyCalculator.parseSystemProcessesFromPSOutput(psOutput, excludingUID: 501)
+        // 排除当前用户 (501) 与 powermetrics
+        #expect(parsed.count == 4)
+        #expect(!parsed.contains(where: { $0.pid == 5001 || $0.pid == 6002 }))
+
+        let ranked = ProcessEnergyCalculator.rankSystemFallbackConsumers(from: parsed, limit: 3)
+        // Spotlight (62.5 + 48.0 = 110.5% -> heavy) 与 LoonTunnelExtension (28.4% -> elevated) 入榜，WindowServer (14.2%) 低于 25% 过滤
+        #expect(ranked.count == 2)
+        #expect(ranked[0].displayName == "Spotlight 索引")
+        #expect(ranked[0].processCount == 2)
+        #expect(ranked[0].isSystemProcess)
+        #expect(ranked[0].severity == .heavy)
+        #expect(abs(ranked[0].cpuPercent - 110.5) < 0.01)
+
+        #expect(ranked[1].displayName == "LoonTunnelExtension")
+        #expect(ranked[1].isSystemProcess)
+        #expect(ranked[1].severity == .elevated)
+
+        // 无高功耗场景不给出异常诊断
+        let normalDiag = ProcessEnergyCalculator.unexplainedPowerDiagnosis(
+            systemWattage: 4.5, systemPowerAvailable: true,
+            cpuPower: 0.8, cpuPowerAvailable: true,
+            gpuPower: 0.1, gpuPowerAvailable: true,
+            componentSampleFresh: true
+        )
+        #expect(normalDiag == nil)
+
+        // GPU 主导高功耗
+        let gpuDiag = ProcessEnergyCalculator.unexplainedPowerDiagnosis(
+            systemWattage: 16.0, systemPowerAvailable: true,
+            cpuPower: 1.5, cpuPowerAvailable: true,
+            gpuPower: 9.2, gpuPowerAvailable: true,
+            componentSampleFresh: true
+        )
+        #expect(gpuDiag == .gpuDriven(gpuWatts: 9.2))
+
+        // CPU 高但无常驻高耗电进程（如短命编译子进程）
+        let cpuDiag = ProcessEnergyCalculator.unexplainedPowerDiagnosis(
+            systemWattage: 18.3, systemPowerAvailable: true,
+            cpuPower: 11.5, cpuPowerAvailable: true,
+            gpuPower: 0.1, gpuPowerAvailable: true,
+            componentSampleFresh: true
+        )
+        #expect(cpuDiag == .cpuTransientOrUnattributed(cpuWatts: 11.5))
+
+        // 无分项但整机 >= 10W
+        let sysDiag = ProcessEnergyCalculator.unexplainedPowerDiagnosis(
+            systemWattage: 14.2, systemPowerAvailable: true,
+            cpuPower: 0, cpuPowerAvailable: false,
+            gpuPower: 0, gpuPowerAvailable: false,
+            componentSampleFresh: false
+        )
+        #expect(sysDiag == .systemHardwareOrNonCPU(systemWatts: 14.2))
+    }
+
+    @Test func smcDecoderAndSystemLoadAccumulatorTrackerWorkAccurately() throws {
+        // 4CC 编码与 80 字节包主机字节序读写
+        let pstr = try #require(SMCPowerDecoder.fourCC("PSTR"))
+        #expect(SMCPowerDecoder.fourCCString(pstr) == "PSTR")
+        var buf = [UInt8](repeating: 0, count: SMCPowerDecoder.packetSize)
+        SMCPowerDecoder.storeHostUInt32(pstr, into: &buf, at: SMCPowerDecoder.offsetKey)
+        #expect(SMCPowerDecoder.loadHostUInt32(from: buf, at: SMCPowerDecoder.offsetKey) == pstr)
+
+        // Apple Silicon flt (IEEE-754 little-endian float): 5.554 W
+        let bits = Float(5.554).bitPattern
+        let fltBytes: [UInt8] = [
+            UInt8(bits & 0xff), UInt8((bits >> 8) & 0xff),
+            UInt8((bits >> 16) & 0xff), UInt8((bits >> 24) & 0xff),
+        ]
+        let decodedFlt = try #require(SMCPowerDecoder.decodeValue(type: SMCPowerDecoder.typeFloat, bytes: fltBytes[...]))
+        #expect(abs(decodedFlt - 5.554) < 0.001)
+
+        // sp78 大端定点: 10.5 W = 2688 (0x0A80)
+        let sp78Bytes: [UInt8] = [0x0A, 0x80]
+        #expect(SMCPowerDecoder.decodeValue(type: SMCPowerDecoder.typeSP78, bytes: sp78Bytes[...]) == 10.5)
+
+        // fpe2 大端定点: 12.25 W = 49 (0x0031)
+        let fpe2Bytes: [UInt8] = [0x00, 0x31]
+        #expect(SMCPowerDecoder.decodeValue(type: SMCPowerDecoder.typeFPE2, bytes: fpe2Bytes[...]) == 12.25)
+
+        // 边界合法性过滤
+        #expect(SMCPowerDecoder.normalizedSystemPower(0.01) == nil)
+        #expect(SMCPowerDecoder.normalizedSystemPower(-2.0) == nil)
+        #expect(SMCPowerDecoder.normalizedSystemPower(600.0) == nil)
+        #expect(SMCPowerDecoder.normalizedSystemPower(4.2) == 4.2)
+        #expect(SMCPowerDecoder.normalizedAdapterInputPower(0.0) == 0.0)
+
+        // 硬件 1Hz 累加器差分测试（使用 M5 实测样本：60 秒增量 333,219 mW·s -> 5.55365 W）
+        var tracker = SystemLoadAccumulatorTracker()
+        let baseline = tracker.observe(accumulatedMilliwattSeconds: 813_841_826, count: 136_883, monotonic: 1000)
+        #expect(baseline == nil)
+        let rawAvg1 = tracker.observe(accumulatedMilliwattSeconds: 814_175_045, count: 136_943, monotonic: 1060)
+        let avg1 = try #require(rawAvg1)
+        #expect(abs(avg1 - 5.55365) < 0.001)
+        // 批次未刷新时在新鲜期内保持硬件均瓦
+        let rawHeld = tracker.observe(accumulatedMilliwattSeconds: 814_175_045, count: 136_943, monotonic: 1090)
+        let held = try #require(rawHeld)
+        #expect(abs(held - avg1) < 0.0001)
+        // 超过 120s 过期后不再返回陈旧均瓦
+        let expired = tracker.observe(accumulatedMilliwattSeconds: 814_175_045, count: 136_943, monotonic: 1200)
+        #expect(expired == nil)
+        // 跨长时间休眠（单调时钟跳变远大于 count 步长）拒绝伪造均瓦
+        let sleepJump = tracker.observe(accumulatedMilliwattSeconds: 814_462_985, count: 137_003, monotonic: 5000)
+        #expect(sleepJump == nil)
+        // 计数器重置安全恢复
+        let reset = tracker.observe(accumulatedMilliwattSeconds: 10_000, count: 10, monotonic: 5010)
+        #expect(reset == nil)
+        let rawRecovered = tracker.observe(accumulatedMilliwattSeconds: 250_000, count: 70, monotonic: 5070)
+        let recovered = try #require(rawRecovered)
+        #expect(abs(recovered - 4.0) < 0.001)
     }
 }

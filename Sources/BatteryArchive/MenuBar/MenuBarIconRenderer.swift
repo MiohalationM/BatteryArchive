@@ -107,7 +107,7 @@ struct MenuBarRenderState: Equatable, Sendable {
 }
 
 /// 苹果控制中心级状态栏百分比渲染器：
-/// - 采用 `12pt .medium` 等宽数字，字高、笔画与系统官方电池百分比一致；
+/// - 采用 `13pt .regular` 等宽数字，字高（19px）、笔画与系统状态栏时钟完全一致；
 /// - 基于 CoreText `CTLineGetBoundsWithOptions(.useGlyphPathBounds)` 做像素级光学垂直居中；
 /// - 全状态静态渲染为纯模板 `NSImage`（`isTemplate = true`）交给 `NSStatusBarButton.image`；
 /// - 合盖不休眠时在模板图左侧预留透明圆点槽位，由 `MenuBarClosedLidDotOverlayView` 叠加原生橙色指示点。
@@ -121,11 +121,11 @@ enum MenuBarIconRenderer {
     private static let powerGap: CGFloat = 4.0
 
     private static var percentageFont: NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
+        NSFont.monospacedDigitSystemFont(ofSize: 13.0, weight: .medium)
     }
 
     private static var powerFont: NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
     }
 
     static func renderImage(for state: MenuBarRenderState) -> NSImage {
@@ -258,7 +258,8 @@ enum MenuBarIconRenderer {
 
     private static func drawOpticalCenteredLine(_ line: CTLine, atX x: CGFloat, in ctx: CGContext) {
         let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-        let baselineY = snapHalfPoint((canvasHeight - glyphBounds.height) / 2.0 - glyphBounds.origin.y)
+        // 非翻转坐标系向上 +0.5pt（1px Retina），使数字顶底边精确对齐系统状态栏时钟（y=22..40）
+        let baselineY = snapHalfPoint((canvasHeight - glyphBounds.height) / 2.0 - glyphBounds.origin.y + 0.5)
         ctx.saveGState()
         ctx.textMatrix = .identity
         ctx.textPosition = CGPoint(x: x, y: baselineY)

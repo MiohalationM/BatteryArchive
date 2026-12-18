@@ -212,6 +212,8 @@ final class PowerSampler {
     @ObservationIgnored private var lastMenuBarPowerTenths: Int?
     @ObservationIgnored private var componentGeneration: UInt64 = 0
     @ObservationIgnored private var componentTask: Task<Void, Never>?
+    @ObservationIgnored private var isComponentWarmupPolling = false
+    @ObservationIgnored private var componentWarmupAttempts = 0
     private(set) var cpuPowerAvailable = false
     private(set) var gpuPowerAvailable = false
     private(set) var dramPowerAvailable = false
@@ -232,7 +234,8 @@ final class PowerSampler {
         isDisplayAwake: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) == 0 }
     ) {
         self.dataStore = dataStore
-        self.processEnergyMonitor = processEnergyMonitor ?? ProcessEnergyMonitor()
+        let monitor = processEnergyMonitor ?? ProcessEnergyMonitor()
+        self.processEnergyMonitor = monitor
         self.isDisplayAwake = isDisplayAwake
         self.usageAggregator = UsageTelemetryAggregator(
             measurementEpoch: dataStore.usageMeasurementEpoch
@@ -240,6 +243,19 @@ final class PowerSampler {
         self.helperLifecycle = HelperLifecycleController(ops: SystemHelperLifecycleOps(installer: HelperInstaller(), client: helperClient))
         self.healthHistory = dataStore.healthHistory()
         registerHealthHistoryObserver()
+        if processEnergyMonitor == nil {
+            monitor.shouldProbeSystemProcesses = { [weak self] userTotalWatts, hasUserConsumers in
+                guard let self else { return false }
+                let componentFresh = Date().timeIntervalSince(self.lastComponentPowerAt) <= 30
+                let highCPU = self.helperEnabled && componentFresh && self.cpuPowerAvailable && self.cpuPower >= 2.5
+                let highSystem = self.currentPowerAvailable && self.currentWattage >= 10.0
+                if !hasUserConsumers {
+                    return highCPU || highSystem
+                }
+                // 即使有用户应用上榜，若 CPU 实测远高于用户应用合计（例如 Spotlight 索引吃掉 10W），仍补扫系统进程
+                return highCPU && self.cpuPower >= 4.0 && userTotalWatts < self.cpuPower * 0.45
+            }
+        }
         chargePolicyMonitor.onChange = { [weak self] snapshot, revision in
             guard let self else { return }
             let changed = self.chargePolicySnapshot != snapshot || self.chargePolicyRevision != revision
@@ -651,18 +667,27 @@ final class PowerSampler {
     }
 
     /// 按需高级分项采样：仅在用户开启 Helper、服务处于 enabled、主窗口可见且停留在「功耗」页、
-    /// 且系统/屏幕未休眠时按 10 秒节奏向 Helper 拉取 CPU/GPU/DRAM 读数；
-    /// 其余时间停止轮询，让 Helper 60 秒空闲自退出从而释放 powermetrics CPU 占用。
+    /// 且系统/屏幕未休眠时向 Helper 拉取 CPU/GPU/DRAM 读数；
+    /// 刚进入功耗页尚未拿到新鲜首帧时以 1 秒快查直到首帧落定，随后切回 4 秒稳态；
+    /// 离开功耗页立即停表，让 Helper 60 秒空闲自退出，待机保持 0% CPU。
     private func restartComponentPowerTimer(sampleImmediately: Bool) {
         stopComponentPowerTimer()
         guard shouldPollComponentPower else { return }
+        let needsWarmup = Date().timeIntervalSince(lastComponentPowerAt) > 15
+        isComponentWarmupPolling = needsWarmup
+        componentWarmupAttempts = 0
         if sampleImmediately { sampleComponentPower() }
+        scheduleComponentPowerTimer(interval: needsWarmup ? SamplingCadence.componentPowerWarmupRetryInterval : SamplingCadence.componentPowerInterval)
+    }
 
+    private func scheduleComponentPowerTimer(interval: TimeInterval) {
+        componentPowerTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
+        let leewayMs = interval <= 1.5 ? 150 : 500
         timer.schedule(
-            deadline: .now() + SamplingCadence.componentPowerInterval,
-            repeating: SamplingCadence.componentPowerInterval,
-            leeway: .seconds(1)
+            deadline: .now() + interval,
+            repeating: interval,
+            leeway: .milliseconds(leewayMs)
         )
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
@@ -678,6 +703,8 @@ final class PowerSampler {
         componentTask?.cancel()
         componentTask = nil
         isComponentPowerSampleInFlight = false
+        isComponentWarmupPolling = false
+        componentWarmupAttempts = 0
         componentPowerTimer?.cancel()
         componentPowerTimer = nil
     }
@@ -699,7 +726,21 @@ final class PowerSampler {
                 guard generation == self.componentGeneration, !Task.isCancelled,
                       self.shouldPollComponentPower else { return }
                 let age = Date().timeIntervalSince(component.receivedAt)
-                guard age >= -2, age <= 30 else { self.clearComponentReadings(); return }
+                guard age >= -2, age <= 30 else {
+                    self.clearComponentReadings()
+                    if self.isComponentWarmupPolling {
+                        self.componentWarmupAttempts += 1
+                        if self.componentWarmupAttempts >= 15 {
+                            self.isComponentWarmupPolling = false
+                            self.scheduleComponentPowerTimer(interval: SamplingCadence.componentPowerInterval)
+                        }
+                    }
+                    return
+                }
+                if self.isComponentWarmupPolling {
+                    self.isComponentWarmupPolling = false
+                    self.scheduleComponentPowerTimer(interval: SamplingCadence.componentPowerInterval)
+                }
                 if self.componentPowerError != nil { self.componentPowerError = nil }
                 if self.lastComponentPowerAt != component.receivedAt { self.lastComponentPowerAt = component.receivedAt }
                 let cpuAvail = component.cpu != nil
@@ -740,6 +781,7 @@ final class PowerSampler {
         usageAggregator.sleep(at: now, monotonicTime: monotonic)
         publishUsage(at: now, force: true)
         // 睡眠期间连续量立即截断，不得把睡前功率延伸进睡眠窗口
+        reader.resetPowerAccumulators()
         aggregator.truncateContinuity(at: now, monotonicTime: monotonic)
         drainCompletedAggregatesIntoRecent()
         onSystemWillSleep?()
@@ -1206,11 +1248,14 @@ final class PowerSampler {
         let readAt = reading.readAt
         let inputAvailable = reading.resolvedExternalConnected == true
             && info?.adapterInputPowerAvailable == true
+        let resolvedInputSource = provenance.inputPowerSource != .unavailable
+            ? provenance.inputPowerSource
+            : .telemetrySystemInput
         var inputChanged = false
         if let updated = updatedMetric(
             inputPowerMetric,
             value: inputAvailable ? info?.adapterInputPower : nil,
-            source: inputAvailable ? .telemetrySystemInput : .unavailable,
+            source: inputAvailable ? resolvedInputSource : .unavailable,
             readAt: readAt
         ) {
             inputPowerMetric = updated
