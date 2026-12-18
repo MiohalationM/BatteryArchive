@@ -114,7 +114,7 @@ struct AdapterHandshakeDetails: Equatable, Sendable {
         return AdapterPowerOption(
             voltageMillivolts: mv,
             maxCurrentMilliamps: ma,
-            maxPowerMilliwatts: Int((Double(mv) * Double(ma) / 1_000.0).rounded()),
+            maxPowerMilliwatts: 0,
             isPPS: isPPS,
             isActive: true
         ).compactVoltageCurrentLabel

@@ -253,6 +253,46 @@ import Testing
     }
 
     @MainActor
+    @Test func processRefreshBurstUsesOneCaptureAndActiveMonitorCanDeallocate() async throws {
+        final class Probe: @unchecked Sendable {
+            let lock = NSLock()
+            private var count = 0
+            private var time = 0.0
+            func capture() -> [ProcessEnergySample] {
+                lock.withLock { count += 1 }
+                return []
+            }
+            var calls: Int { lock.withLock { count } }
+            var uptime: Double { lock.withLock { time += 1; return time } }
+        }
+        let probe = Probe()
+        var monitor: ProcessEnergyMonitor? = ProcessEnergyMonitor(
+            captureSnapshot: { probe.capture() }, uptimeProvider: { probe.uptime },
+            initialSampleDelay: .seconds(20)
+        )
+        let hasMonitor = { [weak monitor] in monitor != nil }
+        monitor?.setActive(true)
+        for _ in 0..<100 {
+            if probe.calls >= 2 { break }
+            if probe.calls == 1 { monitor?.refreshNow() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        let previous = probe.calls
+        #expect(previous == 2)
+        for _ in 0..<32 { monitor?.refreshNow() }
+        for _ in 0..<100 where probe.calls == previous {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(probe.calls == previous + 1)
+        monitor = nil
+        for _ in 0..<100 where hasMonitor() {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!hasMonitor())
+    }
+
+    @MainActor
     @Test func processEnergyMonitorRunsStrictlyOnDemandWithPowerPageGating() async throws {
         final class Counter: @unchecked Sendable {
             private let lock = NSLock()

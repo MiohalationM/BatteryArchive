@@ -152,8 +152,10 @@ enum UsageReportQuery {
         if today?.date != start {
             today = nil
         }
-        let merged = UsageDailySummary.merging(stored, live: live, zone: zone)
-        let matching = merged.filter { $0.date == start && $0.timeZoneID == zone }
+        // 弹窗首帧只合并当天的数据，避免为永久保留的每个历史日拼接 ID 和排序。
+        let records = stored.filter { $0.date == start && $0.timeZoneID == zone }
+        let current = live.filter { calendar.isDate($0.start, inSameDayAs: start) }
+        let matching = UsageDailySummary.merging(records, live: current, zone: zone)
         let knownSeconds = matching.reduce(0.0) {
             $0 + $1.screenOnSeconds + $1.screenOffSeconds + $1.onPowerSeconds + $1.sleepSeconds
         }

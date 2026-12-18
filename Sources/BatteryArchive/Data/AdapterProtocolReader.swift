@@ -31,6 +31,10 @@ enum AdapterProtocolReader {
         let maxPowerMW: Int
         let optionClass: String?
         let uuid: String?
+
+        var isValid: Bool {
+            validVoltage(voltageMV) != nil && validCurrent(maxCurrentMA) != nil
+        }
     }
 
     /// 供纯单元测试注入的 `AppleSmartBattery` 侧适配器补充快照。
@@ -69,11 +73,11 @@ enum AdapterProtocolReader {
         )
         let portNumber = port?.portNumber
 
-        let negotiatedMV = positiveInt(port?.winningVoltageMV) ?? positiveInt(battery?.voltageMV)
-        let negotiatedMA = positiveInt(port?.winningCurrentMA) ?? positiveInt(battery?.currentMA)
+        let negotiatedMV = validVoltage(port?.winningVoltageMV) ?? validVoltage(battery?.voltageMV)
+        let negotiatedMA = validCurrent(port?.winningCurrentMA) ?? validCurrent(battery?.currentMA)
 
         let rawOptions: [RawPowerOption]
-        if let portOptions = port?.options, !portOptions.isEmpty {
+        if let portOptions = port?.options, portOptions.contains(where: \.isValid) {
             rawOptions = portOptions
         } else if let hvc = battery?.hvcMenu, !hvc.isEmpty {
             rawOptions = hvc
@@ -82,7 +86,7 @@ enum AdapterProtocolReader {
         }
 
         let isWinningPPS = isProgrammableOptionClass(port?.winningClass)
-        let maxOptionVoltage = rawOptions.map(\.voltageMV).max() ?? 0
+        let maxOptionVoltage = rawOptions.lazy.filter(\.isValid).map(\.voltageMV).max() ?? 0
         let isEPR = (battery?.hasEprPDOs == true)
             || (negotiatedMV ?? 0) > 21_000
             || maxOptionVoltage > 21_000
@@ -101,12 +105,13 @@ enum AdapterProtocolReader {
             winningUUID: port?.winningUUID,
             winningVoltageMV: negotiatedMV,
             winningCurrentMA: negotiatedMA,
-            activeHvcIndex: (port?.options.isEmpty ?? true) ? battery?.activeHvcIndex : nil
+            activeHvcIndex: port?.options.contains(where: \.isValid) == true ? nil : battery?.activeHvcIndex,
+            winningPPS: port?.winningClass == nil ? nil : isWinningPPS
         )
 
         let ratedWatts: Double = {
-            if let bw = battery?.watts, bw > 0 { return bw }
-            if let mw = port?.winningPowerMW, mw > 0 { return Double(mw) / 1_000.0 }
+            if let bw = battery?.watts, bw > 0, bw <= 500 { return bw }
+            if let mw = port?.winningPowerMW, (1...500_000).contains(mw) { return Double(mw) / 1_000.0 }
             if let mv = negotiatedMV, let ma = negotiatedMA {
                 return Double(mv) * Double(ma) / 1_000_000.0
             }
@@ -225,59 +230,48 @@ enum AdapterProtocolReader {
         winningUUID: String?,
         winningVoltageMV: Int?,
         winningCurrentMA: Int?,
-        activeHvcIndex: Int?
+        activeHvcIndex: Int?,
+        winningPPS: Bool? = nil
     ) -> [AdapterPowerOption] {
-        guard !rawOptions.isEmpty else { return [] }
-
-        var matchedAny = false
-        var deduplicated: [String: AdapterPowerOption] = [:]
-
-        for (index, raw) in rawOptions.enumerated() {
-            guard raw.voltageMV > 0, raw.maxCurrentMA > 0 else { continue }
-            let isPPS = isProgrammableOptionClass(raw.optionClass)
-            let isActive: Bool
-            if let winningUUID, let uuid = raw.uuid, !winningUUID.isEmpty {
-                isActive = (uuid == winningUUID)
-            } else if let activeHvcIndex {
-                isActive = (index == activeHvcIndex)
-            } else if let wv = winningVoltageMV, let wa = winningCurrentMA {
-                isActive = (raw.voltageMV == wv && raw.maxCurrentMA == wa)
-            } else {
-                isActive = false
+        // 先在整张表内选出唯一胜出项。缺 UUID 的同电压档位不能抢占已命中的 UUID。
+        let candidates = rawOptions.indices.filter { rawOptions[$0].isValid }
+        let winner: Int? = {
+            if let uuid = winningUUID, !uuid.isEmpty,
+               let match = candidates.first(where: { rawOptions[$0].uuid == uuid }) {
+                return match
             }
-            if isActive { matchedAny = true }
+            if let activeHvcIndex, candidates.contains(activeHvcIndex) { return activeHvcIndex }
+            guard let voltage = validVoltage(winningVoltageMV) else { return nil }
+            let current = validCurrent(winningCurrentMA)
+            let matches = candidates.filter { rawOptions[$0].voltageMV == voltage }
+            return matches.min { lhs, rhs in
+                let a = rawOptions[lhs], b = rawOptions[rhs]
+                if let winningPPS {
+                    let aMatches = isProgrammableOptionClass(a.optionClass) == winningPPS
+                    let bMatches = isProgrammableOptionClass(b.optionClass) == winningPPS
+                    if aMatches != bMatches { return aMatches }
+                }
+                if let current {
+                    return abs(a.maxCurrentMA - current) < abs(b.maxCurrentMA - current)
+                }
+                return a.maxCurrentMA > b.maxCurrentMA
+            }
+        }()
 
+        var deduplicated: [String: AdapterPowerOption] = [:]
+        for index in candidates {
+            let raw = rawOptions[index]
             let option = AdapterPowerOption(
                 voltageMillivolts: raw.voltageMV,
                 maxCurrentMilliamps: raw.maxCurrentMA,
-                maxPowerMilliwatts: raw.maxPowerMW > 0
+                maxPowerMilliwatts: (1...500_000).contains(raw.maxPowerMW)
                     ? raw.maxPowerMW
-                    : Int((Double(raw.voltageMV) * Double(raw.maxCurrentMA) / 1_000.0).rounded()),
-                isPPS: isPPS,
-                isActive: isActive
+                    : (raw.voltageMV * raw.maxCurrentMA + 500) / 1_000,
+                isPPS: isProgrammableOptionClass(raw.optionClass),
+                isActive: index == winner
             )
-            if let existing = deduplicated[option.id] {
-                if option.isActive && !existing.isActive {
-                    deduplicated[option.id] = option
-                }
-            } else {
+            if option.isActive || deduplicated[option.id] == nil {
                 deduplicated[option.id] = option
-            }
-        }
-
-        // 若按精确电流未命中（例如充电头上报电流微差），回退按电压匹配最接近的当前档位
-        if !matchedAny, let wv = winningVoltageMV {
-            if let best = deduplicated.values
-                .filter({ $0.voltageMillivolts == wv })
-                .max(by: { $0.maxCurrentMilliamps < $1.maxCurrentMilliamps })
-            {
-                deduplicated[best.id] = AdapterPowerOption(
-                    voltageMillivolts: best.voltageMillivolts,
-                    maxCurrentMilliamps: best.maxCurrentMilliamps,
-                    maxPowerMilliwatts: best.maxPowerMilliwatts,
-                    isPPS: best.isPPS,
-                    isActive: true
-                )
             }
         }
 
@@ -297,9 +291,13 @@ enum AdapterProtocolReader {
         return lower.contains("programmable") || lower.contains("pps") || lower.contains("apdo")
     }
 
-    private static func positiveInt(_ value: Int?) -> Int? {
-        guard let value, value > 0 else { return nil }
-        return value
+    // 拒绝硬件哨兵，保证后续 mV × mA 的整数换算不会溢出。
+    private static func validVoltage(_ value: Int?) -> Int? {
+        value.flatMap { (1...60_000).contains($0) ? $0 : nil }
+    }
+
+    private static func validCurrent(_ value: Int?) -> Int? {
+        value.flatMap { (1...10_000).contains($0) ? $0 : nil }
     }
 
     // MARK: - IORegistry 遍历读取（零特权）
@@ -321,12 +319,10 @@ enum AdapterProtocolReader {
         defer { IOObjectRelease(iterator) }
 
         var winningDict: [String: Any]?
-        var entry = IOIteratorNext(iterator)
-        while entry != 0 {
-            defer {
-                IOObjectRelease(entry)
-                entry = IOIteratorNext(iterator)
-            }
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { break }
+            defer { IOObjectRelease(entry) }
             guard let props = readProperties(entry),
                   props["WinningPowerSourceOption"] is [String: Any]
             else { continue }
@@ -396,12 +392,10 @@ enum AdapterProtocolReader {
         }
         defer { IOObjectRelease(iterator) }
 
-        var entry = IOIteratorNext(iterator)
-        while entry != 0 {
-            defer {
-                IOObjectRelease(entry)
-                entry = IOIteratorNext(iterator)
-            }
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { break }
+            defer { IOObjectRelease(entry) }
             guard let props = readProperties(entry),
                   let portType = intValue(props["ParentBuiltInPortType"]) ?? intValue(props["ParentPortType"]),
                   let portNumber = intValue(props["ParentBuiltInPortNumber"]) ?? intValue(props["ParentPortNumber"]),
@@ -425,12 +419,10 @@ enum AdapterProtocolReader {
         }
         defer { IOObjectRelease(iterator) }
 
-        var entry = IOIteratorNext(iterator)
-        while entry != 0 {
-            defer {
-                IOObjectRelease(entry)
-                entry = IOIteratorNext(iterator)
-            }
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { break }
+            defer { IOObjectRelease(entry) }
             guard let props = readProperties(entry),
                   let portType = intValue(props["ParentBuiltInPortType"]) ?? intValue(props["ParentPortType"]),
                   let portNumber = intValue(props["ParentBuiltInPortNumber"]) ?? intValue(props["ParentPortNumber"]),
@@ -471,15 +463,12 @@ enum AdapterProtocolReader {
             ?? intValue(adapterDict?["Amperage"])
         let description = adapterDict?["Description"] as? String
         let activeHvcIndex = intValue(adapterDict?["UsbHvcHvcIndex"])
-        let hvcMenu = (adapterDict?["UsbHvcMenu"] as? [[String: Any]] ?? []).compactMap { dict -> RawPowerOption? in
-            guard let mv = intValue(dict["MaxVoltage"]),
-                  let ma = intValue(dict["MaxCurrent"]),
-                  mv > 0, ma > 0
-            else { return nil }
-            return RawPowerOption(
-                voltageMV: mv,
-                maxCurrentMA: ma,
-                maxPowerMW: Int((Double(mv) * Double(ma) / 1_000.0).rounded()),
+        // 保留原下标，避免无效条目被提前删除后 UsbHvcHvcIndex 指向另一档。
+        let hvcMenu = (adapterDict?["UsbHvcMenu"] as? [[String: Any]] ?? []).map { dict in
+            RawPowerOption(
+                voltageMV: intValue(dict["MaxVoltage"]) ?? 0,
+                maxCurrentMA: intValue(dict["MaxCurrent"]) ?? 0,
+                maxPowerMW: 0,
                 optionClass: nil,
                 uuid: nil
             )

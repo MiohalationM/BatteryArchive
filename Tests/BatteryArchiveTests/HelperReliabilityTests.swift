@@ -13,6 +13,22 @@ import TelemetryCore
         return data
     }
 
+    @Test func leaseRenewalsKeepHelperAliveWithoutKeepingPowerMetricsRunning() {
+        var activity = HelperActivity(startedAt: 100)
+        activity.recordRequest(at: 105, componentPower: false)
+        #expect(!activity.needsComponentPower(at: 106))
+        activity.recordRequest(at: 110, componentPower: true)
+        for tick in stride(from: 120, through: 240, by: 10) {
+            activity.recordRequest(at: Double(tick), componentPower: false)
+            #expect(activity.needsComponentPower(at: Double(tick)) == (tick < 170))
+            #expect(!activity.isIdle(at: Double(tick)))
+        }
+        activity.recordRequest(at: 245, componentPower: true)
+        #expect(activity.needsComponentPower(at: 246))
+        #expect(!activity.isIdle(at: 364))
+        #expect(activity.isIdle(at: 365))
+    }
+
     @Test func commitsOnlyCompleteFramesAcrossEveryByteBoundary() throws {
         var parser = PowerMetricsStream()
         let data = try packet(["cpu_power": 1200, "gpu_power": 0])

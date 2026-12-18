@@ -160,7 +160,7 @@ enum RuntimeEstimator {
             let totalWeight = a.confidence + b.confidence
             guard totalWeight > 0 else { return nil }
             let fusedRate = (a.ratePercentPerHour * a.confidence + b.ratePercentPerHour * b.confidence) / totalWeight
-            guard fusedRate.isFinite, fusedRate > 0 else { return nil }
+            guard fusedRate.isFinite, fusedRate > 0, input.currentLevel / fusedRate <= 72 else { return nil }
             let minRate = min(a.ratePercentPerHour, b.ratePercentPerHour)
             let maxRate = max(a.ratePercentPerHour, b.ratePercentPerHour)
             let ratio = maxRate / max(1e-9, minRate)
@@ -203,6 +203,8 @@ enum RuntimeEstimator {
         guard evidence.ratePercentPerHour > 0 else { return nil }
         var result = evidence
         result.valueHours = level / evidence.ratePercentPerHour
+        // 与系统估算、充电估算一致，拒绝接近零的功耗导致的不可信长时预估。
+        guard result.valueHours.isFinite, result.valueHours <= 72 else { return nil }
         return result
     }
 
@@ -244,6 +246,10 @@ enum RuntimeEstimator {
         var dedupByWindow: [Date: MinuteAggregate] = [:]
         for item in input.minuteAggregates
         where item.windowStart >= cutoff && item.windowStart.addingTimeInterval(60) <= input.now {
+            guard item.batteryDischargeSeconds.isFinite,
+                  (0...60.001).contains(item.batteryDischargeSeconds),
+                  item.batteryDischargeWh.isFinite, item.batteryDischargeWh >= 0,
+                  item.batteryDischargeWh <= 500 * item.batteryDischargeSeconds / 3600 else { continue }
             if let existing = dedupByWindow[item.windowStart],
                existing.batteryDischargeSeconds >= item.batteryDischargeSeconds {
                 continue
@@ -418,6 +424,10 @@ enum RuntimeEstimator {
         var dedupByWindow: [Date: MinuteAggregate] = [:]
         for item in input.minuteAggregates
         where item.windowStart >= cutoff && item.windowStart.addingTimeInterval(60) <= input.now {
+            guard item.batteryChargeSeconds.isFinite,
+                  (0...60.001).contains(item.batteryChargeSeconds),
+                  item.batteryChargeWh.isFinite, item.batteryChargeWh >= 0,
+                  item.batteryChargeWh <= 500 * item.batteryChargeSeconds / 3600 else { continue }
             if let existing = dedupByWindow[item.windowStart],
                existing.batteryChargeSeconds >= item.batteryChargeSeconds {
                 continue

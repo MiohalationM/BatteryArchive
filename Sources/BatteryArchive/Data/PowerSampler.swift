@@ -24,13 +24,15 @@ import CoreGraphics
 @MainActor
 @Observable
 final class PowerSampler {
-    @ObservationIgnored private let reader = BatteryReader()
+    @ObservationIgnored private let reader: BatteryReader
+    @ObservationIgnored private let readBase: () -> BatteryReader.BatteryReading?
+    @ObservationIgnored private var lastReading: BatteryReader.BatteryReading?
     @ObservationIgnored private let dataStore: DataStore
     @ObservationIgnored private var usageAggregator: UsageTelemetryAggregator
     @ObservationIgnored private var usageScreenOn: Bool?
     @ObservationIgnored private var lastUsagePublishMinute: Int?
     @ObservationIgnored private var lastUsageExternal: Bool?
-    @ObservationIgnored private let sleepWatcher = SleepWatcher()
+    @ObservationIgnored private let sleepWatcher: SleepWatcher
     @ObservationIgnored private let chargePolicyMonitor = ChargePolicyMonitor()
     @ObservationIgnored private var dispatchTimer: DispatchSourceTimer?
     @ObservationIgnored private var componentPowerTimer: DispatchSourceTimer?
@@ -39,14 +41,9 @@ final class PowerSampler {
     @ObservationIgnored private var liveReadingDemand = LiveReadingDemand()
 
     // MARK: 系统事件源
-    @ObservationIgnored private var powerSourceRunLoopSource: CFRunLoopSource?
-    /// IOPS 回调 C context 的清理句柄。box 由 CFRunLoopSource 的 context 以
-    /// passRetained 持有（与 sampler 生命周期解耦，未配对 stop 释放后回调经
-    /// 弱引用安全返回）；unregister/deinit 必须配对 release，防止泄漏或悬挂。
-    /// nonisolated(unsafe)：deinit（非隔离上下文）需要兜底读取该句柄——
-    /// 对象销毁时不存在并发访问，模式安全；正常读写均在 MainActor。
-    @ObservationIgnored nonisolated(unsafe) private var iopsSourceCleanup: IOPSSourceCleanup?
-    @ObservationIgnored nonisolated(unsafe) private var healthHistoryObserver: NSObjectProtocol?
+    /// IOPS 注册和注销都在主线程执行。C 回调的弱引用盒子随 source 一同释放。
+    @ObservationIgnored private var powerSourceRegistration: (source: CFRunLoopSource, context: UnsafeMutableRawPointer)?
+    @ObservationIgnored private var healthHistoryObserver: NSObjectProtocol?
     @ObservationIgnored private var systemEventObservers: [NSObjectProtocol] = []
     enum SurfaceRefreshDecision: Equatable, Sendable {
         case sampleImmediately
@@ -56,6 +53,12 @@ final class PowerSampler {
 
     nonisolated static let freshReadingMaxAge: TimeInterval = 20
     nonisolated static let surfaceRefreshDedupInterval: TimeInterval = 1.5
+
+    /// 抖动门限只适用于连续有效的非零读数。首次读数、恢复和零值切换始终采用新值。
+    private static func shouldPublishPower(_ incoming: Double, current: Double, wasAvailable: Bool) -> Bool {
+        guard incoming != current else { return false }
+        return !wasAvailable || incoming == 0 || current == 0 || abs(incoming - current) >= 0.1 - 1e-9
+    }
 
     /// 分项功耗发布门控：
     /// 避免初值 0.0W 时 0.05~0.099W 的真实 GPU/CPU 低功耗读数被 0.1W 死区锁死在 0.0W；
@@ -255,9 +258,15 @@ final class PowerSampler {
     init(
         dataStore: DataStore = .shared,
         processEnergyMonitor: ProcessEnergyMonitor? = nil,
+        sleepWatcher: SleepWatcher = SleepWatcher(),
+        readBase: (() -> BatteryReader.BatteryReading?)? = nil,
         isDisplayAwake: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) == 0 }
     ) {
         self.dataStore = dataStore
+        self.sleepWatcher = sleepWatcher
+        let reader = BatteryReader()
+        self.reader = reader
+        self.readBase = readBase ?? reader.readBatteryReading
         let monitor = processEnergyMonitor ?? ProcessEnergyMonitor()
         self.processEnergyMonitor = monitor
         self.isDisplayAwake = isDisplayAwake
@@ -285,7 +294,7 @@ final class PowerSampler {
             let changed = self.chargePolicySnapshot != snapshot || self.chargePolicyRevision != revision
             if self.chargePolicySnapshot != snapshot { self.chargePolicySnapshot = snapshot }
             if self.chargePolicyRevision != revision { self.chargePolicyRevision = revision }
-            if self.isStarted, changed { self.recalculateEstimates() }
+            if self.isStarted, !self.isSleeping, changed { self.recalculateEstimates() }
         }
     }
 
@@ -302,7 +311,9 @@ final class PowerSampler {
         lastUsagePublishMinute = nil
         lastUsageExternal = nil
 
-        let reading = reader.readBatteryReading()
+        aggregator = WindowTelemetryAggregator()
+        recentAggregates.removeAll()
+        lastReading = nil
         hasEstablishedInitialContinuity = false
         estimateStateSince = Date()
 
@@ -326,13 +337,10 @@ final class PowerSampler {
 
         registerSystemEventSources()
 
-        if let reading {
-            applyBaseReading(reading)
-        }
-        sampleStorage()
-        // 启动策略监视器并拉取目标（独立于 5 秒基础采样，后台执行且最多一个进程）
+        // 首次读取同时用于 UI、历史与策略刷新，避免重复访问 IOKit。
         chargePolicyMonitor.start()
-        chargePolicyMonitor.refreshIfNeeded()
+        sampleStorage()
+        if lastReading == nil { chargePolicyMonitor.refreshIfNeeded() }
 
         // 健康口径：先以 IORegistry 容量比作为「估算」回退占位（明确标注），
         // 随后后台读取 macOS 系统报告值（首选口径）覆盖；不因容量比>0 而跳过。
@@ -356,18 +364,19 @@ final class PowerSampler {
             }
         }
 
-        // 存储定时器（Timer + target/selector 在主 RunLoop 触发，无隔离问题）
-        let st = Timer(timeInterval: SamplingCadence.historyInterval, target: self, selector: #selector(fireStorage), userInfo: nil, repeats: true)
+        // RunLoop 会持有重复定时器。闭包只弱持有采样器，确保未显式 stop 时也能释放。
+        let st = Timer(timeInterval: SamplingCadence.historyInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleStorage() }
+        }
         RunLoop.main.add(st, forMode: .common)
         storageTimer = st
 
-        let policyTimer = Timer(
-            timeInterval: ChargePolicyMonitor.fallbackRefreshInterval,
-            target: self,
-            selector: #selector(fireChargePolicyRefresh),
-            userInfo: nil,
-            repeats: true
-        )
+        let policyTimer = Timer(timeInterval: ChargePolicyMonitor.fallbackRefreshInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isStarted, !self.isSleeping else { return }
+                self.chargePolicyMonitor.refreshIfNeeded()
+            }
+        }
         RunLoop.main.add(policyTimer, forMode: .common)
         chargePolicyTimer = policyTimer
 
@@ -404,19 +413,16 @@ final class PowerSampler {
         chargePolicyTimer = nil
         chargePolicyMonitor.stop()
         invalidateChargingObservationContinuity()
+        persistCompletedBeforePause()
         sleepWatcher.stop()
         unregisterSystemEventSources()
         unregisterHealthHistoryObserver()
     }
 
-    deinit {
-        // 未配对 stop() 释放的兜底：source 与 context 持有的盒子已与实例解耦
-        // （回调经弱引用安全返回），但 RunLoop source 会泄漏；调度到主队列
-        // 完成最后一次配对清理，不引用实例自身。
-        iopsSourceCleanup?.scheduleCleanupOnMain()
-        if let observer = healthHistoryObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+    isolated deinit {
+        stop()
+        // 健康档案观察者在 init 就已注册，即使从未启动也要移除。
+        unregisterHealthHistoryObserver()
     }
 
     // MARK: - 系统事件（IOPS / 低电量模式 / 热压力）
@@ -439,8 +445,7 @@ final class PowerSampler {
         }
         if let source = IOPSNotificationCreateRunLoopSource(callback, context)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            powerSourceRunLoopSource = source
-            iopsSourceCleanup = IOPSSourceCleanup(source: source, context: context)
+            powerSourceRegistration = (source, context)
         } else {
             Unmanaged<WeakSamplerBox>.fromOpaque(context).release()
         }
@@ -463,15 +468,12 @@ final class PowerSampler {
     }
 
     private func unregisterSystemEventSources() {
-        if let source = powerSourceRunLoopSource {
+        if let (source, context) = powerSourceRegistration {
             CFRunLoopSourceInvalidate(source)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            powerSourceRunLoopSource = nil
+            powerSourceRegistration = nil
+            Unmanaged<WeakSamplerBox>.fromOpaque(context).release()
         }
-        // 配对释放 context 持有的盒子，防止泄漏；清理后回调（若仍到达）经
-        // 弱引用空安全返回
-        iopsSourceCleanup?.cleanupNow()
-        iopsSourceCleanup = nil
         for observer in systemEventObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -534,9 +536,9 @@ final class PowerSampler {
         hasRetriedTransientSourceMismatch = true
         pendingTransientReconcileTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.pendingTransientReconcileTask = nil
-            guard !Task.isCancelled, self.isStarted, !self.isSleeping, !self.currentSourceKnown else { return }
+            guard self.isStarted, !self.isSleeping, !self.currentSourceKnown else { return }
             self.sampleUI()
         }
     }
@@ -587,7 +589,11 @@ final class PowerSampler {
         guard isStarted else { return }
 
         if oldInterval != newInterval {
-            restartTimer(sampleImmediately: false)
+            // 最后一帧前台读数只能保持 10 秒。切到 15 秒后台周期时先按旧节奏衔接一次。
+            let age = lastBaseSampleMonotonic.map { ProcessInfo.processInfo.systemUptime - $0 }
+            restartTimer(firstDelay: SamplingCadence.firstDelay(
+                from: oldInterval, to: newInterval, sampleAge: age
+            ))
         }
 
         if visible {
@@ -621,9 +627,9 @@ final class PowerSampler {
         guard pendingSurfaceRefreshTask == nil else { return }
         pendingSurfaceRefreshTask = Task { @MainActor [weak self] in
             await Task.yield()
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.pendingSurfaceRefreshTask = nil
-            guard !Task.isCancelled, self.isStarted, self.liveReadingDemand.hasVisibleSurface else { return }
+            guard self.isStarted, self.liveReadingDemand.hasVisibleSurface else { return }
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if let last = self.lastBaseSampleMonotonic {
                 let age = nowUptime - last
@@ -690,21 +696,21 @@ final class PowerSampler {
 
     /// 重启基础读数定时器。前台 5 秒、后台 15 秒；间隔是兜底读取尝试频率，
     /// 不代表电池驱动每轮都会发布新值（驱动可能数秒至十余秒才批量发布）。
-    private func restartTimer(sampleImmediately: Bool = false) {
+    private func restartTimer(firstDelay: TimeInterval? = nil) {
         dispatchTimer?.cancel()
         let interval = effectiveRefreshInterval
-        if sampleImmediately { sampleUI() }
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
         let leewayMilliseconds = isForegroundReadingActive ? 500 : 2_000
         timer.schedule(
-            deadline: .now() + interval,
+            deadline: .now() + (firstDelay ?? interval),
             repeating: interval,
             leeway: .milliseconds(leewayMilliseconds)
         )
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
-                self?.sampleUI()
+                guard let self, self.reusableReading == nil else { return }
+                self.sampleUI()
             }
         }
         timer.resume()
@@ -714,7 +720,7 @@ final class PowerSampler {
     /// 按需高级分项采样：仅在用户开启 Helper、服务处于 enabled、主窗口可见且停留在「功耗」页、
     /// 且系统/屏幕未休眠时向 Helper 拉取 CPU/GPU/DRAM 读数；
     /// 刚进入功耗页尚未拿到新鲜首帧时以 1 秒快查直到首帧落定，随后切回 4 秒稳态；
-    /// 离开功耗页立即停表，让 Helper 60 秒空闲自退出，待机保持 0% CPU。
+    /// 离开功耗页立即停表，Helper 在连续 60 秒无分项请求后的空闲检查中停止功耗采集。
     private func restartComponentPowerTimer(sampleImmediately: Bool) {
         stopComponentPowerTimer()
         guard shouldPollComponentPower else { return }
@@ -814,7 +820,7 @@ final class PowerSampler {
     // MARK: - Sleep / Wake
 
     private func handleSleep() {
-        guard isStarted else { return }
+        guard isStarted, !isSleeping else { return }
         let now = Date()
         let monotonic = ProcessInfo.processInfo.systemUptime
         // 睡眠期间没有行为观测：不把睡前充电状态延伸到唤醒后的状态。
@@ -830,8 +836,7 @@ final class PowerSampler {
         publishUsage(at: now, force: true)
         // 睡眠期间连续量立即截断，不得把睡前功率延伸进睡眠窗口
         reader.resetPowerAccumulators()
-        aggregator.truncateContinuity(at: now, monotonicTime: monotonic)
-        drainCompletedAggregatesIntoRecent()
+        persistCompletedBeforePause()
         onSystemWillSleep?()
     }
 
@@ -889,11 +894,22 @@ final class PowerSampler {
 
     // MARK: - 基础读取
 
+    /// 仅周期轮询与定时落盘可以复用同一分钟的新鲜读数。插拔、唤醒和显式刷新始终实读。
+    private var reusableReading: BatteryReader.BatteryReading? {
+        guard let lastReading, let lastBaseSampleMonotonic else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - lastBaseSampleMonotonic
+        let now = Date()
+        guard (0..<Self.surfaceRefreshDedupInterval).contains(age),
+              (0..<Self.surfaceRefreshDedupInterval).contains(now.timeIntervalSince(lastReading.readAt)),
+              WindowTelemetryAggregator.floorToWindow(lastReading.readAt) == WindowTelemetryAggregator.floorToWindow(now)
+        else { return nil }
+        return lastReading
+    }
+
     private func sampleUI() {
-        // stop 后到达的回调/迟到定时器一律不得写状态
-        guard isStarted else { return }
+        guard isStarted, !isSleeping else { return }
         // IOPS 失败不伪造 0%/离电；旧百分比保留，实时遥测必须标记不可用。
-        guard let reading = reader.readBatteryReading() else {
+        guard let reading = readBase() else {
             handleBaseReadingFailure(at: Date())
             return
         }
@@ -979,11 +995,11 @@ final class PowerSampler {
         if ps.level != currentLevel { currentLevel = ps.level; publishedSemanticChange = true }
         if known && ps.isCharging != currentIsCharging { currentIsCharging = ps.isCharging; publishedSemanticChange = true }
         if isPluggedIn != currentExternalConnected { currentExternalConnected = isPluggedIn; publishedSemanticChange = true }
-        if abs(wattage - currentWattage) >= 0.1 - 1e-9 || (wattage == 0 && currentWattage != 0) {
+        if Self.shouldPublishPower(wattage, current: currentWattage, wasAvailable: currentPowerAvailable) {
             currentWattage = wattage
             publishedSemanticChange = true
         }
-        if abs(batteryPower - currentBatteryPower) >= 0.1 - 1e-9 || (batteryPower == 0 && currentBatteryPower != 0) {
+        if Self.shouldPublishPower(batteryPower, current: currentBatteryPower, wasAvailable: currentBatteryPowerAvailable) {
             currentBatteryPower = batteryPower
             publishedSemanticChange = true
         }
@@ -1002,9 +1018,7 @@ final class PowerSampler {
         }
         if (info?.voltage ?? 0) != currentVoltage { currentVoltage = info?.voltage ?? 0; publishedSemanticChange = true }
         if (info?.instantAmperage ?? 0) != currentAmperage { currentAmperage = info?.instantAmperage ?? 0; publishedSemanticChange = true }
-        if abs(adapterInputPower - currentAdapterInputPower) >= 0.1 - 1e-9
-            || (adapterInputPower == 0 && currentAdapterInputPower != 0)
-        {
+        if Self.shouldPublishPower(adapterInputPower, current: currentAdapterInputPower, wasAvailable: currentAdapterInputAvailable) {
             currentAdapterInputPower = adapterInputPower
             publishedSemanticChange = true
         }
@@ -1116,7 +1130,8 @@ final class PowerSampler {
     }
 
     /// 应用一轮成功的基础读取：发布可观察状态、更新质量样本、喂入聚合器。
-    private func applyBaseReading(_ reading: BatteryReader.BatteryReading) {
+    private func applyBaseReading(_ reading: BatteryReader.BatteryReading, storing: Bool = false) {
+        lastReading = reading
         let ps = reading.powerSource
         let info = reading.batteryInfo
         let readAt = reading.readAt
@@ -1241,11 +1256,10 @@ final class PowerSampler {
             }
         }
 
-        // 电源状态切换（插拔/充放转换）是估算的合法重算触发
-        if isPluggedIn != previousExternalConnected || previousCharging != currentIsCharging {
-            recalculateEstimates()
-        } else if Date().timeIntervalSince(lastEstimateRecalcAt) >= Self.estimateRecalcInterval {
-            // 兜底重算节奏：最多每 30 秒一次，绝不扫描全量历史
+        // 恢复已知来源后立即恢复估算。存储路径在并入最新分钟后统一重算。
+        if !storing, known, (!previousSourceKnown || isPluggedIn != previousExternalConnected
+            || previousCharging != currentIsCharging
+            || readAt.timeIntervalSince(lastEstimateRecalcAt) >= Self.estimateRecalcInterval) {
             recalculateEstimates()
         }
         onTelemetryUpdated?()
@@ -1518,19 +1532,11 @@ final class PowerSampler {
         if systemReportedChargeEstimate != nextSystemCharge { systemReportedChargeEstimate = nextSystemCharge }
     }
 
-    @objc private func fireStorage() {
-        guard isStarted else { return }
-        sampleStorage()
-    }
-
-    @objc private func fireChargePolicyRefresh() {
-        guard isStarted else { return }
-        chargePolicyMonitor.refreshIfNeeded()
-    }
-
     /// 读取缺口或睡眠会打断可证明的连续观察。
     private func invalidateChargingObservationContinuity(at date: Date = Date()) {
         estimateStateSince = date
+        lastSystemReportedMinutes = -1
+        lastEstimateRecalcAt = .distantPast
         if dischargeEstimate != nil { dischargeEstimate = nil }
         if chargeEstimate != nil { chargeEstimate = nil }
         if systemReportedEstimate != nil { systemReportedEstimate = nil }
@@ -1565,14 +1571,34 @@ final class PowerSampler {
     }
 
     private func sampleStorage() {
-        // stop 后到达的定时器回调一律不得写 journal 或状态
-        guard isStarted else { return }
-        // 采集失败时跳过这一分钟；伪造 0% 快照比一个明确的数据缺口更有害。
-        guard let reading = reader.readBatteryReading() else {
-            handleBaseReadingFailure(at: Date())
-            return
+        guard isStarted, !isSleeping else { return }
+        let reading: BatteryReader.BatteryReading
+        if let cached = reusableReading {
+            reading = cached
+        } else {
+            guard let fresh = readBase() else {
+                handleBaseReadingFailure(at: Date())
+                return
+            }
+            reading = fresh
+            applyBaseReading(fresh, storing: true)
         }
-        applyBaseReading(reading)
+        persistSnapshots(reading, completedMinutes: aggregator.takeCompletedAggregates())
+        recalculateEstimates()
+        refreshSystemHealthInBackground()
+    }
+
+    /// 睡眠或退出前提交已经完成但尚未到落盘节拍的分钟，不额外采样，也不外推未完成的窗口。
+    private func persistCompletedBeforePause() {
+        let minutes = aggregator.takeCompletedAggregates()
+        if let lastReading, !minutes.isEmpty {
+            persistSnapshots(lastReading, completedMinutes: minutes)
+        }
+        lastReading = nil
+        lastBaseSampleMonotonic = nil
+    }
+
+    private func persistSnapshots(_ reading: BatteryReader.BatteryReading, completedMinutes: [MinuteAggregate]) {
         let ps = reading.powerSource
         let info = reading.batteryInfo
         let isPluggedIn = reading.resolvedExternalConnected
@@ -1586,7 +1612,6 @@ final class PowerSampler {
             systemPowerIsEstimated: info?.systemPowerIsEstimated ?? false,
             externalConnected: isPluggedIn
         )
-        let completedMinutes = aggregator.takeCompletedAggregates()
         // 若定时抖动跨越了多个完整分钟，先把先前错过的完整分钟也独立落盘并入估算缓冲，避免静默丢点。
         if completedMinutes.count > 1 {
             for earlier in completedMinutes.dropLast() {
@@ -1610,13 +1635,6 @@ final class PowerSampler {
             appendRecentAggregates(completedMinutes)
         }
         dataStore.saveSnapshot(snapshot)
-
-        // 新分钟快照是估算的合法重算触发
-        recalculateEstimates()
-
-        // 系统健康的小时级 TTL 刷新：仅一次廉价日期比较，读取在后台执行，
-        // 绝不随 5/15 秒基础采样重复启动 system_profiler。
-        refreshSystemHealthInBackground()
     }
 
     func openBatterySettings() {
@@ -1673,12 +1691,6 @@ final class PowerSampler {
         UserDefaults.standard.set(on, forKey: Self.helperEnabledKey)
     }
 
-    private func drainCompletedAggregatesIntoRecent() {
-        let finished = aggregator.takeCompletedAggregates()
-        guard !finished.isEmpty else { return }
-        appendRecentAggregates(finished)
-    }
-
     private func appendRecentAggregates(_ items: [MinuteAggregate]) {
         recentAggregates.append(contentsOf: items)
         if recentAggregates.count > Self.recentAggregatesLimit {
@@ -1705,30 +1717,5 @@ final class PowerSampler {
     private final class WeakSamplerBox {
         weak var sampler: AnyObject?
         init(_ sampler: AnyObject) { self.sampler = sampler }
-    }
-
-    /// IOPS RunLoop source 与 C context 的配对清理器。
-    /// @unchecked Sendable：仅携带不可变指针；清理动作固定在主队列执行
-    /// （与注册线程一致，CFRunLoopSource 要求在安装它的 RunLoop 线程注销）。
-    private final class IOPSSourceCleanup: @unchecked Sendable {
-        private let source: CFRunLoopSource
-        private let context: UnsafeMutableRawPointer
-
-        init(source: CFRunLoopSource, context: UnsafeMutableRawPointer) {
-            self.source = source
-            self.context = context
-        }
-
-        /// 主线程同步清理（stop() 的正常路径）
-        func cleanupNow() {
-            CFRunLoopSourceInvalidate(source)
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            Unmanaged<WeakSamplerBox>.fromOpaque(context).release()
-        }
-
-        /// deinit 兜底路径：主队列异步清理，不引用已释放的采样器实例
-        func scheduleCleanupOnMain() {
-            DispatchQueue.main.async { self.cleanupNow() }
-        }
     }
 }

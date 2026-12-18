@@ -1346,16 +1346,20 @@ final class SleepControlController {
     /// 供 `AppDelegate.applicationShouldTerminate` 调用的带 2 秒超时兜底退出清理。
     func prepareForTermination(timeout: TimeInterval = 2.0) async {
         guard needsTerminationCleanup else { return }
-        let stopTask = Task { @MainActor [weak self] in
+        // TaskGroup 退出时会等所有子任务结束，取消等待 stopTask.value 的子任务
+        // 无法中断 XPC。两个完成信号共用幂等的 finish，超时后仍允许原清理继续。
+        let (events, completion) = AsyncStream<Void>.makeStream()
+        Task { @MainActor [weak self] in
             await self?.stop(reason: .manual)
+            completion.finish()
         }
-        let timeoutNanos = UInt64(max(0.1, timeout) * 1_000_000_000)
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await stopTask.value }
-            group.addTask { try? await Task.sleep(nanoseconds: timeoutNanos) }
-            await group.next()
-            group.cancelAll()
+        let deadline = Task {
+            try? await Task.sleep(for: .seconds(max(0.1, timeout)))
+            completion.finish()
         }
+        var iterator = events.makeAsyncIterator()
+        _ = await iterator.next()
+        deadline.cancel()
     }
 
     /// 测试钩子：等待所有在途异步事件任务（息屏触发、重连、遥测/睡眠回调）完成，避免测试依赖 `Task.sleep`。

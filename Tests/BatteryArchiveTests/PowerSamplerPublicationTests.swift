@@ -371,4 +371,65 @@ import Testing
         #expect(!PowerSampler.shouldPublishComponentPower(current: 1.21, incoming: 1.23))
         #expect(!PowerSampler.shouldPublishComponentPower(current: 0.02, incoming: 0.03))
     }
+
+    @Test func runningTimersDoNotKeepAbandonedSamplerAlive() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DataStore(directory: directory)
+        var sampler: PowerSampler? = PowerSampler(dataStore: store, readBase: { nil })
+        let abandoned = { [weak sampler] in sampler }
+        defer {
+            abandoned()?.stop()
+            store.flushNow()
+        }
+        sampler?.start()
+        sampler = nil
+        let deadline = ContinuousClock.now + .seconds(2)
+        while abandoned() != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(abandoned() == nil)
+    }
+
+    @Test func startupReadsOnceAndSleepPersistsPendingMinuteWithoutSampling() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DataStore(directory: directory)
+        let watcher = SleepWatcher()
+        let boundary = WindowTelemetryAggregator.floorToWindow(Date())
+        var reads = 0
+        let sampler = PowerSampler(dataStore: store, sleepWatcher: watcher, readBase: {
+            reads += 1
+            return reading(at: boundary.addingTimeInterval(Double(reads - 7) * 10))
+        })
+        sampler.start()
+        #expect(reads == 1)
+        for _ in 0..<6 { sampler.sampleNow() }
+        #expect(store.snapshotCount() == 1)
+        watcher.onSleep?()
+        sampler.sampleNow()
+        #expect(reads == 7)
+        watcher.onSleep?()
+        let minutes = store.allSnapshots().filter { $0.aggregateWindowStart == boundary.addingTimeInterval(-60) }
+        #expect(minutes.count == 1)
+        #expect(minutes.first?.systemCoverage == 1)
+        #expect(abs((minutes.first?.systemPowerAverage ?? 0) - 13) < 1e-8)
+        watcher.onWake?()
+        #expect(reads == 8)
+        sampler.stop()
+        store.flushNow()
+        #expect(DataStore(directory: directory).allSnapshots().filter { $0.aggregateWindowStart == boundary.addingTimeInterval(-60) }.count == 1)
+    }
+
+    @Test func smallPositivePowerPublishesOnFirstReadAndAfterZero() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sampler = PowerSampler(dataStore: DataStore(directory: directory))
+        for watts in [0.08, 0, 0.09] {
+            sampler.publishBaseTelemetry(reading(at: t0, systemPower: watts, batteryPower: watts, inputPower: watts))
+            #expect(sampler.currentBatteryPower == watts)
+            #expect(sampler.currentAdapterInputPower == watts)
+            #expect(sampler.currentWattage == watts)
+        }
+    }
 }

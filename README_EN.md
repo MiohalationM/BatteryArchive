@@ -59,7 +59,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h4>⚡ 1Hz Power Analysis, Thermal State & Top Apps</h4>
+      <h4>⚡ Power Analysis, Thermal State & Top Apps</h4>
       <p>Zero-privilege live system wattage, thermal pressure & throttling risk, 24h trends with sleep shading, on-demand high-energy app attribution, plus optional CPU / GPU / DRAM breakdown.</p>
     </td>
     <td width="50%" valign="top">
@@ -151,7 +151,8 @@ Open-source builds are ad-hoc signed (not notarized by Apple). Allow launch with
 <details>
 <summary>Permissions & local data retention</summary>
 
-- **Zero privilege by default**: Battery status, charger protocol/PDO tiers, 1Hz system wattage, temperature, thermal pressure, high-energy app attribution, and health history require no admin password and install no background service.
+- **Zero privilege by default**: Battery status, charger protocol/PDO tiers, system wattage, temperature, thermal pressure, high-energy app attribution, and health history require no admin password and install no background service.
+- On supported Macs, system power readings come from a 1 Hz hardware sensor. The app polls every 5 seconds while a window or popover is visible and every 15 seconds in the background. Power source changes trigger additional reads. History uses one-minute aggregates.
 - **On-demand helper**: Requested only if you enable **Closed-Lid Mode** or **Advanced Sampling**. Exits automatically when idle and can be removed anytime in **Settings**.
 - **Data retention**: Health history and daily summaries are kept permanently; 5-minute usage details for 30 days; 1-minute power snapshots for 24 hours—all stored locally.
 
@@ -165,6 +166,7 @@ Requires Xcode (Swift 6.2+) with zero third-party dependencies (Apple Silicon & 
 
 ```bash
 swift test                    # Run unit tests
+BA_RUN_BENCHMARKS=1 swift test -c release --filter ArchivePerformanceTests  # Benchmark archive I/O in a temporary directory
 bash scripts/build-app.sh     # Build and sign Release app
 bash scripts/build-dmg.sh     # Package public ad-hoc DMG
 bash scripts/update.sh        # Build, verify, and install to ~/Applications

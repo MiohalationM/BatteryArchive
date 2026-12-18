@@ -19,6 +19,8 @@ final class BatteryHealthStore {
     private var recordsByDay: [String: BatteryHealthRecord] = [:]
     /// 已落盘的每日记录基线，用于判断防抖阈值与 `flushPending()` 补刷
     private var persistedByDay: [String: BatteryHealthRecord] = [:]
+    /// 未改变日记录时，采样热路径复用排序结果。由 DataStore 的串行队列独占。
+    private var sortedRecords: [BatteryHealthRecord]?
     private var redundantLines = 0
     private var needsSeparator = false
     private var loadFailed = false
@@ -124,8 +126,8 @@ final class BatteryHealthStore {
 
         if let persisted = persistedByDay[dayKey], shouldDebounce(existing: persisted, candidate: candidate) {
             // 始终在内存保留最新精确归并结果（如 <0.5°C 的日最高温），避免读取延迟与退出丢失。
-            if existing == nil || Self.hasMeaningfulDifference(existing!, candidate) {
-                recordsByDay[dayKey] = candidate
+            if existing.map({ Self.hasMeaningfulDifference($0, candidate) }) ?? true {
+                updateRecord(candidate)
             }
             return false
         }
@@ -133,7 +135,7 @@ final class BatteryHealthStore {
         guard appendRecord(candidate) else { return false }
 
         let hadPersisted = persistedByDay[dayKey] != nil
-        recordsByDay[dayKey] = candidate
+        updateRecord(candidate)
         persistedByDay[dayKey] = candidate
         if hadPersisted {
             redundantLines += 1
@@ -166,8 +168,21 @@ final class BatteryHealthStore {
         }
     }
 
+    private func updateRecord(_ record: BatteryHealthRecord) {
+        recordsByDay[record.dayKey] = record
+        if let last = sortedRecords?.last, last.dayKey == record.dayKey {
+            let index = recordsByDay.count - 1
+            sortedRecords?[index] = record
+        } else {
+            sortedRecords = nil
+        }
+    }
+
     func allRecords() -> [BatteryHealthRecord] {
-        recordsByDay.values.sorted { $0.dayKey < $1.dayKey }
+        if let sortedRecords { return sortedRecords }
+        let result = recordsByDay.values.sorted { $0.dayKey < $1.dayKey }
+        sortedRecords = result
+        return result
     }
 
     // MARK: - Debounce

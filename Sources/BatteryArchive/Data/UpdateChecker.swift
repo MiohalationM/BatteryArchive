@@ -384,7 +384,8 @@ final class UpdateChecker {
     private let fetcher: any UpdateReleaseFetching
     private let defaults: UserDefaults
     private let nowProvider: @Sendable () -> Date
-    private var inFlightTask: Task<Void, Never>?
+    @ObservationIgnored private var inFlightTask: Task<Void, Never>?
+    @ObservationIgnored private var manualCheckRequested = false
 
     init(
         currentVersionString: String = AppBrand.currentVersion,
@@ -430,15 +431,23 @@ final class UpdateChecker {
 
     func checkForUpdates(userInitiated: Bool = true) async {
         if let existing = inFlightTask {
+            // 手动点击可以复用静默检查的网络请求，但需要显示结果（包括失败和已跳过的版本）。
+            if userInitiated, !manualCheckRequested {
+                manualCheckRequested = true
+                state = .checking
+            }
             await existing.value
             return
         }
 
+        let previousState = state
+        manualCheckRequested = userInitiated
+        if userInitiated { state = .checking }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let previousState = self.state
-            if userInitiated {
-                self.state = .checking
+            defer {
+                self.inFlightTask = nil
+                self.manualCheckRequested = false
             }
             do {
                 let release = try await self.fetcher.fetchLatestRelease()
@@ -447,7 +456,7 @@ final class UpdateChecker {
                 self.defaults.set(checkedAt, forKey: Keys.lastCheckedAt)
 
                 if release.version > self.currentVersion {
-                    if userInitiated, self.skippedVersion == release.version.description {
+                    if self.manualCheckRequested, self.skippedVersion == release.version.description {
                         // 用户主动点击检查时，重新展示先前跳过的新版本，允许重新选择下载或跳过
                         self.clearSkippedVersion()
                     }
@@ -460,13 +469,13 @@ final class UpdateChecker {
                     )
                 }
             } catch let error as UpdateCheckError {
-                if userInitiated {
+                if self.manualCheckRequested {
                     self.state = .failed(error.userMessage, checkedAt: self.nowProvider())
                 } else {
                     self.state = previousState
                 }
             } catch {
-                if userInitiated {
+                if self.manualCheckRequested {
                     self.state = .failed(UpdateCheckError.networkUnavailable.userMessage, checkedAt: self.nowProvider())
                 } else {
                     self.state = previousState
@@ -476,14 +485,13 @@ final class UpdateChecker {
 
         inFlightTask = task
         await task.value
-        inFlightTask = nil
     }
 
     /// 仅在用户主动开启「自动检查更新」且距上次检查已超过 24 小时时执行一次静默检查。
     func checkAutomaticallyIfNeeded() async {
         guard automaticCheckEnabled else { return }
         let now = nowProvider()
-        if let last = lastCheckedAt, now.timeIntervalSince(last) < Self.automaticCheckInterval {
+        if let last = lastCheckedAt, (0..<Self.automaticCheckInterval).contains(now.timeIntervalSince(last)) {
             return
         }
         await checkForUpdates(userInitiated: false)

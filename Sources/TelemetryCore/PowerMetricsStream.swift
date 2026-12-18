@@ -1,6 +1,30 @@
 import Foundation
 import CoreFoundation
 
+/// 合盖续约和版本查询只保活 Helper，本身不构成分项采样需求。时间来自同一个单调时钟。
+public struct HelperActivity: Sendable {
+    private var lastRequest: TimeInterval
+    private var lastComponentRequest: TimeInterval?
+
+    public init(startedAt uptime: TimeInterval) {
+        lastRequest = uptime
+    }
+
+    public mutating func recordRequest(at uptime: TimeInterval, componentPower: Bool) {
+        lastRequest = uptime
+        if componentPower { lastComponentRequest = uptime }
+    }
+
+    public func needsComponentPower(at uptime: TimeInterval) -> Bool {
+        guard let lastComponentRequest else { return false }
+        return (0..<60).contains(uptime - lastComponentRequest)
+    }
+
+    public func isIdle(at uptime: TimeInterval) -> Bool {
+        uptime - lastRequest >= 120
+    }
+}
+
 public struct ComponentPowerFrame: Equatable, Sendable {
     public var cpu: Double?
     public var gpu: Double?

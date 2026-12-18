@@ -103,7 +103,7 @@ struct PowerAnalysisView: View {
             .onChange(of: timeRange) {
                 // 24 小时内最多约 1440 条分钟快照，主线程单趟聚合 <1ms；
                 // 同步算出新视口即可在点击分段按钮的第 1 帧无缝启动 Canvas 对数相机缩放，零起步延迟。
-                computeGeneration &+= 1
+                // 切换范围只更新显示，不取消在途的历史加载。
                 let anchorNow = chartReferenceNow
                 let computed = Self.computeRangeData(
                     from: snapshots,
@@ -145,7 +145,14 @@ struct PowerAnalysisView: View {
         guard !Task.isCancelled, gen == computeGeneration else { return }
         snapshots = loaded
         usageBuckets = storedUsage
-        applyComputed(computed)
+        if range == timeRange {
+            applyComputed(computed)
+        } else {
+            applyComputed(Self.computeRangeData(
+                from: loaded, usageBuckets: storedUsage, liveUsageBuckets: sampler.liveUsageBuckets(),
+                timeRange: timeRange
+            ))
+        }
     }
 
     @MainActor
@@ -183,7 +190,7 @@ struct PowerAnalysisView: View {
         // 口径与 RangeStatistics.systemPowerSummary / overallSystemCoverage 保持严格一致。
         var uniqueSystemByWindow: [Date: BatterySnapshot] = [:]
         var uniqueTempByWindow: [Date: BatterySnapshot] = [:]
-        var bestUsableSystemByWindow: [Date: BatterySnapshot] = [:]
+        var systemMinutes = RangeStatistics.SystemMinutes()
         var bestCoverageByWindow: [Date: Double] = [:]
         var legacyCandidates: [BatterySnapshot] = []
         var hasAggregates = false
@@ -224,19 +231,7 @@ struct PowerAnalysisView: View {
                     bestCoverageByWindow[windowStart] = clampedCov
                 }
 
-                if let coverage = snap.systemCoverage, coverage.isFinite, coverage >= 0.8,
-                   let avg = snap.systemPowerAverage, avg.isFinite,
-                   let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
-                {
-                    if let existing = bestUsableSystemByWindow[windowStart] {
-                        let existingCov = existing.systemCoverage ?? 0
-                        if coverage > existingCov || (coverage == existingCov && snap.timestamp >= existing.timestamp) {
-                            bestUsableSystemByWindow[windowStart] = snap
-                        }
-                    } else {
-                        bestUsableSystemByWindow[windowStart] = snap
-                    }
-                }
+                systemMinutes.include(snap, windowStart: windowStart)
             }
 
             if !hasAggregates,
@@ -297,34 +292,12 @@ struct PowerAnalysisView: View {
             rangeActiveCoverage = 0
         }
 
-        let aggregateStats: PowerRangeStats? = {
-            guard !bestUsableSystemByWindow.isEmpty else { return nil }
-            var totalEnergy = 0.0
-            var effectiveSeconds = 0.0
-            var maxPeak = 0.0
-            var minAvg: Double?
-            for snap in bestUsableSystemByWindow.values {
-                let cov = min(1, max(0, snap.systemCoverage ?? 0))
-                totalEnergy += snap.systemEnergyWh ?? 0
-                effectiveSeconds += cov * 60
-                if let peak = snap.systemPowerPeak, peak.isFinite {
-                    maxPeak = max(maxPeak, peak)
-                }
-                if let avg = snap.systemPowerAverage, avg.isFinite {
-                    minAvg = minAvg.map { min($0, avg) } ?? avg
-                }
-            }
-            let effectiveHours = effectiveSeconds / 3600
-            guard effectiveHours > 0 else { return nil }
-            let averageWatts = totalEnergy / effectiveHours
-            return PowerRangeStats(
-                average: averageWatts,
-                peak: max(maxPeak, averageWatts),
-                low: minAvg,
-                sampleCount: bestUsableSystemByWindow.count,
-                coverage: effectiveSeconds
+        let aggregateStats = systemMinutes.summary.map { summary in
+            PowerRangeStats(
+                average: summary.averageWatts, peak: summary.peakWatts, low: summary.lowWatts,
+                sampleCount: summary.usableMinuteCount, coverage: summary.effectiveSeconds
             )
-        }()
+        }
 
         let legacySnapshots: [BatterySnapshot]
         let legacyStats: PowerRangeStats

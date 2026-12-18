@@ -24,48 +24,58 @@ enum RangeStatistics {
         coverageThreshold: Double = 0.8
     ) -> SystemPowerRangeSummary? {
         guard rangeEnd > rangeStart else { return nil }
-        var bestByWindow: [Date: BatterySnapshot] = [:]
+        var minutes = SystemMinutes()
         for snap in snapshots {
-            guard let windowStart = snap.aggregateWindowStart,
-                  windowStart >= rangeStart, windowStart < rangeEnd,
-                  let coverage = snap.systemCoverage, coverage.isFinite, coverage >= coverageThreshold,
-                  let avg = snap.systemPowerAverage, avg.isFinite,
+            guard let start = snap.aggregateWindowStart, start >= rangeStart, start < rangeEnd else { continue }
+            minutes.include(snap, windowStart: start, coverageThreshold: coverageThreshold)
+        }
+        return minutes.summary
+    }
+
+    /// 概览和功耗页使用同一份分钟筛选、去重和峰值算法。
+    struct SystemMinutes {
+        private var bestByWindow: [Date: BatterySnapshot] = [:]
+
+        mutating func include(_ snap: BatterySnapshot, windowStart: Date, coverageThreshold: Double = 0.8) {
+            guard let coverage = snap.systemCoverage, coverage.isFinite, coverage >= coverageThreshold,
+                  let avg = snap.systemPowerAverage, avg.isFinite, avg >= 0,
                   let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
-            else { continue }
-            if let existing = bestByWindow[windowStart] {
-                let existingCov = existing.systemCoverage ?? 0
-                if coverage < existingCov { continue }
-                if coverage == existingCov, snap.timestamp < existing.timestamp { continue }
-            }
+            else { return }
+            if let existing = bestByWindow[windowStart], let old = existing.systemCoverage,
+               old > coverage || (old == coverage && existing.timestamp > snap.timestamp) { return }
             bestByWindow[windowStart] = snap
         }
-        guard !bestByWindow.isEmpty else { return nil }
 
-        var totalEnergy = 0.0
-        var effectiveSeconds = 0.0
-        var maxPeak = 0.0
-        var minAvg: Double?
-        for snap in bestByWindow.values {
-            let cov = min(1, max(0, snap.systemCoverage ?? 0))
-            totalEnergy += snap.systemEnergyWh ?? 0
-            effectiveSeconds += cov * 60
-            if let peak = snap.systemPowerPeak, peak.isFinite {
-                maxPeak = max(maxPeak, peak)
+        var summary: SystemPowerRangeSummary? {
+            guard !bestByWindow.isEmpty else { return nil }
+
+            var totalEnergy = 0.0
+            var effectiveSeconds = 0.0
+            var maxPeak = 0.0
+            var minAvg: Double?
+            for snap in bestByWindow.values {
+                let cov = min(1, max(0, snap.systemCoverage ?? 0))
+                totalEnergy += snap.systemEnergyWh ?? 0
+                effectiveSeconds += cov * 60
+                if let peak = snap.systemPowerPeak, peak.isFinite {
+                    maxPeak = max(maxPeak, peak)
+                }
+                if let avg = snap.systemPowerAverage, avg.isFinite {
+                    maxPeak = max(maxPeak, avg)
+                    minAvg = minAvg.map { min($0, avg) } ?? avg
+                }
             }
-            if let avg = snap.systemPowerAverage, avg.isFinite {
-                minAvg = minAvg.map { min($0, avg) } ?? avg
-            }
+            let effectiveHours = effectiveSeconds / 3600
+            guard effectiveHours > 0 else { return nil }
+            let averageWatts = totalEnergy / effectiveHours
+            return SystemPowerRangeSummary(
+                averageWatts: averageWatts,
+                peakWatts: max(maxPeak, averageWatts),
+                lowWatts: minAvg,
+                usableMinuteCount: bestByWindow.count,
+                effectiveSeconds: effectiveSeconds
+            )
         }
-        let effectiveHours = effectiveSeconds / 3600
-        guard effectiveHours > 0 else { return nil }
-        let averageWatts = totalEnergy / effectiveHours
-        return SystemPowerRangeSummary(
-            averageWatts: averageWatts,
-            peakWatts: max(maxPeak, averageWatts),
-            lowWatts: minAvg,
-            usableMinuteCount: bestByWindow.count,
-            effectiveSeconds: effectiveSeconds
-        )
     }
 
     /// 所选范围的总覆盖率计算规则：
@@ -105,17 +115,18 @@ enum RangeStatistics {
         rangeEnd: Date,
         coverageThreshold: Double = 0.8
     ) -> Double {
-        var bestByWindow: [Date: (coverage: Double, wh: Double)] = [:]
+        var bestByWindow: [Date: (coverage: Double, timestamp: Date, wh: Double)] = [:]
         for snap in snapshots {
             guard let windowStart = snap.aggregateWindowStart,
                   windowStart >= rangeStart, windowStart < rangeEnd,
                   let coverage = snap.systemCoverage, coverage.isFinite, coverage >= coverageThreshold,
                   let wh = snap.systemEnergyWh, wh.isFinite, wh >= 0
             else { continue }
-            if let existing = bestByWindow[windowStart], existing.coverage >= coverage {
+            if let existing = bestByWindow[windowStart],
+               existing.coverage > coverage || (existing.coverage == coverage && existing.timestamp > snap.timestamp) {
                 continue
             }
-            bestByWindow[windowStart] = (coverage, wh)
+            bestByWindow[windowStart] = (coverage, snap.timestamp, wh)
         }
         return bestByWindow.values.reduce(0.0) { $0 + $1.wh }
     }

@@ -296,6 +296,30 @@ import Testing
         return result
     }
 
+    @Test func oversizedCorruptLineDoesNotShiftOffsetsAndZonesExpireIndependently() throws {
+        let dir = try directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = bucket(at: now.addingTimeInterval(-120))
+        var second = bucket(at: now.addingTimeInterval(-30))
+        second.timeZoneID = "Asia/Shanghai"
+        let journal = dir.appendingPathComponent("usage-history.jsonl")
+        var data = try JSONEncoder().encode(first)
+        data.append(10)
+        data.append(Data(repeating: 65, count: 1_100_000))
+        data.append(10)
+        data.append(try JSONEncoder().encode(second))
+        try data.write(to: journal)
+        let store = UsageHistoryStore(directory: dir, now: now)
+        let interval = DateInterval(start: first.end, end: now)
+        let page = store.read(in: interval, now: now)
+        #expect(page.buckets == [second])
+        #expect(page.availableTimeZones == ["Asia/Shanghai", "GMT"])
+        #expect(page.skippedLines == 1)
+        let later = first.end.addingTimeInterval(UsageHistoryStore.retention)
+        #expect(store.read(in: interval, now: later).availableTimeZones == ["Asia/Shanghai"])
+        #expect(store.read(in: DateInterval(start: now, duration: 0), now: now).buckets.isEmpty)
+    }
+
     @Test func appendIsIdempotentAndJournalDoesNotRewriteEachTime() throws {
         let dir = try directory()
         defer { try? FileManager.default.removeItem(at: dir) }

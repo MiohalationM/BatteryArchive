@@ -93,14 +93,12 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private var processGeneration: UInt64 = 0
     private var isWarmupProcess = false
     /// 单调运行时间（秒）：免疫 NTP / 墙钟跳变导致的空闲计时或冷却期错乱。
-    private var lastRequestUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
-    private let idleTimeout: TimeInterval = 60
+    private var activity = HelperActivity(startedAt: ProcessInfo.processInfo.systemUptime)
     private var idleTimer: DispatchSourceTimer?
     // 启动失败退避：参数无效/二进制异常时避免 1s 重启风暴
     private var processStartedUptime: TimeInterval = 0
     private var failedStarts = 0
     private var cooldownUntilUptime: TimeInterval = 0
-    private let processIdleTimeout: TimeInterval = 120
     /// RunAtLoad 开机清理后若无任何客户端连接，短暂宽限 5 秒后退出，保持零后台常驻。
     private let bootIdleGraceSeconds: TimeInterval = 5
 
@@ -223,7 +221,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
         hasReceivedRequest = true
         connectionLock.unlock()
         powerQueue.async { [self] in
-            lastRequestUptime = ProcessInfo.processInfo.systemUptime
+            activity.recordRequest(at: ProcessInfo.processInfo.systemUptime, componentPower: false)
         }
     }
 
@@ -253,7 +251,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
         hasReceivedRequest = true
         connectionLock.unlock()
         powerQueue.async { [self] in
-            lastRequestUptime = ProcessInfo.processInfo.systemUptime
+            activity.recordRequest(at: ProcessInfo.processInfo.systemUptime, componentPower: true)
             if metricsProcess == nil {
                 startPowermetricsLocked(warmup: latestFrame == nil)
             }
@@ -276,7 +274,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     // MARK: - powermetrics 流式进程管理（以下方法均在 powerQueue 上执行）
 
     /// 首帧采用 1.5 秒单次快采（`-i 1500 -n 1`）让功耗页约 2 秒内出数；
-    /// 随后无缝切入 4 秒稳态流，离开功耗页 60 秒空闲自动停机退出，待机仍为 0 耗电。
+    /// 随后切入 4 秒稳态流。连续 60 秒没有分项请求时，在下一次空闲检查停掉采样进程。
     private func powermetricsArguments(warmup: Bool) -> [String] {
         if warmup {
             return ["--samplers", "cpu_power,gpu_power", "-i", "1500", "-n", "1", "--format", "plist", "-b", "0"]
@@ -336,7 +334,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
                 if wasWarmup && self.latestFrame != nil {
                     // 首帧热身正常退出：不计入失败，保留首帧并立刻切入 4 秒稳态流
                     self.failedStarts = 0
-                    if (exitedAt - self.lastRequestUptime) < self.idleTimeout,
+                    if self.activity.needsComponentPower(at: exitedAt),
                        exitedAt >= self.cooldownUntilUptime {
                         self.startPowermetricsLocked(warmup: false)
                     }
@@ -355,12 +353,12 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
                 } else {
                     self.failedStarts = 0
                 }
-                if (exitedAt - self.lastRequestUptime) < self.idleTimeout,
+                if self.activity.needsComponentPower(at: exitedAt),
                    exitedAt >= self.cooldownUntilUptime {
                     self.powerQueue.asyncAfter(deadline: .now() + 1.0) {
                         let checkUptime = ProcessInfo.processInfo.systemUptime
                         if self.processGeneration == restartGeneration, self.metricsProcess == nil,
-                           (checkUptime - self.lastRequestUptime) < self.idleTimeout,
+                           self.activity.needsComponentPower(at: checkUptime),
                            checkUptime >= self.cooldownUntilUptime {
                             self.startPowermetricsLocked(warmup: false)
                         }
@@ -413,8 +411,8 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: powerQueue)
         timer.schedule(deadline: .now() + 30, repeating: 30)
         timer.setEventHandler { [self] in
-            let idleFor = ProcessInfo.processInfo.systemUptime - lastRequestUptime
-            if let process = metricsProcess, idleFor > idleTimeout {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if let process = metricsProcess, !activity.needsComponentPower(at: uptime) {
                 processGeneration &+= 1
                 stream.reset()
                 latestFrame = nil
@@ -425,7 +423,7 @@ class HelperTool: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
                 process.terminate()
                 return
             }
-            if metricsProcess == nil, idleFor > processIdleTimeout {
+            if metricsProcess == nil, activity.isIdle(at: uptime) {
                 attemptIdleExitLocked(requireNoPriorRequest: false)
             }
         }

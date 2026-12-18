@@ -28,6 +28,13 @@ enum SamplingCadence {
     /// 通知风暴合并窗口（约 100–250ms）
     static let notificationCoalesceWindow: TimeInterval = 0.18
 
+    /// 降频不延长上一帧的有效期。首轮承接原定读取时刻，之后使用新的周期。
+    static func firstDelay(from old: TimeInterval, to new: TimeInterval, sampleAge: TimeInterval?) -> TimeInterval {
+        guard new > old else { return new }
+        guard let age = sampleAge, age.isFinite, age >= 0 else { return old }
+        return max(0, old - age)
+    }
+
     static func effectiveInterval(hasVisibleSurface: Bool) -> TimeInterval {
         hasVisibleSurface ? foregroundInterval : backgroundInterval
     }

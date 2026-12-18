@@ -27,6 +27,8 @@ final class UsageHistoryStore {
     private let encoder = JSONEncoder()
     private var entries: [Entry] = []
     private var ids = Set<String>()
+    private var latestEndByZone: [String: Date] = [:]
+    private var journalReadFailed = false
     private var expiredLines = 0
     private var needsSeparator = false
     private(set) var lastError: String?
@@ -89,12 +91,7 @@ final class UsageHistoryStore {
                     try handle.write(contentsOf: terminated)
                     let entry = Entry(id: bucket.id, start: bucket.start, end: bucket.end,
                                       timeZoneID: bucket.timeZoneID, offset: offset, length: line.count)
-                    if insertionIndex == entries.count {
-                        entries.append(entry)
-                    } else {
-                        entries.insert(entry, at: insertionIndex)
-                    }
-                    ids.insert(bucket.id)
+                    insert(entry, at: insertionIndex)
                     offset += UInt64(terminated.count)
                     dailyStore.include(bucket, allowRecovery: bucket.end > now.addingTimeInterval(-Self.retention))
                 }
@@ -102,7 +99,7 @@ final class UsageHistoryStore {
             // 先维持 30 天 / 10,000 桶内存索引上限，即使日汇总目录不可读也不能跳过裁剪（物理 compact 仍受 canDiscardDetailedHistory 门控）。
             prune(now: now)
             try dailyStore.flush()
-            if expiredLines >= 60, dailyStore.canDiscardDetailedHistory { try compact() }
+            if !journalReadFailed, expiredLines >= 60, dailyStore.canDiscardDetailedHistory { try compact() }
             lastError = rejectedOverlap ? L("使用记录时间重叠，已跳过重叠区间并保存其余记录") : nil
         } catch {
             lastError = Lf("使用记录未能完整保存：%@", error.localizedDescription)
@@ -111,21 +108,24 @@ final class UsageHistoryStore {
 
     func read(in interval: DateInterval, now: Date = Date()) -> UsageHistoryPage {
         let cutoff = now.addingTimeInterval(-Self.retention)
-        let available = Set(entries.filter { $0.end > cutoff }.map(\.timeZoneID)).sorted()
+        let available = latestEndByZone.compactMap { $0.value > cutoff ? $0.key : nil }.sorted()
         var page = UsageHistoryPage(availableTimeZones: available, error: lastError ?? dailyStore.loadError,
                                    skippedLines: skippedLines)
-        let selected = entries.filter {
-            $0.end > cutoff && $0.end > interval.start && $0.start < interval.end
-        }
-        guard !selected.isEmpty else { return page }
+        let start = max(cutoff, interval.start)
+        guard interval.end > start else { return page }
+        let first = firstIndexEnding(after: start)
+        guard first < entries.count, entries[first].start < interval.end else { return page }
         do {
             let handle = try FileHandle(forReadingFrom: journalURL)
             defer { try? handle.close() }
-            for entry in selected {
+            for entry in entries[first...] {
+                if entry.start >= interval.end { break }
                 try autoreleasepool {
                     try handle.seek(toOffset: entry.offset)
                     guard let data = try handle.read(upToCount: entry.length),
+                          data.count == entry.length,
                           let bucket = try? decoder.decode(UsageBucket.self, from: data),
+                          bucket.id == entry.id, bucket.start == entry.start, bucket.end == entry.end,
                           bucket.isValid else {
                         page.skippedLines += 1
                         return
@@ -149,30 +149,52 @@ final class UsageHistoryStore {
             var pending = Data()
             var offset: UInt64 = 0
             var replayedIntervals: [(start: Date, end: Date)] = []
-            while true {
-                let done: Bool = try autoreleasepool {
-                    guard let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty else {
-                        return true
+            // 单桶最多 64 个区段和 64 个电量点。超长损坏行跳到下一个换行符，
+            // 避免无界缓冲，同时精确保留后续行的物理偏移。
+            let lineLimit = 1_048_576
+            var discardingLine = false
+            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+                autoreleasepool {
+                    var start = chunk.startIndex
+                    while start < chunk.endIndex {
+                        let end = chunk[start...].firstIndex(of: 0x0A) ?? chunk.endIndex
+                        let length = end - start
+                        if !discardingLine, pending.count + length > lineLimit {
+                            discardingLine = true
+                            skippedLines += 1
+                            pending.removeAll()
+                        }
+                        if !discardingLine {
+                            pending.append(contentsOf: chunk[start..<end])
+                        }
+                        offset += UInt64(length)
+                        guard end < chunk.endIndex else { break }
+                        if !discardingLine {
+                            index(line: pending, at: offset - UInt64(pending.count), now: now,
+                                  replayedIntervals: &replayedIntervals)
+                            pending.removeAll(keepingCapacity: true)
+                        }
+                        discardingLine = false
+                        offset += 1
+                        start = end + 1
                     }
-                    pending.append(chunk)
-                    while let newline = pending.firstIndex(of: 0x0A) {
-                        let line = Data(pending[..<newline])
-                        index(line: line, at: offset, now: now, replayedIntervals: &replayedIntervals)
-                        let consumed = pending.distance(from: pending.startIndex, to: newline) + 1
-                        offset += UInt64(consumed)
-                        pending.removeSubrange(pending.startIndex...newline)
-                    }
-                    return false
                 }
-                if done { break }
             }
-            if !pending.isEmpty {
-                // A complete JSON final line is accepted; an interrupted one is skipped.
-                index(line: pending, at: offset, now: now, replayedIntervals: &replayedIntervals)
+            if !pending.isEmpty || discardingLine {
+                if !discardingLine {
+                    index(line: pending, at: offset - UInt64(pending.count), now: now,
+                          replayedIntervals: &replayedIntervals)
+                }
                 needsSeparator = true
             }
+        } catch {
+            journalReadFailed = true
+            needsSeparator = true
+            lastError = Lf("使用历史暂不可读取：%@", error.localizedDescription)
+        }
+        prune(now: now)
+        do {
             try dailyStore.flush()
-            prune(now: now)
         } catch {
             lastError = Lf("使用历史暂不可读取：%@", error.localizedDescription)
         }
@@ -208,14 +230,25 @@ final class UsageHistoryStore {
             skippedLines += 1
             return
         }
-        ids.insert(bucket.id)
         let entry = Entry(id: bucket.id, start: bucket.start, end: bucket.end,
                           timeZoneID: bucket.timeZoneID, offset: offset, length: line.count)
-        if insertionIndex == entries.count {
-            entries.append(entry)
-        } else {
-            entries.insert(entry, at: insertionIndex)
+        insert(entry, at: insertionIndex)
+    }
+
+    private func insert(_ entry: Entry, at index: Int) {
+        entries.insert(entry, at: index)
+        ids.insert(entry.id)
+        latestEndByZone[entry.timeZoneID] = max(latestEndByZone[entry.timeZoneID] ?? entry.end, entry.end)
+    }
+
+    /// 桶按开始时间排序且互不重叠，结束时间也严格递增。
+    private func firstIndexEnding(after date: Date) -> Int {
+        var lo = 0, hi = entries.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if entries[mid].end <= date { lo = mid + 1 } else { hi = mid }
         }
+        return lo
     }
 
     /// 返回 `entries`（按 `(start, end)` 升序且两两不重叠）的合法插入位置；若与任意既有区间重叠则返回 nil。
@@ -279,11 +312,16 @@ final class UsageHistoryStore {
 
     private func prune(now: Date) {
         let cutoff = now.addingTimeInterval(-Self.retention)
-        let retained = entries.filter { $0.end > cutoff }
-        let dropped = entries.count - retained.count + max(0, retained.count - Self.hardCap)
-        entries = Array(retained.suffix(Self.hardCap))
+        let dropped = max(firstIndexEnding(after: cutoff), entries.count - Self.hardCap)
+        guard dropped > 0 else { return }
+        for entry in entries.prefix(dropped) {
+            ids.remove(entry.id)
+            if latestEndByZone[entry.timeZoneID] == entry.end {
+                latestEndByZone.removeValue(forKey: entry.timeZoneID)
+            }
+        }
+        entries.removeFirst(dropped)
         expiredLines += dropped
-        if dropped > 0 { ids = Set(entries.map(\.id)) }
     }
 
     private func compact() throws {

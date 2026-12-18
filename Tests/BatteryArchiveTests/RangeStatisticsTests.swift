@@ -145,6 +145,27 @@ import Testing
         #expect(abs(multiSummary.peakWatts - 18.0) < 1e-9)
         #expect(multiSummary.lowWatts == 6)
     }
+
+    @Test func equalCoverageUsesLatestEnergyAndPeakIncludesMinuteAverages() throws {
+        var old = aggregateSnapshot(windowStart: rangeStart, coverage: 1, energyWh: 0.1)
+        old.systemPowerAverage = 6
+        var newer = old
+        newer.timestamp = rangeStart.addingTimeInterval(40)
+        newer.systemEnergyWh = 0.3
+        newer.systemPowerAverage = 18
+        var next = old
+        next.aggregateWindowStart = rangeStart.addingTimeInterval(60)
+        let end = rangeStart.addingTimeInterval(120)
+        for samples in [[old, newer, next], [next, newer, old]] {
+            let wh = RangeStatistics.trustedSystemEnergyWh(snapshots: samples, rangeStart: rangeStart, rangeEnd: end)
+            let summary = try #require(RangeStatistics.systemPowerSummary(
+                snapshots: samples, rangeStart: rangeStart, rangeEnd: end
+            ))
+            #expect(abs(wh - 0.4) < 1e-9)
+            #expect(abs(summary.averageWatts - 12) < 1e-9)
+            #expect(summary.peakWatts == 18)
+        }
+    }
 }
 
 /// 健康口径选择反例：系统值永远优先；容量比只是估算回退；全缺不可用。

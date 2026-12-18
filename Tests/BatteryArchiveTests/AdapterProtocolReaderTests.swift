@@ -347,4 +347,28 @@ struct AdapterProtocolReaderTests {
         #expect(externalSize.width == 312)
         #expect(abs(externalSize.height - externalBaseSize.height) < 0.5)
     }
+
+    @Test func winningIDOverridesAmbiguousVoltageAndCurrent() {
+        let options: [AdapterProtocolReader.RawPowerOption] = [
+            .init(voltageMV: 9000, maxCurrentMA: 3000, maxPowerMW: 27000, optionClass: nil, uuid: nil),
+            .init(voltageMV: 9000, maxCurrentMA: 3000, maxPowerMW: 27000, optionClass: "PPS", uuid: "win")
+        ]
+        let result = AdapterProtocolReader.normalizeOptions(
+            options, winningUUID: "win", winningVoltageMV: 9000, winningCurrentMA: 3000, activeHvcIndex: nil
+        )
+        #expect(result.filter(\.isActive).map(\.isPPS) == [true])
+    }
+
+    @Test func nearestCurrentWinsAndInvalidVoltageIsIgnored() {
+        let options: [AdapterProtocolReader.RawPowerOption] = [
+            .init(voltageMV: 20000, maxCurrentMA: 2250, maxPowerMW: 0, optionClass: nil, uuid: nil),
+            .init(voltageMV: 20000, maxCurrentMA: 5000, maxPowerMW: 0, optionClass: nil, uuid: nil),
+            .init(voltageMV: Int.max, maxCurrentMA: 5000, maxPowerMW: 10000, optionClass: nil, uuid: nil)
+        ]
+        let result = AdapterProtocolReader.normalizeOptions(
+            options, winningUUID: nil, winningVoltageMV: 20000, winningCurrentMA: 2249, activeHvcIndex: nil
+        )
+        #expect(result.count == 2)
+        #expect(result.filter(\.isActive).map(\.maxPowerMilliwatts) == [45000])
+    }
 }

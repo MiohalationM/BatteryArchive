@@ -11,6 +11,15 @@ import Testing
         #expect(SamplingCadence.backgroundInterval == 15)
     }
 
+    @Test func backgroundHandoffRespectsThePreviousSamplesHoldLimit() {
+        for age: Double in [0, 2.5, 5, 6] {
+            let delay = SamplingCadence.firstDelay(from: 5, to: 15, sampleAge: age)
+            #expect(delay >= 0)
+            #expect(age + delay <= WindowTelemetryAggregator.holdLimit(forExpectedInterval: 5))
+        }
+        #expect(SamplingCadence.firstDelay(from: 15, to: 5, sampleAge: 14) == 5)
+    }
+
     @Test func advancedAndHistoryCadencesRemainIndependent() {
         #expect(SamplingCadence.componentPowerInterval == 4)
         #expect(SamplingCadence.componentPowerWarmupRetryInterval == 1.0)

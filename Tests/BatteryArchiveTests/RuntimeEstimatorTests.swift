@@ -915,4 +915,18 @@ import Testing
             isCharging: false
         ) == now)
     }
+
+    @Test func invalidMinuteCannotInflateEvidenceOrYieldUnboundedRuntime() {
+        var input = RuntimeEstimator.Inputs()
+        input.now = t0.addingTimeInterval(300)
+        input.externalConnected = false
+        input.currentLevel = 80
+        input.fullChargeCapacityMah = 5000
+        input.voltageMV = 12000
+        input.minuteAggregates = dischargeAggregates(watts: 6, minutes: 5)
+        input.minuteAggregates[4].batteryDischargeSeconds = 600
+        #expect(RuntimeEstimator.batteryPowerEvidence(input) == nil)
+        input.minuteAggregates = dischargeAggregates(watts: 0.001, minutes: 5)
+        #expect(RuntimeEstimator.dischargeEstimate(input) == nil)
+    }
 }

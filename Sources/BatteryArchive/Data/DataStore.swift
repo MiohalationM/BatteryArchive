@@ -33,6 +33,7 @@ final class DataStore: @unchecked Sendable {
     private let cachedUsageMeasurementEpoch: UUID
     private var pendingSnapshotSaves = 0
     private var journalNeedsSeparator = false
+    private var journalReadFailed = false
     /// 自上次 compact 以来因保留窗口从内存裁掉、但仍在 journal 文件里的过期行数。
     private var pendingExpiredLines = 0
     /// 过期行累计到该数量才重写 journal（≈1 小时的采样量）
@@ -88,6 +89,7 @@ final class DataStore: @unchecked Sendable {
 
     func load() {
         queue.sync {
+            journalReadFailed = false
             switch loadSnapshotJournal() {
             case .loaded(let journalSnapshots):
                 snapshots = Self.retainedSnapshots(journalSnapshots, now: Date())
@@ -101,8 +103,10 @@ final class DataStore: @unchecked Sendable {
                 pendingExpiredLines = 0
                 rewriteSnapshotJournal()
             case .readFailed:
-                // 磁盘文件存在但临时读取失败时，绝不能以空内容覆盖现有 snapshots.jsonl。
-                snapshots = []
+                // 保留已加载的内存记录。下次完整读取前禁止用不完整的索引压缩原文件。
+                journalReadFailed = true
+                journalNeedsSeparator = true
+                return
             }
             let loadedSnapshots = snapshots
             cacheLock.lock()
@@ -115,39 +119,33 @@ final class DataStore: @unchecked Sendable {
 
     // MARK: - Snapshots
 
-    func saveSnapshot(_ snap: BatterySnapshot) {
-        cacheLock.lock()
-        let cutoff = snap.timestamp.addingTimeInterval(-24 * 3600)
-        let isChronologicalAppend = snap.timestamp.timeIntervalSince1970.isFinite
-            && cachedSnapshots.count < Self.hardCap
-            && (cachedSnapshots.last.map { $0.timestamp <= snap.timestamp } ?? true)
-            && (cachedSnapshots.first.map { $0.timestamp >= cutoff } ?? true)
-        if isChronologicalAppend {
-            cachedSnapshots.append(snap)
+    /// 两份有序缓存共用同一保留规则。迟到的补录不应把较新的记录当成未来数据丢弃。
+    @discardableResult
+    private static func insertSnapshot(_ snap: BatterySnapshot, into records: inout [BatterySnapshot]) -> Int {
+        if let last = records.last, snap.timestamp < last.timestamp {
+            let index = records.firstIndex { $0.timestamp > snap.timestamp } ?? records.endIndex
+            records.insert(snap, at: index)
         } else {
-            cachedSnapshots.append(snap)
-            cachedSnapshots = Self.retainedSnapshots(
-                cachedSnapshots, now: snap.timestamp, hours: 24, maxCount: Self.hardCap
-            )
+            records.append(snap)
         }
+        let cutoff = records[records.count - 1].timestamp.addingTimeInterval(-24 * 3600)
+        var dropped = max(0, records.count - hardCap)
+        while dropped < records.count, records[dropped].timestamp < cutoff { dropped += 1 }
+        if dropped > 0 { records.removeFirst(dropped) }
+        return dropped
+    }
+
+    func saveSnapshot(_ snap: BatterySnapshot) {
+        guard snap.timestamp.timeIntervalSince1970.isFinite else { return }
+        cacheLock.lock()
+        Self.insertSnapshot(snap, into: &cachedSnapshots)
         pendingSnapshotSaves += 1
         // 在持有 cacheLock 期间投递异步落盘，保证并发写者在 queue 上的落盘顺序与内存缓存严格一致；
         // queue.async 永不阻塞等待 queue，与 queue -> cacheLock 方向无环，杜绝死锁。
         queue.async { [self] in
-            snapshots.append(snap)
+            pendingExpiredLines += Self.insertSnapshot(snap, into: &snapshots)
             appendSnapshotToJournal(snap)
-
-            let retained = Self.retainedSnapshots(
-                snapshots, now: snap.timestamp, hours: 24, maxCount: Self.hardCap
-            )
-            let dropped = snapshots.count - retained.count
-            if dropped > 0 {
-                snapshots = retained
-                pendingExpiredLines += dropped
-            } else if snapshots.count >= 2, snapshots[snapshots.count - 2].timestamp > snap.timestamp {
-                snapshots = retained
-            }
-            if pendingExpiredLines >= Self.compactExpiredThreshold {
+            if !journalReadFailed, pendingExpiredLines >= Self.compactExpiredThreshold {
                 pendingExpiredLines = 0
                 rewriteSnapshotJournal()
             }

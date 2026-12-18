@@ -1666,6 +1666,45 @@ import Testing
     }
 
     @MainActor
+    @Test func terminationDeadlineDoesNotJoinBlockedHelperStop() async {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = FakeTransport()
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport, assertions: FakeWakeAssertions(), activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(), lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 80, externalConnected: true,
+                                       isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in }
+        )
+        await controller.start(mode: .keepAwakeClosedLid, duration: .oneHour)
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        let original = transport.requestHandler
+        transport.requestHandler = { action, token, seconds, policy in
+            if action == .stop {
+                var iterator = gate.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+            return try await original(action, token, seconds, policy)
+        }
+        // 旧实现会一直等到兜底释放 gate。
+        let fallback = Task {
+            try? await Task.sleep(for: .seconds(3))
+            signal.finish()
+        }
+        await controller.prepareForTermination(timeout: 0.1)
+        #expect(controller.needsTerminationCleanup)
+        #expect(transport.sessions.first?.requests.contains { $0.0 == .stop } == true)
+        signal.finish()
+        fallback.cancel()
+        await controller.waitForPendingTasks()
+        #expect(controller.state == .off)
+    }
+
+    @MainActor
     @Test func terminationCleanupOnlyInterceptsActiveOrTransitionalStates() async {
         let (prefs, defaults, suite) = makePreferences()
         defer { defaults.removePersistentDomain(forName: suite) }

@@ -6,11 +6,13 @@ import Testing
     private actor MockReleaseFetcher: UpdateReleaseFetching {
         var result: Result<ReleaseInfo, Error>
         var delayNanoseconds: UInt64 = 0
+        let waitForResponse: AsyncStream<Void>?
         private(set) var callCount = 0
 
-        init(result: Result<ReleaseInfo, Error>, delayNanoseconds: UInt64 = 0) {
+        init(result: Result<ReleaseInfo, Error>, delayNanoseconds: UInt64 = 0, waitForResponse: AsyncStream<Void>? = nil) {
             self.result = result
             self.delayNanoseconds = delayNanoseconds
+            self.waitForResponse = waitForResponse
         }
 
         func setResult(_ newResult: Result<ReleaseInfo, Error>) {
@@ -19,6 +21,10 @@ import Testing
 
         func fetchLatestRelease() async throws -> ReleaseInfo {
             callCount += 1
+            if let waitForResponse {
+                var iterator = waitForResponse.makeAsyncIterator()
+                _ = await iterator.next()
+            }
             if delayNanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: delayNanoseconds)
             }
@@ -186,6 +192,11 @@ import Testing
         clock.advance(by: 24 * 3_600)
         await checker.checkAutomaticallyIfNeeded()
         #expect(await fetcher.callCount == 3)
+
+        // 时钟回拨后不能被未来的检查时间无限限流。
+        clock.advance(by: -48 * 3_600)
+        await checker.checkAutomaticallyIfNeeded()
+        #expect(await fetcher.callCount == 4)
     }
 
     @Test @MainActor func manualCheckHandlesUpdateAvailableSkipUpToDateAndError() async {
@@ -227,6 +238,29 @@ import Testing
             #expect(message.contains("频率"))
         } else {
             Issue.record("Expected .failed state")
+        }
+    }
+
+    @Test @MainActor func manualCheckJoiningSilentRequestStillShowsFailure() async throws {
+        let (gate, response) = AsyncStream<Void>.makeStream()
+        defer { response.finish() }
+        let fetcher = MockReleaseFetcher(result: .failure(UpdateCheckError.networkUnavailable), waitForResponse: gate)
+        let checker = UpdateChecker(fetcher: fetcher, defaults: makeIsolatedDefaults())
+        checker.automaticCheckEnabled = true
+        let automatic = Task { await checker.checkAutomaticallyIfNeeded() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await fetcher.callCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try #require(await fetcher.callCount == 1)
+        // 主线程让出执行权时手动检查已加入请求，此时才放行响应。
+        Task { @MainActor in response.finish() }
+        await checker.checkForUpdates(userInitiated: true)
+        await automatic.value
+        #expect(await fetcher.callCount == 1)
+        guard case .failed = checker.state else {
+            Issue.record("手动检查应显示错误")
+            return
         }
     }
 

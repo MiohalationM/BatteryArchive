@@ -26,6 +26,23 @@ import Foundation
         )
     }
 
+    @Test func lateBackfillAndInvalidTimestampsCannotEraseRecentSnapshots() throws {
+        let ctx = try makeStore()
+        defer { cleanUp(ctx.dir) }
+        let store = DataStore(directory: ctx.dir)
+        let latest = snap(0)
+        let delayed = snap(30)
+        var bad = snap(1)
+        bad.timestamp = Date(timeIntervalSince1970: .nan)
+        store.saveSnapshot(latest)
+        store.saveSnapshot(delayed)
+        store.saveSnapshot(bad)
+        #expect(store.allSnapshots() == [delayed, latest])
+        store.flushNow()
+        #expect(store.allSnapshots() == [delayed, latest])
+        #expect(DataStore(directory: ctx.dir).allSnapshots() == [delayed, latest])
+    }
+
     @Test func legacyArrayMigratesToJournalWithoutDeletion() throws {
         let ctx = try makeStore()
         defer { cleanUp(ctx.dir) }

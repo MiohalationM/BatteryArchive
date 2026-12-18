@@ -34,9 +34,11 @@ final class ProcessEnergyMonitor {
     @ObservationIgnored var shouldProbeSystemProcesses: (@MainActor (_ userTotalWatts: Double, _ hasUserConsumers: Bool) -> Bool)?
 
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var snapshotInFlight = false
     @ObservationIgnored private var activeGeneration: UInt64 = 0
     @ObservationIgnored private var baseline: (samples: [ProcessEnergySample], uptime: TimeInterval)?
     @ObservationIgnored private var intervals: [ProcessEnergyInterval] = []
+    @ObservationIgnored private var usersAwaitingProbe: [ProcessEnergyConsumer]?
     @ObservationIgnored private var cachedSystemConsumers: [ProcessEnergyConsumer] = []
     @ObservationIgnored private var lastSystemProbeUptime: TimeInterval = -.infinity
     @ObservationIgnored private var isSystemProbeInFlight = false
@@ -73,7 +75,9 @@ final class ProcessEnergyMonitor {
             activeGeneration &+= 1
             let generation = activeGeneration
             baseline = nil
+            snapshotInFlight = false
             intervals.removeAll(keepingCapacity: false)
+            usersAwaitingProbe = nil
             cachedSystemConsumers.removeAll(keepingCapacity: false)
             lastSystemProbeUptime = -.infinity
             isSystemProbeInFlight = false
@@ -84,7 +88,9 @@ final class ProcessEnergyMonitor {
             loopTask?.cancel()
             loopTask = nil
             baseline = nil
+            snapshotInFlight = false
             intervals.removeAll(keepingCapacity: false)
+            usersAwaitingProbe = nil
             cachedSystemConsumers.removeAll(keepingCapacity: false)
             lastSystemProbeUptime = -.infinity
             isSystemProbeInFlight = false
@@ -104,20 +110,44 @@ final class ProcessEnergyMonitor {
         let nowUptime = uptimeProvider()
         guard nowUptime - currentBaseline.uptime >= 0.4 else { return }
 
+        guard !snapshotInFlight else { return }
+        snapshotInFlight = true
+        Task { @MainActor [weak self] in
+            await self?.captureNext(generation: generation)
+        }
+    }
+
+    /// 自动与手动刷新共用一次进程扫描，旧会话的迟到结果不改动新会话的门控。
+    private func captureNext(generation: UInt64) async {
+        guard activeGeneration == generation else { return }
         let capture = captureSnapshot
         let uptime = uptimeProvider
+        let previous = baseline
+        let window = intervals
+        let maxSeconds = maxRollingWindowSeconds
         let limit = maxConsumers
-
-        Task { @MainActor [weak self] in
-            let next = await Task.detached(priority: .utility) {
-                (samples: capture(), uptime: uptime())
-            }.value
-            guard let self, self.activeGeneration == generation, self.loopTask != nil else { return }
-            guard let latestBaseline = self.baseline else {
-                self.baseline = next
-                return
-            }
-            self.applyDelta(from: latestBaseline, to: next, limit: limit)
+        // 全进程路径分组、差分与排名也放到后台，主线程只发布有界的排名结果。
+        let (next, updated, ranking) = await Task.detached(priority: .utility) {
+            let next = (samples: capture(), uptime: uptime())
+            guard let previous else { return (next, window, Optional<ProcessEnergyRankingResult>.none) }
+            let dt = next.uptime - previous.uptime
+            guard dt.isFinite, dt >= 0.2 else { return (previous, window, nil) }
+            guard dt <= 30, let interval = ProcessEnergyCalculator.makeInterval(
+                previous: previous.samples, current: next.samples, elapsedSeconds: dt
+            ) else { return (next, [], nil) }
+            let updated = ProcessEnergyCalculator.trimmedIntervals(window + [interval], maxWindowSeconds: maxSeconds)
+            return (next, updated, ProcessEnergyCalculator.rankConsumers(intervals: updated, limit: limit))
+        }.value
+        guard activeGeneration == generation else { return }
+        snapshotInFlight = false
+        baseline = next
+        intervals = updated
+        if let ranking {
+            publish(ranking, at: next.uptime, limit: limit)
+        } else if updated.isEmpty {
+            usersAwaitingProbe = nil
+            cachedSystemConsumers.removeAll()
+            state = .sampling
         }
     }
 
@@ -151,82 +181,34 @@ final class ProcessEnergyMonitor {
     }
 
     private func startLoop(generation: UInt64) {
-        let capture = captureSnapshot
-        let uptime = uptimeProvider
         let initialDelay = initialSampleDelay
         let interval = refreshInterval
-        let limit = maxConsumers
-
         loopTask = Task { @MainActor [weak self] in
-            let first = await Task.detached(priority: .utility) {
-                (samples: capture(), uptime: uptime())
-            }.value
-            guard let self, !Task.isCancelled, self.activeGeneration == generation else { return }
-            self.baseline = first
-
             var sleepDuration = initialDelay
-            while !Task.isCancelled {
-                try? await Task.sleep(for: sleepDuration)
-                guard !Task.isCancelled, self.activeGeneration == generation else { break }
-
-                let next = await Task.detached(priority: .utility) {
-                    (samples: capture(), uptime: uptime())
-                }.value
-                guard !Task.isCancelled, self.activeGeneration == generation else { break }
-
-                if let prev = self.baseline {
-                    self.applyDelta(from: prev, to: next, limit: limit)
-                } else {
-                    self.baseline = next
+            while !Task.isCancelled, self?.activeGeneration == generation {
+                if self?.snapshotInFlight == false {
+                    self?.snapshotInFlight = true
+                    await self?.captureNext(generation: generation)
                 }
+                // 不在整个轮询周期强持有监视器。
+                try? await Task.sleep(for: sleepDuration)
                 sleepDuration = interval
             }
         }
     }
 
-    private func applyDelta(
-        from previous: (samples: [ProcessEnergySample], uptime: TimeInterval),
-        to next: (samples: [ProcessEnergySample], uptime: TimeInterval),
-        limit: Int
-    ) {
-        let dt = next.uptime - previous.uptime
-        guard dt.isFinite, dt >= 0.2 else { return }
-        baseline = next
-
-        // 若采样间隔异常拉长（例如休眠刚醒），重置滑动窗口，避免历史休眠段畸变均值。
-        if dt > 30.0 {
-            intervals.removeAll(keepingCapacity: false)
-            return
-        }
-
-        guard let interval = ProcessEnergyCalculator.makeInterval(
-            previous: previous.samples,
-            current: next.samples,
-            elapsedSeconds: dt
-        ) else {
-            return
-        }
-
-        intervals.append(interval)
-        intervals = ProcessEnergyCalculator.trimmedIntervals(
-            intervals,
-            maxWindowSeconds: maxRollingWindowSeconds
-        )
-
-        let ranked = ProcessEnergyCalculator.rankConsumers(
-            intervals: intervals,
-            limit: limit
-        )
+    private func publish(_ ranked: ProcessEnergyRankingResult, at uptime: TimeInterval, limit: Int) {
         let userTotalWatts = ranked.consumers.compactMap(\.energyWatts).reduce(0, +)
         let shouldProbe = shouldProbeSystemProcesses?(userTotalWatts, !ranked.consumers.isEmpty) ?? false
 
+        usersAwaitingProbe = shouldProbe ? ranked.consumers : nil
         if !shouldProbe {
             cachedSystemConsumers.removeAll(keepingCapacity: true)
         } else if !isSystemProbeInFlight,
-                  next.uptime - lastSystemProbeUptime >= Self.systemProbeCooldown
+                  uptime - lastSystemProbeUptime >= Self.systemProbeCooldown
         {
             isSystemProbeInFlight = true
-            lastSystemProbeUptime = next.uptime
+            lastSystemProbeUptime = uptime
             let generation = activeGeneration
             let captureSys = captureSystemProcesses
             let minCPU = ranked.consumers.isEmpty
@@ -238,6 +220,7 @@ final class ProcessEnergyMonitor {
                 }.value
                 guard let self, self.activeGeneration == generation, self.loopTask != nil else { return }
                 self.isSystemProbeInFlight = false
+                guard let users = self.usersAwaitingProbe else { return }
                 let sysConsumers = ProcessEnergyCalculator.rankSystemFallbackConsumers(
                     from: samples,
                     minimumCPUPercent: minCPU,
@@ -245,12 +228,8 @@ final class ProcessEnergyMonitor {
                 )
                 self.cachedSystemConsumers = sysConsumers
                 if case .ready(_, let hasKernel, let windowSec, _) = self.state {
-                    let latestRanked = ProcessEnergyCalculator.rankConsumers(
-                        intervals: self.intervals,
-                        limit: limit
-                    )
                     let merged = ProcessEnergyCalculator.mergeConsumers(
-                        userConsumers: latestRanked.consumers,
+                        userConsumers: users,
                         systemConsumers: sysConsumers,
                         limit: limit
                     )
