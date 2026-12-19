@@ -477,4 +477,134 @@ import Testing
         #expect(await controller.remove() == true)
         #expect(log.events == ["beforeUninstall", "uninstall"])
     }
+
+    @Test("首次安装或更新后使用冷启动预算等待就绪，而非 2s 单次握手直接报错")
+    func coordinateInstallUsesColdStartReadinessAfterInstall() async {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var installForces: [Bool] = []
+            var readinessCalls: [(TimeInterval, TimeInterval)] = []
+            func recordInstall(_ force: Bool) { lock.withLock { installForces.append(force) } }
+            func recordWait(_ total: TimeInterval, _ attempt: TimeInterval) {
+                lock.withLock { readinessCalls.append((total, attempt)) }
+            }
+        }
+
+        let rec = Recorder()
+        let outcome = await SystemHelperLifecycleOps.coordinateInstall(
+            installedState: { .notInstalled },
+            hasLegacy: { false },
+            checkVersion: { Issue.record("notInstalled should not checkVersion before install") },
+            waitUntilReady: { total, attempt in
+                rec.recordWait(total, attempt)
+            },
+            install: { force in
+                rec.recordInstall(force)
+                return true
+            }
+        )
+        #expect(outcome == .ready)
+        #expect(rec.installForces == [false])
+        #expect(rec.readinessCalls.count == 1)
+        #expect(rec.readinessCalls[0].0 == HelperClient.postInstallReadinessBudget)
+        #expect(rec.readinessCalls[0].1 == HelperClient.postInstallAttemptTimeout)
+    }
+
+    @Test("已安装但冷启动超时继续等待就绪，绝不误弹重复管理员授权")
+    func coordinateInstallDoesNotReinstallWhenCurrentHelperOnlyTimesOut() async {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var installCount = 0
+            var waitCount = 0
+            func bumpInstall() { lock.withLock { installCount += 1 } }
+            func bumpWait() { lock.withLock { waitCount += 1 } }
+        }
+
+        let rec = Recorder()
+        let outcome = await SystemHelperLifecycleOps.coordinateInstall(
+            installedState: { .current },
+            hasLegacy: { false },
+            checkVersion: { throw HelperClientError.timeout },
+            waitUntilReady: { _, _ in rec.bumpWait() },
+            install: { _ in rec.bumpInstall(); return true }
+        )
+        #expect(outcome == .ready)
+        #expect(rec.installCount == 0)
+        #expect(rec.waitCount == 1)
+    }
+
+    @Test("已安装但 launchd 被外部卸载(.disconnected)时强制重新 bootstrap 并等待就绪")
+    func coordinateInstallRebootstrapsWhenCurrentHelperDisconnected() async {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var installForces: [Bool] = []
+            var waitCount = 0
+            func recordInstall(_ force: Bool) { lock.withLock { installForces.append(force) } }
+            func bumpWait() { lock.withLock { waitCount += 1 } }
+        }
+
+        let rec = Recorder()
+        let outcome = await SystemHelperLifecycleOps.coordinateInstall(
+            installedState: { .current },
+            hasLegacy: { false },
+            checkVersion: { throw HelperClientError.disconnected },
+            waitUntilReady: { _, _ in rec.bumpWait() },
+            install: { force in rec.recordInstall(force); return true }
+        )
+        #expect(outcome == .ready)
+        #expect(rec.installForces == [true])
+        #expect(rec.waitCount == 1)
+    }
+
+    @Test("安装成功但冷启动握手仍超时时返回 handshakeFailed(.timeout)，与用户取消区分")
+    func coordinateInstallDistinguishesHandshakeTimeoutFromInstallFailure() async {
+        let timeoutOutcome = await SystemHelperLifecycleOps.coordinateInstall(
+            installedState: { .notInstalled },
+            hasLegacy: { false },
+            checkVersion: {},
+            waitUntilReady: { _, _ in throw HelperClientError.timeout },
+            install: { _ in true }
+        )
+        #expect(timeoutOutcome == .handshakeFailed(.timeout))
+
+        final class WaitGuard: @unchecked Sendable {
+            private let lock = NSLock()
+            var waited = false
+            func mark() { lock.withLock { waited = true } }
+        }
+        let guardBox = WaitGuard()
+        let cancelledOutcome = await SystemHelperLifecycleOps.coordinateInstall(
+            installedState: { .notInstalled },
+            hasLegacy: { false },
+            checkVersion: {},
+            waitUntilReady: { _, _ in guardBox.mark() },
+            install: { _ in false }
+        )
+        #expect(cancelledOutcome == .installFailed)
+        #expect(guardBox.waited == false)
+    }
+
+    @MainActor
+    @Test("安装落盘但握手超时时，HelperLifecycleController 刷新真实磁盘状态并透传握手错误")
+    func handshakeFailureRefreshesInstalledDiskFactAndSurfacesSpecificError() async {
+        struct PartialInstallOps: HelperLifecycleOps {
+            func installOrUpdate() async -> Bool { false }
+            func prepareHelper(forClosedLid: Bool) async -> HelperInstallOutcome {
+                .handshakeFailed(.timeout)
+            }
+            func uninstall() async -> Bool { true }
+            func installedHelperState() async -> InstalledHelperState { .current }
+        }
+
+        let controller = HelperLifecycleController(ops: PartialInstallOps())
+        let closedLidOutcome = await controller.prepareForClosedLidOutcome()
+        #expect(closedLidOutcome == .handshakeFailed(.timeout))
+        #expect(controller.installedState == .current)
+
+        let enabled = await controller.beginEnable()
+        #expect(enabled == false)
+        #expect(controller.installedState == .current)
+        #expect(controller.state == .error(HelperClientError.timeout.errorDescription ?? ""))
+        #expect(controller.lastErrorMessage == HelperClientError.timeout.errorDescription)
+    }
 }

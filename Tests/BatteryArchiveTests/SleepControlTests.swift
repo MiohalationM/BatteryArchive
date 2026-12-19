@@ -2951,6 +2951,126 @@ import Testing
     }
 
     @MainActor
+    @Test func closedLidStartRetriesOnceOnTransientDisconnectAndReusesIdempotentSessionID() async throws {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class AttemptTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var startTokens: [UUID] = []
+            func record(_ token: UUID) -> Int {
+                lock.withLock {
+                    startTokens.append(token)
+                    return startTokens.count
+                }
+            }
+            func reset() { lock.withLock { startTokens.removeAll() } }
+        }
+
+        let tracker = AttemptTracker()
+        let transport = FakeTransport { action, token, _, _ in
+            if action == .start {
+                if tracker.record(token) == 1 {
+                    throw HelperClientError.disconnected
+                }
+                return SleepOverrideReply(status: .active, activeSessionID: token, sleepDisabled: true, needsRecovery: true)
+            }
+            return SleepOverrideReply(status: .stopped, activeSessionID: nil, sleepDisabled: false, needsRecovery: false)
+        }
+
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport,
+            assertions: FakeWakeAssertions(),
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in }
+        )
+
+        // 1. 直接开启合盖不休眠：首次建连瞬时断连 -> 自动重建连接并以同一幂等 sessionID 重试成功
+        await controller.start(mode: .keepAwakeClosedLid, duration: .oneHour)
+        #expect(controller.isClosedLidActive == true)
+        #expect(tracker.startTokens.count == 2)
+        #expect(tracker.startTokens[0] == tracker.startTokens[1])
+        #expect(transport.sessions.count == 2)
+        #expect(transport.sessions[0].invalidated == true)
+        #expect(transport.sessions[1].invalidated == false)
+
+        // 2. 运行中从「保持唤醒」热切到「合盖不休眠」：同样自动重建一次并复用同一 freshLeaseID
+        await controller.stop(reason: .manual)
+        await controller.start(mode: .preventIdle, duration: .oneHour)
+        tracker.reset()
+        await controller.updateRunningSession(to: .init(mode: .keepAwakeClosedLid, duration: .oneHour), preserveDeadline: true)
+        #expect(controller.isClosedLidActive == true)
+        #expect(controller.inlineNotice == nil)
+        #expect(tracker.startTokens.count == 2)
+        #expect(tracker.startTokens[0] == tracker.startTokens[1])
+
+        await controller.stop(reason: .manual)
+    }
+
+    @MainActor
+    @Test func closedLidMapsHandshakeTimeoutAndNeedsUpdateDistinctlyFromInstallFailure() async {
+        final class OutcomeOps: HelperLifecycleOps, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _outcome: HelperInstallOutcome = .ready
+            var outcome: HelperInstallOutcome {
+                get { lock.withLock { _outcome } }
+                set { lock.withLock { _outcome = newValue } }
+            }
+            func installOrUpdate() async -> Bool { outcome.isReady }
+            func prepareHelper(forClosedLid: Bool) async -> HelperInstallOutcome { outcome }
+            func uninstall() async -> Bool { true }
+            func installedHelperState() async -> InstalledHelperState { .current }
+        }
+
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let ops = OutcomeOps()
+        let helper = HelperLifecycleController(ops: ops)
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: helper,
+            transport: FakeTransport(),
+            assertions: FakeWakeAssertions(),
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { .init(sourceKnown: true, batteryPercent: 85, externalConnected: true, isCharging: false, thermal: .nominal) },
+            noticeSender: { _, _, _ in }
+        )
+
+        // 1. 直接开启：安装已落盘但握手超时 -> 明确提示响应超时，并刷新 installedState = .current
+        ops.outcome = .handshakeFailed(.timeout)
+        await controller.start(mode: .keepAwakeClosedLid, duration: .indefinite)
+        #expect(controller.state == .ended(.helperUnavailable(HelperClientError.timeout.errorDescription ?? "")))
+        #expect(helper.installedState == .current)
+
+        // 2. 直接开启：协议版本不匹配 -> .helperNeedsUpdate
+        ops.outcome = .handshakeFailed(.needsUpdate)
+        await controller.start(mode: .keepAwakeClosedLid, duration: .indefinite)
+        #expect(controller.state == .ended(.helperNeedsUpdate))
+
+        // 3. 运行中热切：区分握手超时、版本不匹配与用户取消
+        await controller.start(mode: .preventIdle, duration: .oneHour)
+        ops.outcome = .handshakeFailed(.timeout)
+        await controller.updateRunningSession(to: .init(mode: .keepAwakeClosedLid, duration: .oneHour), preserveDeadline: true)
+        #expect(controller.inlineNotice == HelperClientError.timeout.errorDescription)
+
+        ops.outcome = .handshakeFailed(.needsUpdate)
+        await controller.updateRunningSession(to: .init(mode: .keepAwakeClosedLid, duration: .oneHour), preserveDeadline: true)
+        #expect(controller.inlineNotice == WakeTerminationReason.helperNeedsUpdate.uiMessage)
+
+        await controller.stop(reason: .manual)
+    }
+
+    @MainActor
     private func render(_ view: some View, scheme: ColorScheme, to output: URL) throws {
         let appearance = try #require(NSAppearance(named: scheme == .dark ? .darkAqua : .aqua))
         let content = view

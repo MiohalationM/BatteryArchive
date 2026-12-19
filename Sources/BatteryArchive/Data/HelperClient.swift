@@ -225,9 +225,80 @@ final class HelperClient: SleepOverrideTransport, @unchecked Sendable {
         XPCSleepOverrideSession(machServiceName: HelperInstaller.helperIdentifier)
     }
 
-    func checkVersion() async throws {
+    /// 常规按需唤醒版本握手超时（避免重启后首次按需拉起稍慢时误判为未加载而重复弹授权）。
+    static let defaultVersionCheckTimeout: TimeInterval = 4
+    /// 新安装/更新后首次冷启动就绪探测总预算（覆盖 macOS Gatekeeper / syspolicyd 首次扫描与开机孤立恢复）。
+    static let postInstallReadinessBudget: TimeInterval = 12
+    /// 新安装/更新后单次握手超时（5s 足以在常见 ~2.7s 首次扫描下一次命中，无需中断重连）。
+    static let postInstallAttemptTimeout: TimeInterval = 5
+    /// 瞬时断连/超时退避间隔。
+    static let readinessRetryDelays: [TimeInterval] = [0.15, 0.30, 0.50, 0.80, 1.0]
+
+    func checkVersion(timeout: TimeInterval = HelperClient.defaultVersionCheckTimeout) async throws {
         try await retryOnceOnDisconnect {
-            try await checkVersionOnce()
+            try await checkVersionOnce(timeout: timeout)
+        }
+    }
+
+    /// 安装或重新 bootstrap 后的冷启动就绪探测：在总预算内对 `.disconnected` 与 `.timeout` 做退避重试，
+    /// 对 `.needsUpdate` / `.cancelled` / `.invalidSample` 立即中止，绝不因首次 Gatekeeper 扫描误报安装失败。
+    func waitUntilReady(
+        totalBudget: TimeInterval = HelperClient.postInstallReadinessBudget,
+        attemptTimeout: TimeInterval = HelperClient.postInstallAttemptTimeout
+    ) async throws {
+        try await Self.waitUntilReady(
+            totalBudget: totalBudget,
+            attemptTimeout: attemptTimeout,
+            retryDelays: Self.readinessRetryDelays,
+            probe: { [self] timeout in
+                try await self.checkVersionOnce(timeout: timeout)
+            }
+        )
+    }
+
+    static func waitUntilReady(
+        totalBudget: TimeInterval = HelperClient.postInstallReadinessBudget,
+        attemptTimeout: TimeInterval = HelperClient.postInstallAttemptTimeout,
+        retryDelays: [TimeInterval] = HelperClient.readinessRetryDelays,
+        now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        sleep: @Sendable (TimeInterval) async throws -> Void = { seconds in
+            let nanos = UInt64(max(0.01, seconds) * 1_000_000_000)
+            try await Task.sleep(nanoseconds: nanos)
+        },
+        probe: @Sendable (TimeInterval) async throws -> Void
+    ) async throws {
+        let clampedBudget = max(0.05, totalBudget)
+        let clampedAttempt = max(0.05, attemptTimeout)
+        let deadline = now() + clampedBudget
+        var retryIndex = 0
+
+        while true {
+            guard !Task.isCancelled else { throw HelperClientError.cancelled }
+            let remaining = deadline - now()
+            let perAttemptTimeout = max(0.05, min(clampedAttempt, remaining))
+            do {
+                try await probe(perAttemptTimeout)
+                return
+            } catch let error as HelperClientError {
+                guard error == .disconnected || error == .timeout else {
+                    throw error
+                }
+                guard !Task.isCancelled else { throw HelperClientError.cancelled }
+                let leftAfterFailure = deadline - now()
+                guard leftAfterFailure > 0.05 else {
+                    throw error
+                }
+                let backoff = retryDelays.isEmpty
+                    ? 0.15
+                    : retryDelays[min(retryIndex, retryDelays.count - 1)]
+                retryIndex += 1
+                let delay = min(backoff, max(0.01, leftAfterFailure - 0.05))
+                do {
+                    try await sleep(delay)
+                } catch is CancellationError {
+                    throw HelperClientError.cancelled
+                }
+            }
         }
     }
 
@@ -247,11 +318,17 @@ final class HelperClient: SleepOverrideTransport, @unchecked Sendable {
         do {
             return try await operation()
         } catch let error as HelperClientError where error == .disconnected && !Task.isCancelled {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch is CancellationError {
+                throw HelperClientError.cancelled
+            }
+            guard !Task.isCancelled else { throw HelperClientError.cancelled }
             return try await operation()
         }
     }
 
-    private func checkVersionOnce() async throws {
+    private func checkVersionOnce(timeout: TimeInterval = HelperClient.defaultVersionCheckTimeout) async throws {
         guard !Task.isCancelled else { throw HelperClientError.cancelled }
         let connection = connection()
         let reply = HelperReply<String>()
@@ -259,7 +336,7 @@ final class HelperClient: SleepOverrideTransport, @unchecked Sendable {
         connection.interruptionHandler = { reply.resolve(.failure(.disconnected)) }
         connection.resume()
         defer { connection.invalidate() }
-        let version = try await reply.value(timeout: 2) { pending in
+        let version = try await reply.value(timeout: timeout) { pending in
             guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
                 pending.resolve(.failure(.disconnected))
             }) as? HelperProtocol, let getVersion = proxy.getVersion else {

@@ -223,6 +223,146 @@ import TelemetryCore
         } catch { #expect(error as? HelperClientError == .disconnected) }
     }
 
+    @Test func waitUntilReadyRetriesTransientColdStartDisconnectsAndTimeouts() async throws {
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var now: TimeInterval = 100
+            var attemptTimeouts: [TimeInterval] = []
+            var recordedSleeps: [TimeInterval] = []
+            var results: [Result<Void, HelperClientError>] = [
+                .failure(.disconnected),
+                .failure(.timeout),
+                .failure(.disconnected),
+                .success(()),
+            ]
+
+            func nextProbe(timeout: TimeInterval) -> Result<Void, HelperClientError> {
+                lock.withLock {
+                    attemptTimeouts.append(timeout)
+                    let next = results.removeFirst()
+                    if case .failure(.timeout) = next {
+                        now += timeout
+                    }
+                    return next
+                }
+            }
+
+            func advance(by seconds: TimeInterval) {
+                lock.withLock {
+                    recordedSleeps.append(seconds)
+                    now += seconds
+                }
+            }
+
+            func currentTime() -> TimeInterval { lock.withLock { now } }
+        }
+
+        let state = State()
+        try await HelperClient.waitUntilReady(
+            totalBudget: 12,
+            attemptTimeout: 5,
+            retryDelays: [0.15, 0.30, 0.50],
+            now: { state.currentTime() },
+            sleep: { state.advance(by: $0) },
+            probe: { timeout in
+                try state.nextProbe(timeout: timeout).get()
+            }
+        )
+
+        #expect(state.attemptTimeouts.count == 4)
+        #expect(state.attemptTimeouts[0] == 5)
+        #expect(state.attemptTimeouts[1] == 5)
+        #expect(state.recordedSleeps == [0.15, 0.30, 0.50])
+    }
+
+    @Test func waitUntilReadyDoesNotRetryNonTransientErrors() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var attempts = 0
+            var sleeps = 0
+            func recordAttempt() { lock.withLock { attempts += 1 } }
+            func recordSleep() { lock.withLock { sleeps += 1 } }
+        }
+
+        for nonTransient in [HelperClientError.needsUpdate, .invalidSample, .cancelled] {
+            let counter = Counter()
+            do {
+                try await HelperClient.waitUntilReady(
+                    totalBudget: 12,
+                    attemptTimeout: 5,
+                    now: { 0 },
+                    sleep: { _ in counter.recordSleep() },
+                    probe: { _ in
+                        counter.recordAttempt()
+                        throw nonTransient
+                    }
+                )
+                Issue.record("expected \(nonTransient)")
+            } catch {
+                #expect(error as? HelperClientError == nonTransient)
+            }
+            #expect(counter.attempts == 1)
+            #expect(counter.sleeps == 0)
+        }
+    }
+
+    @Test func waitUntilReadyFailsOnceBudgetExpires() async {
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            var now: TimeInterval = 0
+            var attempts = 0
+            func current() -> TimeInterval { lock.withLock { now } }
+            func tick(_ delta: TimeInterval) { lock.withLock { now += delta } }
+            func bumpAttempt() { lock.withLock { attempts += 1 } }
+        }
+
+        let clock = Clock()
+        do {
+            try await HelperClient.waitUntilReady(
+                totalBudget: 10,
+                attemptTimeout: 4,
+                retryDelays: [0.5, 1.0],
+                now: { clock.current() },
+                sleep: { clock.tick($0) },
+                probe: { timeout in
+                    clock.bumpAttempt()
+                    clock.tick(timeout)
+                    throw HelperClientError.timeout
+                }
+            )
+            Issue.record("expected timeout after budget exhaustion")
+        } catch {
+            #expect(error as? HelperClientError == .timeout)
+        }
+        #expect(clock.attempts == 3)
+        #expect(clock.current() >= 9.95)
+    }
+
+    @Test func waitUntilReadyHonorsCancellationDuringBackoff() async {
+        let sleepStarted = HelperReply<Bool>()
+        let task = Task {
+            try await HelperClient.waitUntilReady(
+                totalBudget: 10,
+                attemptTimeout: 4,
+                retryDelays: [5.0],
+                now: { 0 },
+                sleep: { _ in
+                    sleepStarted.resolve(.success(true))
+                    try await Task.sleep(for: .seconds(5))
+                },
+                probe: { _ in throw HelperClientError.disconnected }
+            )
+        }
+        _ = try? await sleepStarted.value(timeout: 1) { _ in }
+        task.cancel()
+        do {
+            try await task.value
+            Issue.record("expected cancellation")
+        } catch {
+            #expect(error as? HelperClientError == .cancelled)
+        }
+    }
+
     @Test func componentReplyDistinguishesUnavailableFromZero() throws {
         let v = HelperProtocolVersion.current
         let sample = try #require(ComponentPower(reply: ["protocolVersion": v, "cpu": 0,

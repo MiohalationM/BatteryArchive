@@ -548,10 +548,10 @@ final class SleepControlController {
                 state = .ended(.helperBusy)
                 return
             }
-            let installed = await helperLifecycle.prepareForClosedLid()
+            let installOutcome = await helperLifecycle.prepareForClosedLidOutcome()
             guard generation == attempt else { return }
-            guard installed else {
-                state = .ended(.helperInstallFailed)
+            if let installFailure = Self.terminationReason(for: installOutcome) {
+                state = .ended(installFailure)
                 return
             }
 
@@ -564,14 +564,13 @@ final class SleepControlController {
                 return
             }
 
-            let connection = transport.makeLeaseSession()
-            do {
-                let reply = try await connection.request(
-                    .start,
-                    token: sessionID,
-                    seconds: postAuthResolved.helperSeconds,
-                    policy: closedLidPolicy
-                )
+            switch await requestStartLeaseResiliently(
+                sessionID: sessionID,
+                seconds: postAuthResolved.helperSeconds,
+                policy: closedLidPolicy,
+                attempt: attempt
+            ) {
+            case .started(let connection, let reply):
                 guard generation == attempt else {
                     // 启动期间用户已停止或退出：立即清理刚在 Helper 侧建立的租约，防止 SleepDisabled 泄漏。
                     if reply.status == .active {
@@ -590,7 +589,7 @@ final class SleepControlController {
                     return
                 }
                 establishedLease = connection
-            } catch let clientError as HelperClientError {
+            case .failed(let connection, let clientError):
                 guard generation == attempt else {
                     connection.invalidate()
                     return
@@ -603,18 +602,7 @@ final class SleepControlController {
                     attempt: attempt
                 )
                 return
-            } catch {
-                guard generation == attempt else {
-                    connection.invalidate()
-                    return
-                }
-                await cleanUpFailedStart(
-                    connection: connection,
-                    sessionID: sessionID,
-                    policy: closedLidPolicy,
-                    error: .disconnected,
-                    attempt: attempt
-                )
+            case .superseded:
                 return
             }
         }
@@ -785,10 +773,10 @@ final class SleepControlController {
                 inlineNotice = WakeTerminationReason.helperBusy.uiMessage
                 return
             }
-            let installed = await helperLifecycle.prepareForClosedLid()
+            let installOutcome = await helperLifecycle.prepareForClosedLidOutcome()
             guard generation == attempt else { return }
-            guard installed else {
-                inlineNotice = WakeTerminationReason.helperInstallFailed.uiMessage
+            if let installFailure = Self.terminationReason(for: installOutcome) {
+                inlineNotice = installFailure.uiMessage
                 return
             }
 
@@ -820,14 +808,13 @@ final class SleepControlController {
 
             // 每次新获取 Helper 租约均分配全新 UUID，避免「合盖 -> 防闲置 -> 再回合盖」撞上 Helper 历史 endedStatuses。
             let freshLeaseID = UUID()
-            let connection = transport.makeLeaseSession()
-            do {
-                let reply = try await connection.request(
-                    .start,
-                    token: freshLeaseID,
-                    seconds: startHelperSeconds,
-                    policy: closedLidPolicy
-                )
+            switch await requestStartLeaseResiliently(
+                sessionID: freshLeaseID,
+                seconds: startHelperSeconds,
+                policy: closedLidPolicy,
+                attempt: attempt
+            ) {
+            case .started(let connection, let reply):
                 guard generation == attempt else {
                     if reply.status == .active {
                         _ = try? await connection.request(.stop, token: freshLeaseID, seconds: 0, policy: closedLidPolicy)
@@ -846,10 +833,14 @@ final class SleepControlController {
                 }
                 newlyAcquiredLease = (connection, freshLeaseID)
                 nextSessionID = freshLeaseID
-            } catch {
+            case .failed(let connection, let clientError):
                 connection.invalidate()
                 guard generation == attempt else { return }
-                inlineNotice = (error as? HelperClientError)?.errorDescription ?? L("无法开启合盖继续运行")
+                inlineNotice = clientError == .needsUpdate
+                    ? WakeTerminationReason.helperNeedsUpdate.uiMessage
+                    : (clientError.errorDescription ?? L("无法开启合盖继续运行"))
+                return
+            case .superseded:
                 return
             }
         } else if wasClosedLid && wantsClosedLid, let leaseConnection {
@@ -1709,6 +1700,71 @@ final class SleepControlController {
 
     private func finishWithRestoreUnconfirmed() async {
         await terminateFromHelperStatus(reason: .restoreUnconfirmed)
+    }
+
+    private enum StartLeaseAttemptResult {
+        case started(any SleepOverrideClientSession, SleepOverrideReply)
+        case failed(any SleepOverrideClientSession, HelperClientError)
+        case superseded
+    }
+
+    private static func terminationReason(for outcome: HelperInstallOutcome) -> WakeTerminationReason? {
+        switch outcome {
+        case .ready:
+            return nil
+        case .installFailed:
+            return .helperInstallFailed
+        case .handshakeFailed(.needsUpdate):
+            return .helperNeedsUpdate
+        case .handshakeFailed(let error):
+            return .helperUnavailable(error.errorDescription ?? L("无法连接后台辅助服务"))
+        }
+    }
+
+    /// 首次建立合盖租约长连接：若遇到 Helper 刚拉起/重启导致的瞬时 `.disconnected`，
+    /// 退避 150ms 后复用同一幂等 `sessionID` 自动重建连接重试一次。
+    private func requestStartLeaseResiliently(
+        sessionID: UUID,
+        seconds: Int,
+        policy: SleepOverridePolicy,
+        attempt: UInt64
+    ) async -> StartLeaseAttemptResult {
+        let firstConnection = transport.makeLeaseSession()
+        do {
+            let reply = try await firstConnection.request(
+                .start,
+                token: sessionID,
+                seconds: seconds,
+                policy: policy
+            )
+            return .started(firstConnection, reply)
+        } catch let error as HelperClientError where error == .disconnected && !Task.isCancelled && generation == attempt {
+            firstConnection.invalidate()
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch {
+                return .superseded
+            }
+            guard !Task.isCancelled, generation == attempt else { return .superseded }
+            let retryConnection = transport.makeLeaseSession()
+            do {
+                let reply = try await retryConnection.request(
+                    .start,
+                    token: sessionID,
+                    seconds: seconds,
+                    policy: policy
+                )
+                return .started(retryConnection, reply)
+            } catch let retryError as HelperClientError {
+                return .failed(retryConnection, retryError)
+            } catch {
+                return .failed(retryConnection, .disconnected)
+            }
+        } catch let error as HelperClientError {
+            return .failed(firstConnection, error)
+        } catch {
+            return .failed(firstConnection, .disconnected)
+        }
     }
 
     private func cleanUpFailedStart(

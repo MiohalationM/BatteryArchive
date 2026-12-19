@@ -1,5 +1,17 @@
 import Foundation
 import Observation
+import os
+
+private let helperLifecycleLogger = Logger(subsystem: AppBrand.bundleIdentifier, category: "HelperLifecycle")
+
+/// Helper 安装与冷启动就绪握手的细粒度结果，用于区分「管理员授权取消/安装失败」与「已安装但握手超时/断连」。
+enum HelperInstallOutcome: Equatable, Sendable {
+    case ready
+    case installFailed
+    case handshakeFailed(HelperClientError)
+
+    var isReady: Bool { self == .ready }
+}
 
 /// 后台辅助服务生命周期状态（高级采样与休眠控制共用同一个按需特权 Helper）。
 enum HelperLifecycleState: Equatable, Sendable {
@@ -45,6 +57,8 @@ protocol HelperLifecycleOps: Sendable {
     /// 安装或更新 Helper；实现内部把阻塞操作移出调用线程
     func installOrUpdate() async -> Bool
     func installForClosedLid() async -> Bool
+    /// 细粒度安装与冷启动握手：区分管理员授权取消/安装失败与已安装但冷启动握手超时/断连。
+    func prepareHelper(forClosedLid: Bool) async -> HelperInstallOutcome
     /// 显式卸载 Helper（唯一允许调用 uninstallHelper 的路径）
     func uninstall() async -> Bool
     /// 休眠态检查：区分缺失/当前/需更新（不建立 XPC、不触发 launchd）
@@ -56,6 +70,10 @@ protocol HelperLifecycleOps: Sendable {
 extension HelperLifecycleOps {
     func installForClosedLid() async -> Bool { await installOrUpdate() }
     func hasLegacyHelperInstalled() async -> Bool { false }
+    func prepareHelper(forClosedLid: Bool) async -> HelperInstallOutcome {
+        let ok = forClosedLid ? await installForClosedLid() : await installOrUpdate()
+        return ok ? .ready : .installFailed
+    }
 }
 
 /// Privileged disk operations stay off the main actor; XPC is genuinely async.
@@ -64,34 +82,86 @@ struct SystemHelperLifecycleOps: HelperLifecycleOps {
     let client: HelperClient
 
     func installForClosedLid() async -> Bool {
-        await installOrUpdate(forClosedLid: true)
+        await prepareHelper(forClosedLid: true).isReady
     }
 
     func installOrUpdate() async -> Bool {
-        await installOrUpdate(forClosedLid: false)
+        await prepareHelper(forClosedLid: false).isReady
     }
 
-    private func installOrUpdate(forClosedLid: Bool) async -> Bool {
-        let diskState = await installedHelperState()
-        let hasLegacy = await hasLegacyHelperInstalled()
-        if diskState == .current, !hasLegacy {
-            if (try? await client.checkVersion()) != nil {
-                return true
+    func prepareHelper(forClosedLid: Bool) async -> HelperInstallOutcome {
+        await Self.coordinateInstall(
+            installedState: { await self.installedHelperState() },
+            hasLegacy: { await self.hasLegacyHelperInstalled() },
+            checkVersion: { try await self.client.checkVersion() },
+            waitUntilReady: { totalBudget, attemptTimeout in
+                try await self.client.waitUntilReady(totalBudget: totalBudget, attemptTimeout: attemptTimeout)
+            },
+            install: { force in
+                await Task.detached(priority: .userInitiated) {
+                    self.installer.installHelperIfNeeded(force: force, forClosedLid: forClosedLid)
+                }.value
             }
-            // 磁盘签名已匹配但 launchd 服务未加载（例如曾被外部 bootout）时，强制重新安装/bootstrap。
-            let reinstalled = await Task.detached(priority: .userInitiated) {
-                installer.installHelperIfNeeded(force: true, forClosedLid: forClosedLid)
-            }.value
-            guard reinstalled else { return false }
-            do { try await client.checkVersion(); return true }
-            catch { return false }
+        )
+    }
+
+    /// 生产与单测共用的安装/冷启动就绪编排：
+    /// - 磁盘已最新且无旧版残留：优先常规握手；若仅 `.timeout`（如重启后冷拉起偏慢），继续等待就绪而不误弹管理员授权；
+    ///   仅当 `.disconnected` / `.needsUpdate` 等表明服务未加载或异常时才强制重新 bootstrap；
+    /// - 新安装/更新/重新 bootstrap 成功后：使用带冷启动预算的 `waitUntilReady` 等待 macOS Gatekeeper / syspolicyd 首次放行。
+    static func coordinateInstall(
+        installedState: @Sendable () async -> InstalledHelperState,
+        hasLegacy: @Sendable () async -> Bool,
+        checkVersion: @Sendable () async throws -> Void,
+        waitUntilReady: @Sendable (_ totalBudget: TimeInterval, _ attemptTimeout: TimeInterval) async throws -> Void,
+        install: @Sendable (_ force: Bool) async -> Bool
+    ) async -> HelperInstallOutcome {
+        let diskState = await installedState()
+        let legacyPresent = await hasLegacy()
+        if diskState == .current, !legacyPresent {
+            do {
+                try await checkVersion()
+                return .ready
+            } catch let error as HelperClientError where error == .timeout {
+                do {
+                    try await waitUntilReady(6, HelperClient.defaultVersionCheckTimeout)
+                    return .ready
+                } catch let waitError as HelperClientError {
+                    helperLifecycleLogger.error("Installed helper timed out during cold start: \(String(describing: waitError))")
+                    return .handshakeFailed(waitError)
+                } catch {
+                    helperLifecycleLogger.error("Installed helper cold-start wait failed: \(error.localizedDescription)")
+                    return .handshakeFailed(.disconnected)
+                }
+            } catch let error as HelperClientError where error == .cancelled {
+                return .handshakeFailed(.cancelled)
+            } catch {
+                // 磁盘签名已匹配但 launchd 服务未加载（例如曾被外部 bootout）或协议异常时，强制重新安装/bootstrap。
+                helperLifecycleLogger.info("Installed helper unreachable (\(error.localizedDescription)); re-bootstrapping")
+                guard await install(true) else { return .installFailed }
+                return await awaitPostInstallReady(waitUntilReady: waitUntilReady)
+            }
         }
-        let ok = await Task.detached(priority: .userInitiated) {
-            installer.installHelperIfNeeded(force: hasLegacy, forClosedLid: forClosedLid)
-        }.value
-        guard ok else { return false }
-        do { try await client.checkVersion(); return true }
-        catch { return false }
+        guard await install(legacyPresent) else { return .installFailed }
+        return await awaitPostInstallReady(waitUntilReady: waitUntilReady)
+    }
+
+    private static func awaitPostInstallReady(
+        waitUntilReady: @Sendable (_ totalBudget: TimeInterval, _ attemptTimeout: TimeInterval) async throws -> Void
+    ) async -> HelperInstallOutcome {
+        do {
+            try await waitUntilReady(
+                HelperClient.postInstallReadinessBudget,
+                HelperClient.postInstallAttemptTimeout
+            )
+            return .ready
+        } catch let error as HelperClientError {
+            helperLifecycleLogger.error("Helper failed readiness handshake after install: \(String(describing: error))")
+            return .handshakeFailed(error)
+        } catch {
+            helperLifecycleLogger.error("Helper failed readiness handshake after install: \(error.localizedDescription)")
+            return .handshakeFailed(.disconnected)
+        }
     }
 
     func uninstall() async -> Bool {
@@ -181,33 +251,49 @@ final class HelperLifecycleController {
         privilegedOperationInFlight = true
         state = .starting
         lastErrorMessage = nil
-        let ok = await ops.installOrUpdate()
-        privilegedOperationInFlight = false
-        if ok {
+        let outcome = await ops.prepareHelper(forClosedLid: false)
+        switch outcome {
+        case .ready:
             diskFactGeneration &+= 1
             installedState = .current
             legacyHelperInstalled = false
+        case .handshakeFailed:
+            await refreshDiskFactAfterPartialInstall()
+        case .installFailed:
+            break
         }
+        privilegedOperationInFlight = false
         guard generation == operationGeneration else { return false }
-        if ok {
+        switch outcome {
+        case .ready:
             state = .enabled
-        } else {
+            return true
+        case .installFailed:
             state = .error(L("安装失败或已取消"))
             lastErrorMessage = L("安装后台辅助服务失败，或被取消管理员授权；采样保持关闭")
+            return false
+        case .handshakeFailed(let error):
+            let message = error.errorDescription ?? L("无法连接后台辅助服务")
+            state = .error(message)
+            lastErrorMessage = message
+            return false
         }
-        return ok
     }
 
     /// 供「休眠控制 · 合盖不休眠」按需安装/校验同一个 Helper，保留高级采样的独立开关与代际。
     func prepareForClosedLid() async -> Bool {
-        guard !privilegedOperationInFlight else { return false }
+        await prepareForClosedLidOutcome().isReady
+    }
+
+    /// 返回细粒度安装/握手结果，便于区分「管理员授权取消/安装失败」与「已安装但冷启动握手超时」。
+    func prepareForClosedLidOutcome() async -> HelperInstallOutcome {
+        guard !privilegedOperationInFlight else { return .installFailed }
         diskFactGeneration &+= 1
         privilegedOperationInFlight = true
         isPreparingForClosedLid = true
-        let installed = await ops.installForClosedLid()
-        isPreparingForClosedLid = false
-        privilegedOperationInFlight = false
-        if installed {
+        let outcome = await ops.prepareHelper(forClosedLid: true)
+        switch outcome {
+        case .ready:
             diskFactGeneration &+= 1
             installedState = .current
             legacyHelperInstalled = false
@@ -215,8 +301,28 @@ final class HelperLifecycleController {
                 state = .disabled
                 lastErrorMessage = nil
             }
+        case .handshakeFailed:
+            await refreshDiskFactAfterPartialInstall()
+            if installedState == .current, state == .needsUpdate {
+                state = .disabled
+                lastErrorMessage = nil
+            }
+        case .installFailed:
+            break
         }
-        return installed
+        isPreparingForClosedLid = false
+        privilegedOperationInFlight = false
+        return outcome
+    }
+
+    private func refreshDiskFactAfterPartialInstall() async {
+        let diskGen = diskFactGeneration
+        let diskState = await ops.installedHelperState()
+        let hasLegacy = await ops.hasLegacyHelperInstalled()
+        guard diskGen == diskFactGeneration else { return }
+        diskFactGeneration &+= 1
+        installedState = diskState
+        legacyHelperInstalled = hasLegacy
     }
 
     /// 关闭高级采样：只停止采样并回到 disabled，绝不卸载 Helper。

@@ -160,7 +160,7 @@ struct HelperInstaller: Sendable {
     stage=$(/usr/bin/mktemp -d "$(/usr/bin/dirname "$destination")/.batteryarchive.XXXXXXXX")
     trap '/bin/rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
-    /bin/cp -P "$source" "$stage/helper"
+    /bin/cp -PX "$source" "$stage/helper"
     test -f "$stage/helper" && test ! -L "$stage/helper"
     actual=$(/usr/bin/shasum -a 256 "$stage/helper")
     test "${actual%% *}" = "$expected"
