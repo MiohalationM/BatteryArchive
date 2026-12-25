@@ -284,9 +284,9 @@ struct StatusPopover: View {
             }
         } else if mode == .external {
             let externalLabel: String = if let compact = sampler.currentInfo?.adapterDetails?.compactPopoverInlinePortPower {
-                Lf("外接电源直供 · %@", compact)
+                sampler.isConfirmingCharge ? Lf("外接电源 · %@", compact) : Lf("外接电源直供 · %@", compact)
             } else {
-                L("外接电源直供")
+                sampler.isConfirmingCharge ? L("外接电源") : L("外接电源直供")
             }
             Label(externalLabel, systemImage: "powerplug.fill")
                 .font(BBType.caption.monospacedDigit())
@@ -304,6 +304,7 @@ struct StatusPopover: View {
             }
             return presentation.detail
         case .external:
+            if sampler.isConfirmingCharge { return presentation.detail }
             if sampler.currentChargingBehaviorObservation?.reason == .thermalProtection {
                 return L("温度保护暂停充电")
             }
@@ -807,6 +808,7 @@ struct SleepControlPopoverSection: View {
             }
             if sleepControl.state == .stopping { return L("正在恢复默认休眠…") }
             if isUnconfirmed { return L("后台服务将自动重试") }
+            if sleepControl.isConfirmingSleepSetting { return L("正在确认休眠设置") }
             guard let running else {
                 return L("未开启")
             }

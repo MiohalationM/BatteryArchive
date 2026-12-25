@@ -203,6 +203,8 @@ final class HelperLifecycleController {
     private var privilegedOperationInFlight = false
     /// 卸载前异步协调钩子（供 `SleepControlController` 先有序停止合盖不休眠会话）。
     @ObservationIgnored var beforeUninstall: (@MainActor () async -> Void)?
+    /// 当合盖不休眠按需安装/更新共享 Helper 成功就绪后的回调（供 `PowerSampler` 恢复因待更新而暂停的高级采样）。
+    @ObservationIgnored var onSharedHelperBecameCurrent: (@MainActor () -> Void)?
 
     /// 对外忙碌状态：涵盖进行中的特权操作（即便期间用户切回 disabled 也不允许重叠提权）。
     var isBusy: Bool { privilegedOperationInFlight || state.isBusy }
@@ -312,7 +314,24 @@ final class HelperLifecycleController {
         }
         isPreparingForClosedLid = false
         privilegedOperationInFlight = false
+        if outcome == .ready {
+            onSharedHelperBecameCurrent?()
+        }
         return outcome
+    }
+
+    /// 当共享后台服务已确认安装且为最新版本（例如合盖不休眠顺带完成了 Helper 更新）时，
+    /// 直接恢复高级采样运行态，无需重复走特权安装流程。
+    @discardableResult
+    func resumeEnabledFromCurrentHelper() -> Bool {
+        guard !privilegedOperationInFlight,
+              installedState == .current,
+              !legacyHelperInstalled
+        else { return false }
+        _ = advanceGeneration()
+        state = .enabled
+        lastErrorMessage = nil
+        return true
     }
 
     private func refreshDiskFactAfterPartialInstall() async {

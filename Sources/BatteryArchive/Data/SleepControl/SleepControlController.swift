@@ -217,6 +217,13 @@ final class SleepControlController {
     private(set) var state: State = .off {
         didSet {
             if oldValue != state {
+                if !isClosedLidActive {
+                    lastClosedLidExternalPower = nil
+                    cancelSleepConfirmation()
+                } else if lastClosedLidExternalPower == nil {
+                    let power = telemetryProvider()
+                    if power.sourceKnown { lastClosedLidExternalPower = power.externalConnected }
+                }
                 onStateChange?()
                 NotificationCenter.default.post(name: .sleepControlStateDidChange, object: nil)
             }
@@ -853,6 +860,7 @@ final class SleepControlController {
                     policy: closedLidPolicy
                 )
                 guard generation == attempt else { return }
+                observeSleepConfirmation(reply)
                 if reply.status != .active {
                     let reason = SleepControlPolicy.terminationReason(
                         from: reply.status,
@@ -1023,6 +1031,7 @@ final class SleepControlController {
                     policy: closedLidPolicy
                 )
                 guard generation == attempt else { return }
+                observeSleepConfirmation(reply)
                 if reply.status != .active {
                     let reason = SleepControlPolicy.terminationReason(
                         from: reply.status,
@@ -1128,6 +1137,7 @@ final class SleepControlController {
                         policy: closedLidPolicy
                     )
                     guard generation == attempt else { return }
+                    observeSleepConfirmation(reply)
                     if reply.status != .active {
                         let reason = SleepControlPolicy.terminationReason(
                             from: reply.status,
@@ -1218,6 +1228,31 @@ final class SleepControlController {
         await updateRunningSession(to: config, preserveDeadline: true)
     }
 
+    @ObservationIgnored private var lastClosedLidExternalPower: Bool?
+    private var sleepConfirmationTask: Task<Void, Never>?
+    var isConfirmingSleepSetting: Bool { sleepConfirmationTask != nil }
+
+    private func cancelSleepConfirmation() {
+        guard let task = sleepConfirmationTask else { return }
+        task.cancel()
+        sleepConfirmationTask = nil
+    }
+
+    /// 合盖会话仍有效但系统已允许休眠。仅在 Helper 确认期间追加一次刷新，无需高频续约。
+    private func observeSleepConfirmation(_ reply: SleepOverrideReply) {
+        guard reply.status == .active, reply.sleepDisabled == false, isClosedLidActive else {
+            cancelSleepConfirmation()
+            return
+        }
+        guard sleepConfirmationTask == nil else { return }
+        sleepConfirmationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(3100))
+            guard !Task.isCancelled, let self else { return }
+            self.sleepConfirmationTask = nil
+            await self.refresh(refreshEnvironment: false)
+        }
+    }
+
     /// 供 Popover 打开或定时唤醒时主动刷新环境快照与运行态会话（覆盖全部模式的到期、合盖息屏兜底与保护校验）。
     func refresh(refreshEnvironment: Bool = true) async {
         if refreshEnvironment {
@@ -1277,6 +1312,7 @@ final class SleepControlController {
                 policy: policy
             )
             guard generation == attempt else { return }
+            observeSleepConfirmation(reply)
             if reply.status != .active {
                 let reason = SleepControlPolicy.terminationReason(
                     from: reply.status,
@@ -1382,7 +1418,11 @@ final class SleepControlController {
         }
 
         let policy = preferences.currentClosedLidPolicy
-        if (policy.acOnly && power.sourceKnown && !power.externalConnected)
+        // 电源切换时主动核对一次，避免打开的界面等到下个 10 秒续约才发现设置变化。
+        let changed = power.sourceKnown && lastClosedLidExternalPower != nil
+            && lastClosedLidExternalPower != power.externalConnected
+        if power.sourceKnown { lastClosedLidExternalPower = power.externalConnected }
+        if changed || (policy.acOnly && power.sourceKnown && !power.externalConnected)
             || (power.isExplicitlyOnBattery && power.batteryPercent <= policy.lowBatteryPercent)
             || power.thermal == .critical
         {
@@ -1841,6 +1881,7 @@ final class SleepControlController {
             }
             if reply.status == .active {
                 bindLeaseConnection(freshConnection, sessionID: expectedSessionID, attempt: attempt)
+                observeSleepConfirmation(reply)
                 return
             }
             freshConnection.invalidate()

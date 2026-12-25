@@ -57,6 +57,7 @@ enum WakeTerminationReason: Equatable, Sendable {
     case occupied
     case unknownPower
     case externalRestore
+    case sessionLost
     case disconnected
     case helperInstallFailed
     case helperBusy
@@ -89,7 +90,9 @@ enum WakeTerminationReason: Equatable, Sendable {
         case .unknownPower:
             return L("无法确认供电状态，合盖继续运行已安全停止")
         case .externalRestore:
-            return L("系统休眠设置已由其他方式恢复")
+            return L("系统休眠设置已恢复，合盖继续运行已停止")
+        case .sessionLost:
+            return L("后台服务会话已中断，合盖继续运行已停止")
         case .disconnected:
             return L("与后台辅助服务连接中断，已恢复默认休眠")
         case .helperInstallFailed:
@@ -158,7 +161,7 @@ enum WakeTerminationReason: Equatable, Sendable {
 
 /// 休眠控制纯逻辑规则引擎（100% 脱离硬件/XPC 可单测）。
 enum SleepControlPolicy {
-    /// 产品层定时合法区间：1 分钟至 24 小时（严格落在 Helper v7.0 `60...604_800` 安全区间内）。
+    /// 产品层定时合法区间：1 分钟至 24 小时（严格落在 Helper `60...604_800` 安全区间内）。
     static let validTimerSecondsRange: ClosedRange<Int> = 60...86_400
 
     static func clampedTimerSeconds(_ seconds: Int) -> Int {
@@ -428,6 +431,8 @@ enum SleepControlPolicy {
             return .unknownPower
         case .interrupted:
             return .externalRestore
+        case .sessionLost:
+            return .sessionLost
         case .disconnected:
             return .disconnected
         case .restoreFailed:

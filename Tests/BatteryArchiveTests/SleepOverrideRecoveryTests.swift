@@ -10,6 +10,7 @@ import Testing
         var sleepDisabled: Bool? = false
         var recorded: SleepOverrideRecord?
         var writes: [Bool] = []
+        var events: [String] = []
         var allowsWrite = true
         var allowsClear = true
         var snapshot = SleepProtectionSnapshot(powerSource: .acPower, thermal: .nominal)
@@ -45,8 +46,85 @@ import Testing
                 leaseTimeout: leaseTimeout,
                 disconnectGracePeriod: disconnectGracePeriod,
                 unknownPowerGraceSeconds: unknownPowerGraceSeconds,
-                seriousThermalRequiredSamples: seriousThermalRequiredSamples
+                seriousThermalRequiredSamples: seriousThermalRequiredSamples,
+                logEvent: { self.events.append($0) }
             )
+        }
+    }
+
+    @Test func transientSleepRestoreSurvivesPowerChangeWithoutRewritingSystemSettings() {
+        let env = MockSleepEnvironment()
+        var session = env.makeSession()
+        let id = UUID()
+        _ = session.request(.start, id: id, seconds: 0, connectionID: 1, now: 0)
+        env.snapshot = .init(powerSource: .battery(percent: 58), thermal: .nominal)
+        env.sleepDisabled = false
+        session.check(now: 5)
+        #expect(session.nextRestoreCheck == 6)
+        let pending = session.request(.renew, id: id, seconds: 0, connectionID: 1, now: 5.5)
+        #expect(pending.status == .active && pending.sleepDisabled == false)
+        #expect(session.nextRestoreCheck == 6)
+        session.check(now: 6)
+        #expect(session.nextRestoreCheck == 8)
+        env.sleepDisabled = true
+        session.check(now: 8)
+        #expect(session.activeSessionID == id)
+        #expect(session.nextRestoreCheck == nil)
+        #expect(env.recorded?.sessionID == id)
+        #expect(env.writes == [true])
+        #expect(env.events.contains("power AC -> battery"))
+        let eventCount = env.events.count
+        for t in 9...14 { session.check(now: Double(t)) }
+        #expect(env.events.count == eventCount)
+        env.sleepDisabled = false
+        session.check(now: 15)
+        #expect(session.nextRestoreCheck == 16)
+    }
+
+    @Test func persistentSleepRestoreEndsOnceDespiteRenewalsAndReconnect() {
+        let env = MockSleepEnvironment()
+        var session = env.makeSession()
+        let id = UUID()
+        _ = session.request(.start, id: id, seconds: 0, connectionID: 1, now: 0)
+        env.sleepDisabled = false
+        session.check(now: 10)
+        session.connectionDidInvalidate(1, now: 10.5)
+        _ = session.request(.renew, id: id, seconds: 0, connectionID: 2, now: 11)
+        #expect(session.nextRestoreCheck == 13)
+        session.check(now: 12.99)
+        #expect(session.activeSessionID == id)
+        let reply = session.request(.renew, id: id, seconds: 0, connectionID: 2, now: 13)
+        #expect(reply.status == .interrupted)
+        #expect(session.nextRestoreCheck == nil && !session.needsService)
+        #expect(env.recorded == nil && env.writes == [true])
+        #expect(session.request(.status, id: id, seconds: 0, connectionID: 2, now: 14).status == .interrupted)
+        let missing = session.request(.renew, id: UUID(), seconds: 0, connectionID: 3, now: 15)
+        #expect(missing.status == .sessionLost)
+        #expect(SleepOverrideReply(dictionary: missing.toDictionary()) == missing)
+        #expect(SleepControlPolicy.terminationReason(from: missing.status, lowBatteryThreshold: 20) == .sessionLost)
+    }
+
+    @Test func pendingSleepRecheckNeverDelaysProtectionOrManualStop() {
+        for reason in [SleepOverrideStatus.lowBattery, .acDisconnected, .hot, .stopped, .expired, .disconnected, .unavailable] {
+            let env = MockSleepEnvironment()
+            var session = env.makeSession(leaseTimeout: reason == .disconnected ? 6 : 120)
+            let id = UUID()
+            let policy = SleepOverridePolicy(acOnly: reason == .acDisconnected)
+            _ = session.request(.start, id: id, seconds: 60, policy: policy, connectionID: 1, now: 0)
+            env.sleepDisabled = false
+            let start: Double = reason == .expired ? 59 : 5
+            session.check(now: start)
+            #expect(session.nextRestoreCheck == start + 1)
+            switch reason {
+            case .lowBattery: env.snapshot = .init(powerSource: .battery(percent: 18), thermal: .nominal)
+            case .acDisconnected: env.snapshot = .init(powerSource: .battery(percent: 80), thermal: .nominal)
+            case .hot: env.snapshot = .init(powerSource: .acPower, thermal: .critical)
+            case .unavailable: env.sleepDisabled = nil
+            default: break
+            }
+            let reply = session.request(reason == .stopped ? .stop : .status, id: id, seconds: 0, connectionID: 1, now: start + 1)
+            #expect(reply.status == reason)
+            #expect(session.nextRestoreCheck == nil && session.activeSessionID == nil)
         }
     }
 
@@ -62,7 +140,7 @@ import Testing
         let parsed = try #require(SleepOverrideReply(dictionary: reply.toDictionary()))
         #expect(parsed == reply)
         #expect(SleepOverrideReply(dictionary: ["status": "active"] as NSDictionary) == nil)
-        #expect(SleepOverrideReply(dictionary: ["protocolVersion": "7.0", "status": "bogus"] as NSDictionary) == nil)
+        #expect(SleepOverrideReply(dictionary: ["protocolVersion": HelperProtocolVersion.current, "status": "bogus"] as NSDictionary) == nil)
     }
 
     @Test func batteryPercentMatchesMainAppRoundingBoundary() {

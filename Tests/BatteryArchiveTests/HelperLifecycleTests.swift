@@ -607,4 +607,126 @@ import Testing
         #expect(controller.state == .error(HelperClientError.timeout.errorDescription ?? ""))
         #expect(controller.lastErrorMessage == HelperClientError.timeout.errorDescription)
     }
+
+    @MainActor
+    @Test("此前开启高级采样因 Helper 待更新而暂停，共用 Helper 被合盖不休眠更新后自动免密恢复")
+    func sharedHelperUpdateResumesPausedAdvancedSamplingOnlyWhenPreviouslyEnabled() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedHelperResume-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "SharedHelperResumeTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 场景 1：用户原本开着高级采样，新版本启动检测到 Helper 需更新 -> 暂挂且不弹授权 -> 合盖更新完 Helper 后自动恢复
+        defaults.set(true, forKey: "BatteryArchiveHelperEnabled")
+        let stub = StubOps()
+        stub.installedState = .needsUpdate
+        let lifecycle = HelperLifecycleController(ops: stub)
+        let sampler = PowerSampler(
+            dataStore: DataStore(directory: tmpDir),
+            readBase: { nil },
+            helperLifecycle: lifecycle,
+            userDefaults: defaults
+        )
+        sampler.start()
+        defer { sampler.stop() }
+
+        for _ in 0..<50 where sampler.helperState != .needsUpdate {
+            await Task.yield()
+        }
+        #expect(sampler.helperState == .needsUpdate)
+        #expect(sampler.helperEnabled == false)
+        #expect(stub.installCount == 0)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperResumeAfterUpdate") == true)
+
+        // 合盖不休眠触发共用 Helper 更新
+        let prepared = await lifecycle.prepareForClosedLid()
+        #expect(prepared == true)
+        #expect(stub.installCount == 1)
+        #expect(sampler.isHelperCurrentOnDisk == true)
+        #expect(sampler.helperEnabled == true)
+        #expect(sampler.helperState == .enabled)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperEnabled") == true)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperResumeAfterUpdate") == false)
+    }
+
+    @MainActor
+    @Test("用户未开启高级采样或手动关闭后，共用 Helper 更新不会擅自开启高级采样")
+    func sharedHelperUpdateNeverAutoEnablesWhenUserDidNotEnableOrManuallyDisabled() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedHelperNoAutoEnable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "SharedHelperNoAutoEnableTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. 原本开着但在待更新状态下被用户手动关闭 -> 清除恢复意图
+        defaults.set(true, forKey: "BatteryArchiveHelperEnabled")
+        let stub = StubOps()
+        stub.installedState = .needsUpdate
+        let lifecycle = HelperLifecycleController(ops: stub)
+        let sampler = PowerSampler(
+            dataStore: DataStore(directory: tmpDir),
+            readBase: { nil },
+            helperLifecycle: lifecycle,
+            userDefaults: defaults
+        )
+        sampler.start()
+        defer { sampler.stop() }
+
+        for _ in 0..<50 where sampler.helperState != .needsUpdate {
+            await Task.yield()
+        }
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperResumeAfterUpdate") == true)
+
+        await sampler.setAdvancedSamplingEnabled(false)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperResumeAfterUpdate") == false)
+
+        let prepared = await lifecycle.prepareForClosedLid()
+        #expect(prepared == true)
+        #expect(sampler.isHelperCurrentOnDisk == true)
+        #expect(sampler.helperEnabled == false)
+        #expect(sampler.helperState == .disabled)
+    }
+
+    @MainActor
+    @Test("跨重启场景：待恢复意图存在且新启动时共用 Helper 已最新，启动后自动免密恢复高级采样")
+    func startupAutoResumesPendingAdvancedSamplingWhenHelperAlreadyUpdated() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedHelperCrossRestart-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "SharedHelperCrossRestartTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(false, forKey: "BatteryArchiveHelperEnabled")
+        defaults.set(true, forKey: "BatteryArchiveHelperResumeAfterUpdate")
+        let stub = StubOps()
+        stub.installedState = .current
+        let lifecycle = HelperLifecycleController(ops: stub)
+        let sampler = PowerSampler(
+            dataStore: DataStore(directory: tmpDir),
+            readBase: { nil },
+            helperLifecycle: lifecycle,
+            userDefaults: defaults
+        )
+        sampler.start()
+        defer { sampler.stop() }
+
+        for _ in 0..<50 where !sampler.helperEnabled {
+            await Task.yield()
+        }
+        #expect(sampler.helperEnabled == true)
+        #expect(sampler.helperState == .enabled)
+        #expect(stub.installCount == 0)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperEnabled") == true)
+        #expect(defaults.bool(forKey: "BatteryArchiveHelperResumeAfterUpdate") == false)
+    }
 }

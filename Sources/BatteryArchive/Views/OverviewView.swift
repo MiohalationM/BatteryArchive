@@ -450,7 +450,7 @@ struct CurrentPowerReadouts: View {
         if sampler.currentSourceKnown && sampler.currentExternalConnected && !sampler.currentIsCharging {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    BrandSymbol(systemImage: "pause.circle.fill", tint: .bbTeal, size: 20)
+                    BrandSymbol(systemImage: sampler.isConfirmingCharge ? "clock" : "pause.circle.fill", tint: .bbTeal, size: 20)
                     Text(L("电池状态"))
                         .font(BBType.captionMedium)
                         .foregroundStyle(.secondary)

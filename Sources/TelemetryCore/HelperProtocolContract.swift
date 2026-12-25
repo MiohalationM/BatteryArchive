@@ -2,7 +2,7 @@ import Foundation
 
 /// App 与特权 Helper 共用的 XPC 协议契约与数据结构（全部可纯 Swift 单测，不依赖 NSXPCConnection）。
 public enum HelperProtocolVersion {
-    public static let current = "7.0"
+    public static let current = "7.1"
 }
 
 public enum SleepOverrideAction: String, Sendable, Codable, CaseIterable {
@@ -20,6 +20,7 @@ public enum SleepOverrideStatus: String, Sendable, Codable, CaseIterable {
     case disconnected
     case occupied
     case interrupted
+    case sessionLost
     case lowBattery
     case acDisconnected
     case hot

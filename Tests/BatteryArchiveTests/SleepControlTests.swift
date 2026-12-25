@@ -1532,6 +1532,46 @@ import Testing
     }
 
     @MainActor
+    @Test func sleepConfirmationClearsOnRecoveryOrSessionLoss() async {
+        let (prefs, defaults, suite) = makePreferences()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = FakeTransport()
+        let power = TelemetryBox(.init(sourceKnown: true, batteryPercent: 58, externalConnected: true, isCharging: false, thermal: .nominal))
+        let controller = SleepControlController(
+            preferences: prefs,
+            capability: .init(hasInternalBattery: true, hasClamshellSensor: true),
+            helperLifecycle: HelperLifecycleController(ops: StubHelperOps()),
+            transport: transport,
+            assertions: FakeWakeAssertions(),
+            activityManager: FakeProcessActivity(),
+            displaySleepTrigger: FakeDisplaySleepTrigger(),
+            lidDisplayMonitor: FakeLidDisplayMonitor(),
+            telemetryProvider: { power.value },
+            noticeSender: { _, _, _ in }
+        )
+        await controller.start(mode: .keepAwakeClosedLid, duration: .indefinite)
+        let normal = transport.requestHandler
+        for lost in [false, true] {
+            transport.requestHandler = { _, token, _, _ in
+                SleepOverrideReply(status: .active, activeSessionID: token, sleepDisabled: false, needsRecovery: true)
+            }
+            power.value = .init(sourceKnown: true, batteryPercent: 58, externalConnected: lost, isCharging: false, thermal: .nominal)
+            controller.handleTelemetryUpdate()
+            await controller.waitForPendingTasks()
+            #expect(controller.isConfirmingSleepSetting && controller.isClosedLidActive)
+            if lost {
+                transport.requestHandler = { _, _, _, _ in SleepOverrideReply(status: .sessionLost, sleepDisabled: false) }
+            } else {
+                transport.requestHandler = normal
+            }
+            await controller.refresh()
+            #expect(!controller.isConfirmingSleepSetting)
+            #expect(controller.isClosedLidActive == !lost)
+        }
+        #expect(controller.state == .ended(.sessionLost))
+    }
+
+    @MainActor
     @Test func leaseDisconnectReconnectsSeamlesslyOrFallsBackCleanly() async throws {
         // 1. 断连后在宽限期内重连成功 (.active) -> 迁绑新长连接无缝保持运行
         do {
@@ -1574,7 +1614,7 @@ import Testing
             await controller.stop(reason: .manual)
         }
 
-        // 2. Helper 重启后返回 .interrupted -> 同步进入 .ended(.externalRestore)
+        // 2. Helper 确认系统设置持续恢复后返回 .interrupted -> 同步进入 .ended(.externalRestore)
         do {
             let (prefs, defaults, suite) = makePreferences()
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -1831,7 +1871,7 @@ import Testing
         #expect(untilSchedule.targetDate == clockTarget)
         #expect(untilSchedule.isCustomOrClockTarget == true)
 
-        // 合法定时范围与钳制（1 分钟...24 小时，严格落在 Helper v7.0 60...604_800 内）
+        // 合法定时范围与钳制（1 分钟...24 小时，严格落在 Helper 60...604_800 内）
         #expect(SleepControlPolicy.validTimerSecondsRange == 60...86_400)
         #expect(SleepControlPolicy.clampedTimerSeconds(0) == 60)
         #expect(SleepControlPolicy.clampedTimerSeconds(59) == 60)

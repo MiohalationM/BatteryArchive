@@ -93,6 +93,9 @@ final class PowerSampler {
     @ObservationIgnored private var pendingSurfaceRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var pendingTransientReconcileTask: Task<Void, Never>?
     @ObservationIgnored private var hasRetriedTransientSourceMismatch = false
+    @ObservationIgnored private var awaitingPlugIn = false
+    private var chargeConfirmationTask: Task<Void, Never>?
+    var isConfirmingCharge: Bool { chargeConfirmationTask != nil && currentSourceKnown }
     @ObservationIgnored private var lastBaseSampleMonotonic: TimeInterval?
 
     private(set) var currentLevel: Double = 0
@@ -106,11 +109,13 @@ final class PowerSampler {
     private(set) var currentExternalConnected: Bool = false
     private(set) var currentSourceKnown = false
     var statePresentation: PowerStatePresentation {
-        PowerStatePresentation.resolve(
+        var presentation = PowerStatePresentation.resolve(
             external: currentSourceKnown ? currentExternalConnected : nil,
             charging: currentIsCharging, level: currentLevel,
             target: chargePolicySnapshot.expiring(at: Date(), ttl: ChargePolicyMonitor.cacheTTL).targetPercent,
             behavior: currentChargingBehaviorObservation)
+        if isConfirmingCharge { presentation.detail = L("正在确认充电状态") }
+        return presentation
     }
     /// 当前接电阶段的充电行为观察；读取缺口立即清空，原因回到未知。
     private(set) var currentChargingBehaviorObservation: ChargingBehaviorObservation?
@@ -118,7 +123,8 @@ final class PowerSampler {
     private(set) var chargePolicySnapshot = ChargePolicySnapshot.unavailable()
     private(set) var chargePolicyRevision = 0
     var pluggedNotChargingLabel: String {
-        ChargingStatusPresentation.pluggedNotChargingLabel(
+        if isConfirmingCharge { return L("正在确认充电状态") }
+        return ChargingStatusPresentation.pluggedNotChargingLabel(
             observation: currentChargingBehaviorObservation,
             level: currentLevel,
             targetPercent: chargePolicySnapshot.expiring(at: Date(), ttl: ChargePolicyMonitor.cacheTTL).targetPercent
@@ -208,9 +214,9 @@ final class PowerSampler {
     @ObservationIgnored private var lastEstimateRecalcAt = Date.distantPast
     private static let estimateRecalcInterval: TimeInterval = 30
 
-    /// Helper 服务开关（默认关闭，用户在 PowerAnalysisView 手动开启；只控制分项采样是否运行）。
+    /// Helper 服务开关（默认关闭，用户在设置/功耗页手动开启；只控制分项采样是否运行）。
     /// 开启后才会安装 Helper 并读取 CPU/GPU/内存分项功耗。
-    private(set) var helperEnabled: Bool = UserDefaults.standard.object(forKey: "BatteryArchiveHelperEnabled") as? Bool ?? false
+    private(set) var helperEnabled: Bool
     /// Helper 生命周期状态机（可注入边界；关闭高级采样绝不卸载）
     private(set) var helperLifecycle: HelperLifecycleController
     /// 供 UI 读取的 Helper 生命周期状态
@@ -222,6 +228,10 @@ final class PowerSampler {
     /// 供设置页判断后台服务是否已安装（含旧版 BatteryBar 残留；均未安装时禁用“移除辅助服务…”）
     var isHelperInstalled: Bool {
         helperLifecycle.installedState != .notInstalled || helperLifecycle.legacyHelperInstalled
+    }
+    /// 后台辅助服务是否已安装且为最新版本（已就绪时开启高级采样无需再次输入管理员密码）。
+    var isHelperCurrentOnDisk: Bool {
+        helperLifecycle.installedState == .current && !helperLifecycle.legacyHelperInstalled
     }
 
     @ObservationIgnored private var isComponentPowerSampleInFlight = false
@@ -259,15 +269,22 @@ final class PowerSampler {
     @ObservationIgnored private let isDisplayAwake: @Sendable () -> Bool
     /// 高级采样开关持久化键
     private static let helperEnabledKey = "BatteryArchiveHelperEnabled"
+    /// 升级导致 Helper 待更新时暂存用户的开启意图，待共用 Helper 更新就绪后自动恢复，避免静默丢失设置。
+    private static let helperResumeAfterUpdateKey = "BatteryArchiveHelperResumeAfterUpdate"
+    @ObservationIgnored private let userDefaults: UserDefaults
 
     init(
         dataStore: DataStore = .shared,
         processEnergyMonitor: ProcessEnergyMonitor? = nil,
         sleepWatcher: SleepWatcher = SleepWatcher(),
         readBase: (() -> BatteryReader.BatteryReading?)? = nil,
-        isDisplayAwake: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) == 0 }
+        isDisplayAwake: @escaping @Sendable () -> Bool = { CGDisplayIsAsleep(CGMainDisplayID()) == 0 },
+        helperLifecycle: HelperLifecycleController? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
         self.dataStore = dataStore
+        self.userDefaults = userDefaults
+        self.helperEnabled = userDefaults.object(forKey: Self.helperEnabledKey) as? Bool ?? false
         self.sleepWatcher = sleepWatcher
         let reader = BatteryReader()
         self.reader = reader
@@ -278,8 +295,13 @@ final class PowerSampler {
         self.usageAggregator = UsageTelemetryAggregator(
             measurementEpoch: dataStore.usageMeasurementEpoch
         )
-        self.helperLifecycle = HelperLifecycleController(ops: SystemHelperLifecycleOps(installer: HelperInstaller(), client: helperClient))
+        let resolvedLifecycle = helperLifecycle
+            ?? HelperLifecycleController(ops: SystemHelperLifecycleOps(installer: HelperInstaller(), client: helperClient))
+        self.helperLifecycle = resolvedLifecycle
         self.healthHistory = dataStore.healthHistory()
+        resolvedLifecycle.onSharedHelperBecameCurrent = { [weak self] in
+            self?.resumeAdvancedSamplingIfPendingUpdate()
+        }
         registerHealthHistoryObserver()
         if processEnergyMonitor == nil {
             monitor.shouldProbeSystemProcesses = { [weak self] userTotalWatts, hasUserConsumers in
@@ -299,6 +321,9 @@ final class PowerSampler {
             let changed = self.chargePolicySnapshot != snapshot || self.chargePolicyRevision != revision
             if self.chargePolicySnapshot != snapshot { self.chargePolicySnapshot = snapshot }
             if self.chargePolicyRevision != revision { self.chargePolicyRevision = revision }
+            if let target = snapshot.targetPercent, self.currentLevel >= Double(target) {
+                self.cancelChargeConfirmation()
+            }
             if self.isStarted, !self.isSleeping, changed { self.recalculateEstimates() }
         }
     }
@@ -354,17 +379,25 @@ final class PowerSampler {
         refreshSystemHealthInBackground()
 
         // Helper 服务：启动时只做休眠态版本检查（不建立 XPC、不触发 launchd），
-        // 绝不自动安装/升级/弹管理员授权。版本不匹配时持久化关闭运行态开关并停止
-        // 分项采样；用户再次主动开启才会执行安装/更新。
+        // 绝不自动安装/升级/弹管理员授权。
+        // - 若原本开启但旧版 Helper 需要更新：暂停运行态并记下恢复意图，待共用 Helper 更新就绪后自动恢复；
+        // - 若磁盘 Helper 已被外部移除（.notInstalled）：清空运行态与恢复意图，不假装开启；
+        // - 若先前因待更新暂停且此刻共用 Helper 已是最新：静默恢复高级采样，无需重复手动开启。
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let state = await self.helperLifecycle.refreshAtStartup(enabled: self.helperEnabled)
+            let initialEnabled = self.helperEnabled
+            let hadPendingResume = self.userDefaults.bool(forKey: Self.helperResumeAfterUpdateKey)
+            let state = await self.helperLifecycle.refreshAtStartup(enabled: initialEnabled)
             guard self.isStarted else { return }
             if self.helperEnabled, state != .enabled {
+                self.persistAdvancedSamplingResumeAfterUpdate(state == .needsUpdate)
                 self.persistAdvancedSamplingEnabled(false)
                 self.helperEnabled = false
                 self.stopComponentPowerTimer()
-            } else if state == .enabled {
+            } else if !self.helperEnabled, hadPendingResume, self.isHelperCurrentOnDisk {
+                self.resumeAdvancedSamplingIfPendingUpdate()
+            } else if self.helperEnabled, state == .enabled {
+                self.persistAdvancedSamplingResumeAfterUpdate(false)
                 self.restartComponentPowerTimer(sampleImmediately: true)
             }
         }
@@ -392,6 +425,8 @@ final class PowerSampler {
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        awaitingPlugIn = false
+        cancelChargeConfirmation()
         usageAggregator.stop(at: Date(), monotonicTime: ProcessInfo.processInfo.systemUptime)
         dataStore.saveUsageBuckets(usageAggregator.takeCompleted())
         // 先关闭运行态门控：此后到达的定时器回调、事件回调、迟到 Task 一律
@@ -545,6 +580,35 @@ final class PowerSampler {
             self.pendingTransientReconcileTask = nil
             guard self.isStarted, !self.isSleeping, !self.currentSourceKnown else { return }
             self.sampleUI()
+        }
+    }
+
+    private func cancelChargeConfirmation() {
+        guard let task = chargeConfirmationTask else { return }
+        task.cancel()
+        chargeConfirmationTask = nil
+    }
+
+    /// 只为实际观察到的离电 → 接电启动一次确认。保留真实充电标志，统计和估算照常使用原始读数。
+    private func updateChargeConfirmation(external: Bool, target: Int?) {
+        let justPluggedIn = awaitingPlugIn && external
+        awaitingPlugIn = !external
+        guard external, !currentIsCharging, currentLevel < Double(target ?? 100),
+              currentChargingBehaviorObservation?.state == .reasonUnknown else {
+            cancelChargeConfirmation()
+            return
+        }
+        guard justPluggedIn, chargeConfirmationTask == nil else { return }
+        let start = ContinuousClock.now
+        chargeConfirmationTask = Task { @MainActor [weak self] in
+            for offset in [1, 3] {
+                try? await Task.sleep(until: start + .seconds(offset), clock: .continuous)
+                guard !Task.isCancelled, let self, self.isStarted, !self.isSleeping else { return }
+                self.sampleUI()
+                guard !Task.isCancelled else { return }
+                if ContinuousClock.now >= start + .seconds(3) { break }
+            }
+            self?.chargeConfirmationTask = nil
         }
     }
 
@@ -831,6 +895,8 @@ final class PowerSampler {
         // 睡眠期间没有行为观测：不把睡前充电状态延伸到唤醒后的状态。
         invalidateChargingObservationContinuity(at: now)
         isSleeping = true
+        awaitingPlugIn = false
+        cancelChargeConfirmation()
         areScreensSleeping = true
         pendingTransientReconcileTask?.cancel()
         pendingTransientReconcileTask = nil
@@ -922,6 +988,7 @@ final class PowerSampler {
     }
 
     private func handleBaseReadingFailure(at date: Date) {
+        cancelChargeConfirmation()
         lastBaseSampleMonotonic = nil
         pendingTransientReconcileTask?.cancel()
         pendingTransientReconcileTask = nil
@@ -1189,7 +1256,7 @@ final class PowerSampler {
         let behavior = known ? ChargingBehaviorObservation.resolve(
             isPluggedIn: isPluggedIn,
             isCharging: ps.isCharging,
-            chargeStatus: info?.chargeStatus,
+            chargeStatus: info?.chargeStatus ?? ps.chargeStatus,
             observedAt: readAt
         ) : nil
 
@@ -1214,6 +1281,9 @@ final class PowerSampler {
         // 防止过期目标继续渗透到完成证据、通知和充电估算中。
         // chargePolicyRevision 由 ChargePolicyMonitor 单一维护，短暂 stale 后刷新同目标不破坏长充电会话的完成证据。
         let effectivePolicy = chargePolicySnapshot.expiring(at: readAt, ttl: ChargePolicyMonitor.cacheTTL)
+        if let external {
+            updateChargeConfirmation(external: external, target: effectivePolicy.targetPercent)
+        }
         if effectivePolicy != chargePolicySnapshot {
             chargePolicySnapshot = effectivePolicy
             recalculateEstimates()
@@ -1679,6 +1749,7 @@ final class PowerSampler {
             guard !helperLifecycle.isBusy else { return }
             let ok = await helperLifecycle.beginEnable()
             if ok {
+                persistAdvancedSamplingResumeAfterUpdate(false)
                 persistAdvancedSamplingEnabled(true)
                 helperEnabled = true
                 if isStarted {
@@ -1692,7 +1763,8 @@ final class PowerSampler {
                 clearComponentReadings()
             }
         } else {
-            // 只停止采样：立即停定时器、持久化关闭、清空分项读数
+            // 只停止采样：立即停定时器、持久化关闭并清除待恢复意图、清空分项读数
+            persistAdvancedSamplingResumeAfterUpdate(false)
             persistAdvancedSamplingEnabled(false)
             helperEnabled = false
             helperLifecycle.setDisabled()
@@ -1706,6 +1778,7 @@ final class PowerSampler {
     /// 由 lifecycle 记录 error，采样保持关闭。
     func removeHelperService() async {
         guard !helperLifecycle.isBusy else { return }
+        persistAdvancedSamplingResumeAfterUpdate(false)
         persistAdvancedSamplingEnabled(false)
         helperEnabled = false
         stopComponentPowerTimer()
@@ -1713,8 +1786,31 @@ final class PowerSampler {
         _ = await helperLifecycle.remove()
     }
 
+    /// 共用 Helper 更新就绪（例如合盖不休眠完成了更新）时，自动恢复此前因待更新暂停的高级采样。
+    private func resumeAdvancedSamplingIfPendingUpdate() {
+        guard userDefaults.bool(forKey: Self.helperResumeAfterUpdateKey),
+              !helperEnabled,
+              isHelperCurrentOnDisk,
+              helperLifecycle.resumeEnabledFromCurrentHelper()
+        else { return }
+        persistAdvancedSamplingResumeAfterUpdate(false)
+        persistAdvancedSamplingEnabled(true)
+        helperEnabled = true
+        if isStarted {
+            restartComponentPowerTimer(sampleImmediately: true)
+        }
+    }
+
     private func persistAdvancedSamplingEnabled(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: Self.helperEnabledKey)
+        userDefaults.set(on, forKey: Self.helperEnabledKey)
+    }
+
+    private func persistAdvancedSamplingResumeAfterUpdate(_ pending: Bool) {
+        if pending {
+            userDefaults.set(true, forKey: Self.helperResumeAfterUpdateKey)
+        } else {
+            userDefaults.removeObject(forKey: Self.helperResumeAfterUpdateKey)
+        }
     }
 
     private func appendRecentAggregates(_ items: [MinuteAggregate]) {

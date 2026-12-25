@@ -4,7 +4,7 @@ import CryptoKit
 import Darwin
 import TelemetryCore
 
-/// XPC 协议（v7.0）
+/// XPC 协议（v7.1）
 @objc protocol HelperProtocol {
     // 读取 CPU/GPU/DRAM 功率（返回最近一次 powermetrics 采样缓存）
     // reply 标注 @Sendable：XPC 回调由 libxpc 在任意线程调用

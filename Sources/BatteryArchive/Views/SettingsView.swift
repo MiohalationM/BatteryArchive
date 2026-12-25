@@ -782,7 +782,8 @@ struct SleepControlSettingsCard: View {
                     .foregroundStyle(Color.bbInk)
                 Text(
                     session.map { active in
-                        "\(active.screenBehaviorLabel) · \(active.detailedTimeLabel(at: tick, nowDate: sleepControl.currentDate))"
+                        if sleepControl.isConfirmingSleepSetting { return L("正在确认休眠设置") }
+                        return "\(active.screenBehaviorLabel) · \(active.detailedTimeLabel(at: tick, nowDate: sleepControl.currentDate))"
                     }
                         ?? (sleepControl.state == .restorationUnconfirmed
                             ? WakeTerminationReason.restoreUnconfirmed.uiMessage

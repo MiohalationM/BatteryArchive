@@ -29,6 +29,16 @@ public struct SleepOverrideSession {
     private let leaseTimeout: TimeInterval
     private let disconnectGracePeriod: TimeInterval
 
+    private let logEvent: (String) -> Void
+    private var lastPowerSource: String?
+    private var restoreObservedAt: TimeInterval?
+    private var firstRecheckDone = false
+
+    /// 绝对单调时间。续约、查询或重连不会推迟复查。
+    public var nextRestoreCheck: TimeInterval? {
+        restoreObservedAt.map { $0 + (firstRecheckDone ? 3 : 1) }
+    }
+
     private var protectionEvaluator: SleepOverrideProtectionEvaluator
     private var lease: Lease?
     private var endedOrder: [UUID] = []
@@ -45,8 +55,10 @@ public struct SleepOverrideSession {
         leaseTimeout: TimeInterval = Self.defaultLeaseTimeout,
         disconnectGracePeriod: TimeInterval = Self.defaultDisconnectGracePeriod,
         unknownPowerGraceSeconds: TimeInterval = SleepOverrideProtectionEvaluator.defaultUnknownPowerGraceSeconds,
-        seriousThermalRequiredSamples: Int = SleepOverrideProtectionEvaluator.defaultSeriousThermalRequiredSamples
+        seriousThermalRequiredSamples: Int = SleepOverrideProtectionEvaluator.defaultSeriousThermalRequiredSamples,
+        logEvent: @escaping (String) -> Void = { _ in }
     ) {
+        self.logEvent = logEvent
         self.needsRecovery = hasRecord
         self.read = read
         self.write = write
@@ -126,6 +138,8 @@ public struct SleepOverrideSession {
             }
 
             protectionEvaluator.reset()
+            lastPowerSource = Self.powerLabel(snapshot.powerSource)
+            logEvent("start power=\(Self.powerLabel(snapshot.powerSource)) acOnly=\(policy.acOnly) duration=\(seconds)")
             lease = Lease(
                 id: id,
                 boundConnectionID: connectionID,
@@ -141,8 +155,9 @@ public struct SleepOverrideSession {
             if let prior = endedStatuses[id] {
                 return makeReply(status: needsRecovery ? .restoreFailed : prior)
             }
-            let status: SleepOverrideStatus = (action == .stop && !needsRecovery) ? .stopped : .interrupted
-            return makeReply(status: status)
+            if action == .stop && !needsRecovery { return makeReply(status: .stopped) }
+            logEvent("session lost action=\(action.rawValue)")
+            return makeReply(status: needsRecovery && lease == nil ? .restoreFailed : .sessionLost)
         }
 
         if action == .stop {
@@ -150,6 +165,7 @@ public struct SleepOverrideSession {
         }
 
         // 活跃会话续约或动态更新策略：允许同 sessionID 在重连后迁绑至新的专用长连接。
+        if existing.disconnectDeadline != nil { logEvent("lease reconnected") }
         existing.boundConnectionID = connectionID
         existing.disconnectDeadline = nil
         existing.renewBy = now + leaseTimeout
@@ -182,6 +198,7 @@ public struct SleepOverrideSession {
     public mutating func connectionDidInvalidate(_ connectionID: UInt64, now: TimeInterval) {
         guard var existing = lease, existing.boundConnectionID == connectionID else { return }
         if existing.disconnectDeadline == nil {
+            logEvent("lease disconnected, grace started")
             existing.disconnectDeadline = now + disconnectGracePeriod
             lease = existing
         }
@@ -191,11 +208,6 @@ public struct SleepOverrideSession {
     public mutating func check(now: TimeInterval) {
         guard let existing = lease else {
             if needsRecovery { _ = recover() }
-            return
-        }
-        let current = read()
-        if current == false {
-            _ = end(.interrupted)
             return
         }
         if let deadline = existing.deadline, now >= deadline {
@@ -211,12 +223,45 @@ public struct SleepOverrideSession {
             return
         }
         let snapshot = readProtection()
+        let source = Self.powerLabel(snapshot.powerSource)
+        if source != lastPowerSource {
+            logEvent("power \(lastPowerSource ?? "unknown") -> \(source)")
+            lastPowerSource = source
+        }
         if let reason = protectionEvaluator.evaluateRunning(snapshot: snapshot, policy: existing.policy, now: now) {
             _ = end(reason)
             return
         }
-        if current == nil {
+        // 只对明确读到 false 的情况短暂复查。保护、到期和断连始终优先，绝不强行写回 true。
+        guard let disabled = read() else {
             _ = end(.unavailable)
+            return
+        }
+        if disabled {
+            if restoreObservedAt != nil {
+                logEvent("SleepDisabled=1 again, session continued")
+                restoreObservedAt = nil
+            }
+        } else if let since = restoreObservedAt {
+            if now - since >= 3 {
+                logEvent("SleepDisabled=0 confirmed after 3s")
+                _ = end(.interrupted)
+            } else if !firstRecheckDone && now - since >= 1 {
+                firstRecheckDone = true
+                logEvent("SleepDisabled=0 at first recheck")
+            }
+        } else {
+            restoreObservedAt = now
+            firstRecheckDone = false
+            logEvent("SleepDisabled=0, checking again at 1s and 3s")
+        }
+    }
+
+    private static func powerLabel(_ source: SleepProtectionSnapshot.PowerSource) -> String {
+        switch source {
+        case .acPower: "AC"
+        case .battery: "battery"
+        case .unknown: "unknown"
         }
     }
 
@@ -241,8 +286,12 @@ public struct SleepOverrideSession {
             recordEnded(id: existing.id, status: reason)
         }
         lease = nil
+        restoreObservedAt = nil
+        lastPowerSource = nil
         protectionEvaluator.reset()
-        return recover() ? reason : .restoreFailed
+        let restored = recover()
+        logEvent("end reason=\(reason.rawValue) restored=\(restored)")
+        return restored ? reason : .restoreFailed
     }
 
     private mutating func recordEnded(id: UUID, status: SleepOverrideStatus) {

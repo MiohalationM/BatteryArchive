@@ -720,7 +720,7 @@ private struct PowerLoadHero: View {
     private var compactBatteryValue: String {
         guard sampler.currentSourceKnown else { return "—" }
         if sampler.currentExternalConnected && !sampler.currentIsCharging {
-            return L("未充电")
+            return sampler.isConfirmingCharge ? L("确认中") : L("未充电")
         }
         guard sampler.currentBatteryPowerAvailable else { return "—" }
         let roundedTenths = Int((sampler.currentBatteryPower * 10.0).rounded())
@@ -733,6 +733,7 @@ private struct PowerLoadHero: View {
         if !sampler.currentExternalConnected {
             return L("电池供电")
         }
+        if sampler.isConfirmingCharge { return L("外接电源") }
         return sampler.currentIsCharging ? L("外接电源充电中") : L("外接电源直供")
     }
 }
@@ -850,6 +851,8 @@ private struct ComponentBreakdownCard: View {
     }
 
     private func disabledGuidanceWell(state: HelperLifecycleState) -> some View {
+        let helperReady = sampler.isHelperCurrentOnDisk
+        let canQuickEnable = helperReady && state == .disabled
         let wellTint: Color
         let symbol: String
         let title: String
@@ -871,10 +874,12 @@ private struct ComponentBreakdownCard: View {
             actionTitle = L("前往设置处理")
         default:
             wellTint = .bbBlue
-            symbol = "lock.fill"
+            symbol = canQuickEnable ? "cpu" : "lock.fill"
             title = L("开启高级采样后显示 CPU、GPU 与内存分项估算")
-            detail = L("可在「设置」中按需开启；关闭时不影响基础功耗与电池记录。")
-            actionTitle = L("前往设置")
+            detail = canQuickEnable
+                ? L("后台服务已就绪，开启无需再输入管理员密码；关闭时不影响基础功耗与电池记录。")
+                : L("可在「设置」中按需开启；关闭时不影响基础功耗与电池记录。")
+            actionTitle = canQuickEnable ? L("开启采样") : L("前往设置")
         }
 
         return HStack(spacing: 12) {
@@ -893,11 +898,21 @@ private struct ComponentBreakdownCard: View {
                 ProgressView()
                     .controlSize(.small)
             } else {
-                Button(action: onOpenSettings) {
+                Button {
+                    if canQuickEnable {
+                        Task { @MainActor in
+                            await sampler.setAdvancedSamplingEnabled(true)
+                        }
+                    } else {
+                        onOpenSettings()
+                    }
+                } label: {
                     HStack(spacing: 4) {
                         Text(actionTitle)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                        if !canQuickEnable {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
                     }
                 }
                 .adaptiveGlassButton(tint: wellTint)
@@ -1457,19 +1472,18 @@ struct AdvancedSamplingCard: View {
                 .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
             }
 
-            Text(L("开启后，查看「功耗」页时自动采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。"))
+            Text(
+                sampler.isHelperCurrentOnDisk
+                    ? L("后台服务已安装且为最新版本，开启高级采样无需再次输入管理员密码；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。")
+                    : L("开启后，查看「功耗」页时自动采样 CPU / GPU / 内存分项功耗（首次需管理员授权）；离开功耗页或关闭窗口后自动暂停，后台服务空闲后自动退出。")
+            )
                 .font(BBType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if showRemovalControl {
                 let hasLegacy = sampler.hasLegacyHelperInstalled
-                let statusBadgeText: String = if hasLegacy {
-                    state == .disabled ? L("存在旧版残留") : Lf("%@ · 含旧版残留", state.label)
-                } else {
-                    state.label
-                }
-                let statusBadgeTint: Color = (hasLegacy && state == .disabled) ? .orange : helperStatusTint(state)
+                let serviceStatus = serviceStatusBadge(state: state, hasLegacy: hasLegacy)
 
                 Divider().opacity(0.4)
 
@@ -1478,7 +1492,7 @@ struct AdvancedSamplingCard: View {
                         .font(BBType.captionMedium)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    StatusPillBadge(text: statusBadgeText, tint: statusBadgeTint, showDot: true)
+                    StatusPillBadge(text: serviceStatus.text, tint: serviceStatus.tint, showDot: true)
                 }
 
                 HStack(spacing: 10) {
@@ -1528,6 +1542,23 @@ struct AdvancedSamplingCard: View {
         }
     }
 
+    private func serviceStatusBadge(state: HelperLifecycleState, hasLegacy: Bool) -> (text: String, tint: Color) {
+        if hasLegacy {
+            return state == .disabled
+                ? (L("存在旧版残留"), .orange)
+                : (Lf("%@ · 含旧版残留", state.label), helperStatusTint(state))
+        }
+        if state == .disabled {
+            if sampler.isHelperCurrentOnDisk {
+                return (L("已就绪（空闲）"), .bbBlue)
+            }
+            if !sampler.isHelperInstalled {
+                return (L("未安装"), .secondary)
+            }
+        }
+        return (state.label, helperStatusTint(state))
+    }
+
     private func helperStatusTint(_ state: HelperLifecycleState) -> Color {
         switch state {
         case .enabled: .bbMint
@@ -1544,7 +1575,7 @@ struct AdvancedSamplingCard: View {
         case .removing: "trash"
         case .needsUpdate: "exclamationmark.triangle"
         case .error: "xmark.octagon"
-        case .disabled: "shield.slash"
+        case .disabled: sampler.isHelperCurrentOnDisk ? "checkmark.shield" : "shield.slash"
         }
     }
 
@@ -1559,7 +1590,10 @@ struct AdvancedSamplingCard: View {
 
     private func stateSubtitle(_ state: HelperLifecycleState) -> String {
         switch state {
-        case .disabled: L("未开启 · 基础监控照常运行")
+        case .disabled:
+            sampler.isHelperCurrentOnDisk
+                ? L("未开启 · 后台服务已就绪，开启免密")
+                : L("未开启 · 基础监控照常运行")
         case .starting: L("正在准备后台服务…")
         case .removing: L("正在移除后台服务…")
         case .enabled: L("已开启 · 查看功耗页时按需采样")

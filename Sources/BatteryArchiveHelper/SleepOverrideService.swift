@@ -2,12 +2,17 @@ import Foundation
 import IOKit
 import IOKit.ps
 import TelemetryCore
+import os
+
+private let sleepLogger = Logger(subsystem: "io.github.miohalationm.batteryarchive.helper", category: "SleepOverride")
 
 final class SleepOverrideService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.miohalationm.batteryarchive.helper.sleep-override")
     private let store: SleepOverrideRecordStore
     private var session: SleepOverrideSession
     private var timer: DispatchSourceTimer?
+    private var restoreCheck: DispatchWorkItem?
+    private var restoreCheckAt: TimeInterval?
     private var timerIntervalSeconds: Double = 0
 
     init(store: SleepOverrideRecordStore = SleepOverrideRecordStore()) {
@@ -99,7 +104,26 @@ final class SleepOverrideService: @unchecked Sendable {
         updateTimerLocked()
     }
 
+    /// 仅在设置发生变化时安排一次性复查，不改变正常巡检和断连保护的节奏。
+    private func scheduleRestoreCheckLocked() {
+        let deadline = session.nextRestoreCheck
+        guard restoreCheckAt != deadline else { return }
+        restoreCheck?.cancel()
+        restoreCheck = nil
+        restoreCheckAt = deadline
+        guard let deadline else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.restoreCheckAt == deadline else { return }
+            self.restoreCheckAt = nil
+            self.restoreCheck = nil
+            self.checkLocked()
+        }
+        restoreCheck = work
+        queue.asyncAfter(deadline: .now() + max(0, deadline - uptime), execute: work)
+    }
+
     private func updateTimerLocked() {
+        scheduleRestoreCheckLocked()
         guard session.needsService else {
             timer?.cancel()
             timer = nil
@@ -130,7 +154,8 @@ final class SleepOverrideService: @unchecked Sendable {
             write: writeSleepDisabled,
             record: { store.writeRecord($0) },
             clearRecord: { store.clearRecord() },
-            readProtection: readProtectionSnapshot
+            readProtection: readProtectionSnapshot,
+            logEvent: { sleepLogger.notice("\($0, privacy: .public)") }
         )
     }
 

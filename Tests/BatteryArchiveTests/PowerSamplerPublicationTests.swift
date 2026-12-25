@@ -6,19 +6,21 @@ import Testing
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func reading(at date: Date, systemPower: Double = 13, batteryPower: Double = 12,
-                         inputPower: Double = 25, temperature: Double = 30) -> BatteryReader.BatteryReading {
+                         inputPower: Double = 25, temperature: Double = 30,
+                         plugged: Bool = true, charging: Bool = true, level: Double = 72,
+                         status: String? = nil) -> BatteryReader.BatteryReading {
         let info = BatteryInfo(
             designCapacity: 4000, maxCapacity: 3800, cycleCount: 10,
             voltage: 11500, instantAmperage: 1000, temperature: temperature,
-            isCharging: true, externalConnected: true, chargeStatus: nil,
+            isCharging: charging, externalConnected: plugged, chargeStatus: status,
             systemPower: systemPower, batteryPower: batteryPower, batteryPowerAvailable: true,
             adapterInputPower: inputPower, adapterInputPowerAvailable: true,
             systemPowerAvailable: true, systemPowerIsEstimated: false,
             adapterWatts: 65, adapterProtocol: "USB-PD"
         )
         return .init(
-            powerSource: .init(level: 72, isCharging: true, isPluggedIn: true,
-                               chargeStatus: nil, timeRemaining: 90),
+            powerSource: .init(level: level, isCharging: charging, isPluggedIn: plugged,
+                               chargeStatus: status, timeRemaining: 90),
             batteryInfo: info,
             provenance: .init(systemLoadSource: .telemetrySystemLoad,
                               systemLoadIsEstimated: false,
@@ -26,6 +28,81 @@ import Testing
                               temperatureSource: .smartBatteryTemperature),
             readAt: date
         )
+    }
+
+    @Test func plugConfirmationOnlyFollowsAnObservedConnectionAndRespectsRealState() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DataStore(directory: directory)
+        let watcher = SleepWatcher()
+        var next = reading(at: Date(), charging: false)
+        let sampler = PowerSampler(dataStore: store, sleepWatcher: watcher, readBase: { next })
+        sampler.start()
+        defer { sampler.stop(); store.flushNow() }
+        #expect(!sampler.isConfirmingCharge)
+        func unplug() {
+            next = reading(at: Date(), plugged: false, charging: false)
+            sampler.sampleNow()
+            #expect(!sampler.isConfirmingCharge)
+            #expect(sampler.statePresentation.mode == .battery)
+        }
+        func connect() {
+            next = reading(at: Date(), systemPower: 14.1, inputPower: 28.6, charging: false, level: 58)
+            sampler.sampleNow()
+            #expect(sampler.isConfirmingCharge)
+            #expect(sampler.statePresentation.detail == L("正在确认充电状态"))
+            #expect(!sampler.currentIsCharging)
+            #expect(sampler.chargeEstimate == nil)
+        }
+        unplug()
+        connect()
+        next = reading(at: Date())
+        sampler.sampleNow()
+        #expect(!sampler.isConfirmingCharge)
+        #expect(sampler.statePresentation.mode == .charging)
+        next = reading(at: Date(), charging: false)
+        sampler.sampleNow()
+        #expect(!sampler.isConfirmingCharge)
+        unplug()
+        connect()
+        unplug()
+        next = reading(at: Date(), charging: false, level: 100)
+        sampler.sampleNow()
+        #expect(!sampler.isConfirmingCharge)
+        unplug()
+        connect()
+        next = reading(at: Date(), charging: false, status: "HighTemperature")
+        sampler.sampleNow()
+        #expect(!sampler.isConfirmingCharge)
+        #expect(sampler.statePresentation.detail == L("系统因温度保护暂停充电"))
+        unplug()
+        connect()
+        watcher.onSleep?()
+        #expect(!sampler.isConfirmingCharge)
+    }
+
+    @Test func plugConfirmationExpiresWithoutRestartingOnRepeatedReadings() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DataStore(directory: directory)
+        var plugged = false
+        var reads = 0
+        let sampler = PowerSampler(dataStore: store, readBase: {
+            reads += 1
+            return reading(at: Date(), plugged: plugged, charging: false)
+        })
+        sampler.start()
+        defer { sampler.stop(); store.flushNow() }
+        plugged = true
+        sampler.sampleNow()
+        #expect(sampler.isConfirmingCharge)
+        let initial = reads
+        try await Task.sleep(for: .milliseconds(3400))
+        #expect(reads >= initial + 2)
+        #expect(!sampler.isConfirmingCharge)
+        sampler.sampleNow()
+        #expect(!sampler.isConfirmingCharge)
+        #expect(sampler.statePresentation.mode == .external)
     }
 
     @Test func failureInvalidatesPublishedReadingsWithoutInventingBatteryState() throws {
